@@ -1,0 +1,7 @@
+create table threads (id text, cwd text, source text, rollout_path text, name text, title text, first_user_message text, preview text, updated_at_ms integer, updated_at integer, archived integer);
+create table thread_spawn_edges (parent_thread_id text, child_thread_id text);
+insert into threads values ('019a0c0d-0000-7000-8000-00000000c0de', '/tmp/agent-samples-work', 'vscode', '{ROOT}/home/.codex/sessions/2026/10/16/rollout-2026-10-16T09-00-00-019a0c0d-0000-7000-8000-00000000c0de.jsonl', '', 'Invented Codex thread', 'Invented Codex thread: fix the test', '', 1792141200000, 1792141200, 0);
+insert into threads values ('019a0c0d-0000-7000-8000-00000000c0df', '/tmp/agent-samples-work', '{"subagent":1}', '{ROOT}/home/.codex/sessions/2026/10/16/rollout-2026-10-16T09-00-02-019a0c0d-0000-7000-8000-00000000c0df.jsonl', '', 'child', 'look', '', 1792141202000, 1792141202, 0);
+insert into threads values ('019a0c0d-0000-7000-8000-00000000c0e0', '/tmp/agent-samples-work', 'exec', '{ROOT}/home/.codex/sessions/2026/10/16/rollout-2026-10-16T08-58-20-019a0c0d-0000-7000-8000-00000000c0e0.jsonl', '', 'Invented Codex past thread', 'Invented Codex past thread', '', 1792141100000, 1792141100, 0);
+insert into threads values ('019a0c0d-0000-7000-8000-00000000c0e1', '/tmp/agent-samples-work', 'vscode', '', '', 'archived', 'archived', '', 1792141000000, 1792141000, 1);
+insert into thread_spawn_edges values ('019a0c0d-0000-7000-8000-00000000c0de', '019a0c0d-0000-7000-8000-00000000c0df');

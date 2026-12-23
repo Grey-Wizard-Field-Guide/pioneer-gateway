@@ -1,0 +1,25 @@
+# The Gateway Service (and the Editor's page), from the release archive, used as shipped: the install
+# copies it to ~/.config/systemd/user/ and the archive unpacks into ~/.pioneer/bin/ (gateway/).
+# It reads ~/.pioneer/config (its port, data folder, "reachable" switch, where the Datalake Service is)
+# and its keys from ~/.pioneer/secrets. No flags: the agents offered only in development are off.
+[Unit]
+Description=Pioneer: the Gateway Service
+After=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.pioneer/bin/gateway
+# Keys' values live only here (NAME=value, owner-only); "-": a deployment may give them by environment.
+EnvironmentFile=-%h/.pioneer/secrets
+# The agents' adapters start through npx (Node, put in ~/.pioneer/bin by the install); an agent the person
+# installed is found through their login shell ($SHELL -lc 'command -v <the program its entry names>').
+Environment=PATH=%h/.pioneer/bin:%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.pioneer/bin/gateway/bin/agent-chat-host
+Restart=on-failure
+RestartSec=5
+# Running agents get the stop and a moment to land their turn's end.
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target

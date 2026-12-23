@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# The Gateway Service's release archive for the install:
+#
+#     deploy/archive <version> [arch ...]        e.g. deploy/archive 0.1.0   (arch: x86_64, aarch64; both by default)
+#
+# Writes release/<version>/ in this repository (not committed; ARCHIVE_OUT=<dir> writes there instead):
+#   gateway-<version>-<arch>.tar.zst   per machine type; unpacks to gateway/ (the install puts it in ~/.pioneer/bin/):
+#       bin/agent-chat-host            the Gateway Service (cargo --release --locked), built against glibc 2.39
+#       page/                          the Editor's page (dx bundle, web; the same for every machine type)
+#       agents.toml                    the ACP adapters this release runs and each agent's minimum (agents/agents.toml, generated)
+#       settings-list.toml             the Gateway Service's settings list (host/settings-list.toml)
+#       systemd/pioneer-gateway.service  the service file, used as shipped
+#       RELEASE.toml, COMMIT           version, commit, machine type, glibc, Rust
+#       LICENSE, NOTICE                Apache-2.0 licence and upstream notices
+#       THIRD-PARTY-RUST.md            every crate linked into the program and the page, with its licence
+#       THIRD-PARTY-PAGE.md            page assets (fonts, icons, emoji table, CSS, themes) and ONNX Runtime
+#       licences/                      licence texts for crates, ONNX Runtime, Unicode emoji data, Tailwind, themes
+#   gateway-<version>-<arch>.tar.zst.sha256   its sum, beside it (`sha256sum -c` reads it)
+#   SHA256SUMS, release.toml           every archive's sum; version, commit, built and skipped machine types
+#
+# Built in an Ubuntu 24.04 container (podman; deploy/archive-build/Containerfile), so the program needs no
+# glibc newer than 2.39 (the oldest supported target). Not zig: the host links ONNX Runtime's prebuilt
+# static library (dictation), which needs libstdc++. aarch64 is cross-built there (gcc-aarch64-linux-gnu).
+# Rust is this machine's own (~/.rustup, toolchain $TOOLCHAIN), mounted read-only.
+#
+# No harness: no harness-acp/, no checks/, no folder of this machine named in the program (the native
+# harness is behind --dev and off; its checkout default, PIONEER_HARNESS_REPO, is not set for this build).
+# With PIONEER_DEPLOY_FLAGS=release-reads-agent-entries nothing here names them: the program is built
+# with none of the build machine's variables (the container passes only the ones below), and the built program's own
+# entries (--agents-json) are read to prove no checkout is built in; no program folder an entry names ships.
+# The build is made from the committed files: a change not committed stops it (ARCHIVE_ALLOW_DIRTY=1
+# builds anyway and RELEASE.toml says dirty = true). Check the result with checks/release_check.py.
+set -euo pipefail
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+die() { echo "$*" >&2; exit 1; }
+deploy_flag() { [[ ",${PIONEER_DEPLOY_FLAGS:-}," == *",$1,"* ]]; }
+entries_read() {   # entries_read <host> [the command that runs that host here, when it isn't the host itself]
+    local host=$1 kind a b said
+    shift
+    [[ -x "$host" ]] || die "entries: no host at $host to read the agents' entries from"
+    (($#)) || set -- "$host"
+    said=$("$@" --agents-json | python3 -c '
+import json, re, sys
+entries = json.load(sys.stdin)
+if not entries or not all(isinstance(e.get("start_folders"), dict) and "checkout" in e for e in entries):
+    sys.exit("entries: this host does not say what its entries ship (start_folders, checkout)")
+programs, checkouts = [], {}
+for e in entries:
+    p = e["start_folders"].get("program")
+    if p is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", p): sys.exit(f"entries: {e['id']}: program folder {p!r} is not a folder name")
+        if p not in programs: programs.append(p)
+    c = e["checkout"]
+    if c is not None:
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", c["build_var"]): sys.exit(f"entries: {e['id']}: build variable {c['build_var']!r}")
+        checkouts.setdefault(c["build_var"], c.get("built_in") or "")
+for p in programs: print(f"program\t{p}\t")
+for v, b in checkouts.items(): print(f"checkout\t{v}\t{b}")
+') || die "entries: $host --agents-json could not be read"
+    PROGRAMS=() CHECKOUT_VARS=()
+    declare -gA CHECKOUT_BUILT_IN=()
+    while IFS=$'\t' read -r kind a b; do
+        case $kind in
+            program) PROGRAMS+=("$a") ;;
+            checkout) CHECKOUT_VARS+=("$a"); if [[ -n "$b" ]]; then CHECKOUT_BUILT_IN[$a]=$b; fi ;;
+        esac
+    done <<< "$said"
+}
+VER=${1:?usage: deploy/archive <version> [x86_64|aarch64 ...]}
+shift
+[[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || die "archive: $VER is not a version (0.1.0)"
+if (($#)); then ARCHS=("$@"); else ARCHS=(x86_64 aarch64); fi
+GLIBC=2.39
+TOOLCHAIN=${ARCHIVE_TOOLCHAIN:-1.95.0}
+IMAGE=localhost/pioneer-gateway-build:24.04
+OUT=${ARCHIVE_OUT:-$REPO/release/$VER}
+say() { printf 'archive :: %s\n' "$*"; }
+for t in podman zstd tar sha256sum python3 cargo objdump; do
+    command -v "$t" >/dev/null || die "archive: $t is not installed"
+done
+cd "$REPO"
+
+# --- what it is built from ------------------------------------------------------------------------------
+COMMIT=$(git rev-parse HEAD)
+DIRTY=false
+if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+    [[ ${ARCHIVE_ALLOW_DIRTY:-} == 1 ]] || { git status --short --untracked-files=no; die "archive: commit these first (or ARCHIVE_ALLOW_DIRTY=1)"; }
+    DIRTY=true
+fi
+EPOCH=$(git log -1 --format=%ct)
+say "version $VER from $COMMIT$([[ $DIRTY == true ]] && echo ' (with uncommitted changes)')"
+
+# --- the page (the same for every machine type) and the build machine ---------------------------------
+export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
+# The page's WebAssembly names its sources' folders (panic locations, and Dioxus's asset list keeps each
+# asset's absolute path), so it is built with this tree and the cargo folder seen at neutral places
+# (bubblewrap: /tmp/pioneer-src, /tmp/pioneer-cargo, on a private /tmp), and Rust's own folder mapped out.
+# The program is built in the container, where the folders already are /src, /cargo and /rustup.
+command -v bwrap >/dev/null || die "archive: bwrap (bubblewrap) is not installed"
+CH=${CARGO_HOME:-$HOME/.cargo}
+# At most ARCHIVE_CPUS cores (default 4) for the whole build: the page build (bwrap) is pinned, the container capped.
+# Uncapped container compiles can saturate every core and starve interactive sessions on the host.
+ARCHIVE_CPUS=${ARCHIVE_CPUS:-4}
+PIN=(taskset -c "$(( $(nproc) - ARCHIVE_CPUS ))-$(( $(nproc) - 1 ))" nice -n 19 ionice -c 3)
+REMAP="--remap-path-prefix=$HOME=/home/builder --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup --remap-path-prefix=/tmp/pioneer-cargo=/cargo --remap-path-prefix=/tmp/pioneer-src=/src"
+if deploy_flag release-reads-agent-entries; then
+    # The page links no agent's entry, so a checkout's build variable reaches only build.sh's own development
+    # host, which does not ship; the shipped program's entries are read after its build, below.
+    "${PIN[@]}" bwrap --dev-bind / / --tmpfs /tmp --bind "$REPO" /tmp/pioneer-src --bind "$CH" /tmp/pioneer-cargo --chdir /tmp/pioneer-src \
+        --setenv CARGO_HOME /tmp/pioneer-cargo --setenv PIONEER_HOME_SHORT "" \
+        --setenv RUSTFLAGS "$REMAP" \
+        ./build.sh
+else
+    "${PIN[@]}" bwrap --dev-bind / / --tmpfs /tmp --bind "$REPO" /tmp/pioneer-src --bind "$CH" /tmp/pioneer-cargo --chdir /tmp/pioneer-src \
+        --setenv CARGO_HOME /tmp/pioneer-cargo --setenv PIONEER_HARNESS_REPO "" --setenv PIONEER_HOME_SHORT "" \
+        --setenv RUSTFLAGS "$REMAP" \
+        ./build.sh
+fi
+podman image exists "$IMAGE" || podman build -t "$IMAGE" -f deploy/archive-build/Containerfile deploy/archive-build
+
+WORK=$OUT/.work
+rm -rf "$OUT"
+mkdir -p "$WORK"
+
+# Every crate linked into the program (for <target>) and the page (wasm32), plus third-party licence texts
+# (ONNX Runtime, fonts, icons, emoji table, CSS, colour palettes), LICENSE, and NOTICE. Fails closed if
+# any required licence file is missing.
+licences() {   # licences <rust target> <gateway-dir>
+    local lt_args=()
+    if [[ -n "${LICENCE_TEXTS_DIR:-}" ]]; then
+        [[ -d "${LICENCE_TEXTS_DIR}" ]] || die "archive: LICENCE_TEXTS_DIR does not exist: ${LICENCE_TEXTS_DIR}"
+        lt_args=(--licence-texts "$LICENCE_TEXTS_DIR")
+    fi
+    python3 "$REPO/deploy/collect-licences.py" --repo "$REPO" --target "$1" --out "$2" "${lt_args[@]}"
+}
+
+BUILT=()
+SKIPPED=()
+for arch in "${ARCHS[@]}"; do
+    case $arch in
+        x86_64) t=x86_64-unknown-linux-gnu; cross=() ;;
+        aarch64) t=aarch64-unknown-linux-gnu
+                 cross=(-e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc -e CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+                        -e CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ -e AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar) ;;
+        *) die "archive: no machine type $arch (x86_64, aarch64)" ;;
+    esac
+    say "the Gateway Service for $t (Ubuntu 24.04, Rust $TOOLCHAIN)"
+    # The worktree at /src, its own target/archive; this machine's cargo registry and Rust, read for the build.
+    HOST_REMAP="--remap-path-prefix=/src=/src --remap-path-prefix=/cargo=/cargo --remap-path-prefix=/rustup=/rustup --remap-path-prefix=/tmp=/home/builder --remap-path-prefix=$HOME=/home/builder"
+    if ! podman run --rm --cpus "${ARCHIVE_CPUS:-4}" --userns=keep-id -v "$REPO":/src -v "$HOME/.cargo":/cargo -v "$HOME/.rustup":/rustup:ro \
+            -e RUSTUP_TOOLCHAIN="$TOOLCHAIN" -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/cache \
+            -e RUSTC_WRAPPER= -e CARGO_BUILD_RUSTC_WRAPPER= -e CARGO_BUILD_JOBS="$ARCHIVE_CPUS" -e CARGO_TARGET_DIR=/src/target/archive \
+            -e RUSTFLAGS="$HOST_REMAP" "${cross[@]}" -w /src "$IMAGE" \
+            /cargo/bin/cargo build --release --locked -p host --target "$t" >&2; then
+        [[ $arch == x86_64 ]] && die "archive: x86_64 is required and did not build"
+        SKIPPED+=("$t|cargo build --target $t failed in the build container (see its output)")
+        continue
+    fi
+    bin=$REPO/target/archive/$t/release/agent-chat-host
+    need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+    [[ $(printf '%s\n%s\n' "$need" "$GLIBC" | sort -V | tail -1) == "$GLIBC" ]] || die "archive: $t needs glibc $need, newer than $GLIBC"
+    # The program's own entries (B16): no checkout of the build machine built in, read for every machine type.
+    # Another machine type's program is read in the build container, which has that type's libraries
+    # (QEMU_LD_PREFIX), through this machine's binfmt emulation; if it can't run there, the archive stops.
+    if deploy_flag release-reads-agent-entries; then
+        if [[ $arch == "$(uname -m)" ]]; then
+            entries_read "$bin"
+        else
+            entries_read "$bin" podman run --rm --userns=keep-id -v "$REPO/target/archive/$t/release":/b:ro \
+                -e QEMU_LD_PREFIX="/usr/$arch-linux-gnu" "$IMAGE" /b/agent-chat-host
+        fi
+        for v in "${CHECKOUT_VARS[@]}"; do
+            [[ -z "${CHECKOUT_BUILT_IN[$v]:-}" ]] || die "archive: $t names a checkout of this machine (${CHECKOUT_BUILT_IN[$v]}, from $v)"
+        done
+        say "entries: no checkout built in (${CHECKOUT_VARS[*]:-none} unset); program folders not shipped: ${PROGRAMS[*]:-none}"
+    fi
+    STAGE=$WORK/$arch
+    G=$STAGE/gateway
+    mkdir -p "$G/bin" "$G/systemd"
+    install -m 755 "$bin" "$G/bin/agent-chat-host"
+    strip --strip-debug "$G/bin/agent-chat-host" 2>/dev/null || true
+    cp -a chat/dist/public "$G/page"
+    install -m 644 agents/agents.toml "$G/agents.toml"
+    install -m 644 host/settings-list.toml "$G/settings-list.toml"
+    install -m 644 deploy/systemd/pioneer-gateway.service "$G/systemd/pioneer-gateway.service"
+    echo "$COMMIT" > "$G/COMMIT"
+    cat > "$G/RELEASE.toml" <<EOF
+part = "gateway"
+version = "$VER"
+commit = "$COMMIT"
+dirty = $DIRTY
+target = "$t"
+glibc = "$GLIBC"
+rust = "$TOOLCHAIN"
+EOF
+    licences "$t" "$G"
+    find "$G" -type d -exec chmod 755 {} +
+    a=gateway-$VER-$arch.tar.zst
+    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -C "$STAGE" -cf - gateway | zstd -19 -T0 -q -o "$OUT/$a"
+    ( cd "$OUT" && sha256sum "$a" > "$a.sha256" )
+    say "$a: $(du -h "$OUT/$a" | cut -f1), glibc $need or newer"
+    BUILT+=("$t")
+done
+
+# --- sums and the release's record ----------------------------------------------------------------------
+cd "$OUT"
+sha256sum -- *.tar.zst > SHA256SUMS
+{
+    echo "version = \"$VER\""
+    echo "commit = \"$COMMIT\""
+    echo "dirty = $DIRTY"
+    echo "built = \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+    echo "glibc = \"$GLIBC\""
+    echo "rust = \"$TOOLCHAIN\""
+    printf 'targets = [%s]\n' "$(printf '"%s", ' "${BUILT[@]}" | sed 's/, $//')"
+    for s in "${SKIPPED[@]}"; do
+        printf '\n[[skipped]]\ntarget = "%s"\nwhy = "%s"\n' "${s%%|*}" "${s#*|}"
+    done
+    for a in *.tar.zst; do
+        printf '\n[[archive]]\nfile = "%s"\nbytes = %s\nsha256 = "%s"\n' "$a" "$(stat -c %s "$a")" "$(sha256sum "$a" | cut -d' ' -f1)"
+    done
+} > release.toml
+rm -rf "$WORK"
+say "done: $OUT"
+cat SHA256SUMS

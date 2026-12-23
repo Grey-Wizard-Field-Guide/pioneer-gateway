@@ -1,0 +1,346 @@
+# The Gateway Service's settings list (the the installer's "Stage 1: the settings format", agreed).
+#
+# The one description of every setting the Gateway Service keeps in its own state (`<state>/settings.json`):
+# its key, type, range or choices, and default. The settings calls (GET/PUT/DELETE /settings/<key>) check every
+# write against it, and answer each setting's default from it. It ships with the Gateway Service.
+#
+# A key is dotted. `<id>` is an agent's id (`codex`, `claude`, `harness/builder`); `<path>` an absolute folder
+# path, which runs to the end of the key. A setting with no `default` and `nullable = true` defaults to null.
+#
+# Types: number (min, max, step) · integer (min, max; `at_least` names another key it may not be below) ·
+# bool · choice (choices) · list (of text; `item`: domain or folder) · words ([{ word, shows_as }]) · text (one line) · folder (a folder's own
+# settings) · speech (where dictation's speech goes) · model_service ({ protocol, url, model, key_env }).
+
+list = 1
+
+[[setting]]
+key = "appearance.ui_px"
+type = "number"
+min = 10.0
+max = 22.0
+step = 0.5
+default = 13.0
+readers = "the Editor"
+about = "Text size of menus, lists and headers"
+
+[[setting]]
+key = "appearance.chat_px"
+type = "number"
+min = 10.0
+max = 22.0
+step = 0.5
+default = 13.0
+readers = "the Editor"
+about = "Text size of replies, your messages and thinking"
+
+[[setting]]
+key = "appearance.code_px"
+type = "number"
+min = 10.0
+max = 22.0
+step = 0.5
+default = 11.5
+readers = "the Editor"
+about = "Text size of code, tool output and the Code view"
+
+[[setting]]
+key = "appearance.density"
+type = "choice"
+choices = ["comfortable", "compact"]
+default = "comfortable"
+readers = "the Editor"
+about = "Density"
+
+[[setting]]
+key = "appearance.reply_width"
+type = "choice"
+choices = ["80", "100", "120", "pane"]
+default = "120"
+readers = "the Editor"
+about = "How wide prose in a reply runs"
+
+[[setting]]
+key = "appearance.colours"
+type = "choice"
+choices = [
+  "tokyo-night",
+  "tokyo-night-storm",
+  "catppuccin-mocha",
+  "catppuccin-macchiato",
+  "gruvbox-dark",
+  "nord",
+  "dracula",
+  "one-dark-pro",
+  "solarized-dark",
+  "rose-pine",
+  "kanagawa",
+  "everforest-dark",
+  "noctis",
+  "high-contrast-dark",
+  "pioneer-light",
+  "catppuccin-latte",
+  "solarized-light",
+  "gruvbox-light",
+  "rose-pine-dawn",
+  "github-light",
+]
+default = "tokyo-night"
+readers = "the Editor"
+about = "Colours"
+
+[[setting]]
+key = "appearance.panel_top_title"
+type = "bool"
+default = true
+readers = "the Editor"
+about = "Panel Top Session Title: each chat pane's name on its own line at the top of its header (read only while the panel-top-title development flag is on)"
+
+[[setting]]
+key = "folding.subagents"
+type = "choice"
+choices = ["fold", "keep_open"]
+default = "fold"
+readers = "the Editor"
+about = "A sub-agent's branch when it finishes"
+
+[[setting]]
+key = "folding.tools"
+type = "choice"
+choices = ["fold", "keep_open"]
+default = "keep_open"
+readers = "the Editor"
+about = "An edit's or a command's card when it finishes"
+
+[[setting]]
+key = "folding.thinking_open"
+type = "bool"
+default = false
+readers = "the Editor"
+about = "Thinking starts open"
+
+[[setting]]
+key = "folding.output_lines"
+type = "integer"
+min = 1
+nullable = true
+readers = "the Editor"
+about = "Long output folds to this many lines (null: over 8 KB folds to 40 lines)"
+
+[[setting]]
+key = "folding.remember"
+type = "bool"
+default = true
+readers = "the Editor"
+about = "What you open or close is kept per chat"
+
+[[setting]]
+key = "chat.checkin_amber"
+type = "integer"
+min = 1
+default = 60
+readers = "the Editor"
+about = "Minutes since the last commit before the check-in turns amber"
+
+[[setting]]
+key = "chat.checkin_red"
+type = "integer"
+min = 1
+at_least = "chat.checkin_amber"
+default = 240
+readers = "the Editor"
+about = "Minutes since the last commit before the check-in turns red"
+
+[[setting]]
+key = "chat.own_tab"
+type = "list"
+item = "domain"
+default = ["github.com", "google.com", "x.com", "news.ycombinator.com", "docs.anthropic.com", "ollama.com"]
+readers = "the Editor"
+about = "Domains whose links open in their own browser tab"
+
+[[setting]]
+key = "chat.pages_outside"
+type = "choice"
+choices = ["folder-only", "named", "listed", "any"]
+default = "named"
+readers = "the Gateway Service"
+about = "Pages Codex shows that are outside the chat's folder"
+
+[[setting]]
+key = "chat.pages_allowed"
+type = "list"
+item = "folder"
+default = []
+readers = "the Gateway Service"
+about = "The folders pages may open from when pages_outside is listed"
+
+[[setting]]
+key = "chat.favorite_folders"
+type = "list"
+item = "folder"
+default = []
+readers = "the Editor"
+about = "Pinned favorite folders shown in the Folder Picker"
+
+[[setting]]
+key = "chat.idle_shutdown"
+type = "bool"
+default = true
+readers = "the Gateway Service"
+about = "Chats left truly idle shut down by themselves (no turn, background work or question open)"
+
+[[setting]]
+key = "chat.idle_minutes"
+type = "number"
+min = 0.05
+default = 30.0
+readers = "the Gateway Service"
+about = "Minutes a chat sits truly idle before it shuts down by itself"
+
+[[setting]]
+key = "switches.notify_waiting"
+type = "bool"
+default = true
+readers = "the Editor"
+about = "Notify when a chat waits on you"
+
+[[setting]]
+key = "switches.notify_finished"
+type = "bool"
+default = true
+readers = "the Editor"
+about = "Notify when a chat finishes"
+
+[[setting]]
+key = "switches.dictation"
+type = "bool"
+default = true
+readers = "the Gateway Service"
+about = "Dictation on or off"
+
+[[setting]]
+key = "switches.memory"
+type = "bool"
+default = true
+readers = "the Gateway Service"
+about = "Memory capture on or off"
+
+[[setting]]
+key = "safe_share.words"
+type = "words"
+default = []
+readers = "the Editor"
+about = "Safe-Share: words hidden in a window that is on, each with what it shows as (blank: ‹name›)"
+
+[[setting]]
+key = "safe_share.copy_real"
+type = "bool"
+default = false
+readers = "the Editor"
+about = "Safe-Share: Copy buttons give the real text in a window that is on"
+
+[[setting]]
+key = "agents.<id>.on"
+type = "bool"
+default = true
+readers = "the Editor"
+about = "Offered in New chat"
+
+[[setting]]
+key = "agents.<id>.start_mode"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The mode the agent's new chats start in (null: the agent's own)"
+
+[[setting]]
+key = "agents.<id>.model"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The agent's default model (null: the agent's own)"
+
+[[setting]]
+key = "agents.<id>.effort"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The agent's default effort (null: the agent's own)"
+
+[[setting]]
+key = "agents.<id>.folder"
+type = "choice"
+choices = ["own", "pioneer"]
+nullable = true
+readers = "the Gateway Service, the Editor"
+about = "Which folder the agent keeps its settings, chats and sign-in in: its own install's (null or own) or Pioneer's own for it (pioneer)"
+
+[[setting]]
+key = "agents.<id>.terms_seen"
+type = "bool"
+default = false
+readers = "the Editor"
+about = "The agent's terms (its agents.toml licence and note) were shown at its first New chat and the person went on (R15)"
+
+[[setting]]
+key = "folders.<path>"
+type = "folder"
+default = {}
+readers = "the Gateway Service, the Editor"
+about = "A folder's own settings, reaching the folders inside it unless a closer one sets them"
+
+[[setting]]
+key = "models.dictation"
+type = "speech"
+default = { kind = "nothing" }
+readers = "the Gateway Service"
+about = "Where dictation's speech goes"
+
+[[setting]]
+key = "dictation.hotkey"
+type = "hotkey"
+default = { ctrl = true, alt = false, shift = false, code = "Space" }
+readers = "the Editor"
+about = "Push-to-talk keyboard shortcut for voice dictation"
+
+[[setting]]
+key = "dictation.instant_unfocused_space"
+type = "bool"
+default = true
+readers = "the Editor"
+about = "Holding Space outside text boxes starts dictation immediately"
+
+[[setting]]
+key = "harness.agents.<id>"
+type = "model_service"
+nullable = true
+readers = "the native harness"
+about = "The model service a native harness agent uses (null: not connected)"
+
+[[setting]]
+key = "agents.codex.executable"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The person's own Codex the Gateway Service starts (null: `codex` on the login shell's PATH); read at its start"
+
+[[setting]]
+key = "agents.claude.executable"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The person's own Claude Code the Gateway Service starts (null: `claude` on the login shell's PATH); read at its start"
+
+[[setting]]
+key = "agents.antigravity.executable"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The person's own Antigravity CLI the Gateway Service starts (null: `agy` on the login shell's PATH); read at its start"
+
+[[setting]]
+key = "agents.opencode.executable"
+type = "text"
+nullable = true
+readers = "the Gateway Service"
+about = "The person's own OpenCode CLI the Gateway Service starts (null: `opencode` on the login shell's PATH); read at its start"

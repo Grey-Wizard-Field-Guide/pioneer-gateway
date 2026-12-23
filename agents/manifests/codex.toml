@@ -1,0 +1,45 @@
+# Codex (OpenAI) — Pure TOML Agent Manifest (ACP v2 via @agentclientprotocol/codex-acp@2.14.1).
+id = "codex"
+kind = "codex"
+label = "codex"
+learns_options = true
+
+[look]
+name = "Codex"
+short = "codex"
+icon = "prompt"
+colour = "agent-codex"
+hex = "#7dcfff"
+path = "M4.3 5.2 7.1 8l-2.8 2.8M8.6 11h3.3"
+
+[launch]
+program = "codex"
+adapter = "@agentclientprotocol/codex-acp@2.14.1"
+argv = ["npx", "-y", "@agentclientprotocol/codex-acp@2.14.1"]
+hand_env = "CODEX_PATH"
+setting = "agents.codex.executable"
+minimum = "0.166.0"
+download = "https://learn.chatgpt.com/docs/codex/cli"
+extra_env = { CODEX_ACP_PROMPT_SUGGESTIONS = "false" }
+
+[acp]
+protocol = "v2"
+
+[auth]
+what = "ChatGPT login"
+how = "codex login"
+
+[footprint]
+home_rw = [".codex"]
+env_override = "CODEX_HOME"
+shared_ro = [".agents", ".config/dt"]
+
+[media]
+images = true
+files = true
+blobs = true
+says = "images and files"
+
+[quirks]
+says = "ACP v2 adapter (@agentclientprotocol/codex-acp 2.14.1)"
+steering = "told to the running turn"

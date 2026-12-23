@@ -1,0 +1,28 @@
+# The ACP adapters this release of the Gateway Service runs, and the oldest version of the person's own
+# agent each one supports. Kept in sync with agents/manifests/*.toml (verified by `cargo test -p agents`).
+
+[codex]
+adapter = "@agentclientprotocol/codex-acp@2.14.1"
+minimum = "0.166.0"
+download = "https://learn.chatgpt.com/docs/codex/cli"
+
+[claude]
+adapter = "@agentclientprotocol/claude-agent-acp@0.117.1"
+minimum = "2.1.322"
+download = "https://code.claude.com/docs/en/setup"
+
+[antigravity]
+changes = ["attach-while-steering"]
+name = "Antigravity"
+program = "agy"
+minimum = "1.5.17"
+download = "https://antigravity.google/docs/getting-started?tab=cli"
+licence = "https://antigravity.google/terms"
+note = "Google's; Google uses your Interactions to improve its products unless you turn this off in Antigravity's settings"
+
+[opencode]
+flag = "agent-opencode"
+name = "OpenCode"
+program = "opencode"
+minimum = "1.0.0"
+download = "https://opencode.ai"

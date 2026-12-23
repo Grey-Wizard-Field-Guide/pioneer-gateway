@@ -1,0 +1,2 @@
+{"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Invented Codex past thread"}]}}
+{"type": "event_msg", "payload": {"type": "turn_aborted"}}

@@ -1,0 +1,6 @@
+[application]
+name = "chat"
+default_platform = "web"
+
+[web.app]
+title = "Pioneer Engine"

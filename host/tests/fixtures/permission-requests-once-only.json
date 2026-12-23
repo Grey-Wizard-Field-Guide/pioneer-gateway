@@ -1,0 +1,64 @@
+[
+  {
+    "sessionId": "12345678-0000-4ef2-aef3-000000000001",
+    "toolCall": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_15505066210528677802",
+      "name": "run_command",
+      "args": {
+        "CommandLine": "echo hello-probe",
+        "WaitMsBeforeAsync": 5000,
+        "toolSummary": "Echo hello-probe"
+      },
+      "status": "pending",
+      "kind": "execute",
+      "title": "echo hello-probe",
+      "rawInput": {
+        "CommandLine": "echo hello-probe",
+        "WaitMsBeforeAsync": 5000,
+        "toolSummary": "Echo hello-probe"
+      }
+    },
+    "options": [
+      {
+        "optionId": "allow",
+        "name": "Allow",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "deny",
+        "name": "Deny",
+        "kind": "reject_once"
+      }
+    ]
+  },
+  {
+    "sessionId": "12345678-0000-4ef2-aef3-000000000001",
+    "toolCall": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_15505066210528677637",
+      "name": "mcp_standin_probe_ping",
+      "args": {
+        "toolSummary": "Standin probe ping"
+      },
+      "status": "pending",
+      "kind": "other",
+      "title": "Run mcp_standin_probe_ping",
+      "rawInput": {
+        "toolSummary": "Standin probe ping"
+      }
+    },
+    "options": [
+      {
+        "optionId": "allow",
+        "name": "Allow",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "deny",
+        "name": "Deny",
+        "kind": "reject_once"
+      }
+    ]
+  }
+]

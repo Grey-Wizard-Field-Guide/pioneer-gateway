@@ -1,0 +1,63 @@
+# OpenCode — Pure TOML Agent Manifest (zero Rust crate required).
+# Built-in ACP v1 server (`opencode acp`).
+id = "opencode"
+kind = "opencode"
+label = "opencode"
+flag = "agent-opencode"
+learns_options = true
+
+[look]
+name = "OpenCode"
+short = "opencode"
+icon = "terminal"
+colour = "agent-opencode"
+hex = "#9ece6a"
+path = "M3.2 4.8 6.8 8 3.2 11.2M8.4 11.2H12.8"
+
+[launch]
+program = "opencode"
+argv = ["opencode", "acp"]
+setting = "agents.opencode.executable"
+minimum = "1.0.0"
+source = "OpenCode CLI's built-in ACP server (opencode acp)"
+download = "https://opencode.ai"
+
+[acp]
+protocol = "v1"
+
+[auth]
+what = "OpenCode provider login"
+how = "opencode auth login"
+
+[folder]
+env = { XDG_DATA_HOME = "{dir}/data", XDG_CONFIG_HOME = "{dir}/config", XDG_STATE_HOME = "{dir}/state", XDG_CACHE_HOME = "{dir}/cache" }
+make = ["{dir}/data", "{dir}/config", "{dir}/state", "{dir}/cache"]
+
+[footprint]
+home_rw = [".config/opencode", ".local/share/opencode", ".local/state/opencode", ".cache/opencode"]
+isolated_rw = ["data", "config", "state", "cache"]
+shared_ro = [".agents", ".config/dt"]
+
+[media]
+images = true
+files = true
+blobs = true
+says = "images and files"
+
+[quirks]
+says = "none: a plain ACP v1 client (opencode acp)"
+steering = "told to the running turn (ACP)"
+
+[memory]
+label = "pioneer"
+capture_label = "opencode"
+called = "harness chat"
+capture_called = "OpenCode chat"
+says = "this app sends its record of each chat to this instance's store, labelled pioneer, as opencode__chat-<session>"
+
+[why_not]
+state = 'known when a chat opens: it answers "Authentication required" if not signed in (sign in by running `opencode auth login` in a terminal)'
+sessions = "not yet: its past conversations are read through ACP once supported; none of its files is read"
+history = "this app's own record of each chat; none of its files is read"
+subagents = "none of its own records is read; live ones show as it reports them"
+elsewhere = "not probed: none of its files or processes is read"

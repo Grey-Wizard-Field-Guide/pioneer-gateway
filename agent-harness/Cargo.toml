@@ -1,0 +1,25 @@
+[package]
+name = "agent-harness"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Our harness's two agents (harness-acp): their entries and the terminal talk reader"
+
+# Its place in the agent list (`agents/generate.py` writes the list from every agent crate's table): where New chat
+# offers it among the others (`order`, lowest first), and each entry it gives, its static's name, id and kind (the
+# list's test holds them to the entries themselves; the script fails on an id or a kind two crates declare).
+[package.metadata.agent]
+order = 10
+entries = [
+  { entry = "BUILDER", id = "harness/builder", kind = "harness" },
+  { entry = "AGENT1", id = "harness/agent1", kind = "harness" },
+]
+
+[dependencies]
+agent-slots = { path = "../agent-slots" }
+agent-client-protocol-schema = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# The behaviour suite, run on this crate's own samples (samples/).
+agent-slots = { path = "../agent-slots", features = ["suite"] }

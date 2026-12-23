@@ -1,0 +1,5 @@
+{"type": "user", "cwd": "/tmp/agent-samples-work", "entrypoint": "cli", "timestamp": "2026-10-16T09:00:00.000Z", "message": {"content": "Invented Claude conversation: find greet"}}
+{"type": "assistant", "timestamp": "2026-10-16T09:00:01.000Z", "message": {"content": [{"type": "tool_use", "id": "toolu_01Sample", "name": "Agent", "input": {"description": "Find greet", "prompt": "Find which file defines greet.", "subagent_type": "Explore"}}]}}
+{"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "a side line, not this thread"}]}}
+{"type": "assistant", "timestamp": "2026-10-16T09:00:05.000Z", "message": {"content": [{"type": "text", "text": "greet returns hello."}]}}
+{"type": "ai-title", "aiTitle": "Invented Claude conversation"}

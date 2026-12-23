@@ -1,0 +1,46 @@
+# Claude Code (Anthropic) — Pure TOML Agent Manifest (ACP v2 via @agentclientprotocol/claude-agent-acp@0.117.1).
+id = "claude"
+kind = "claude"
+label = "claude"
+learns_options = true
+
+[look]
+name = "Claude"
+short = "claude"
+icon = "star"
+colour = "agent-claude"
+hex = "#ff9e64"
+path = "M8 3.3v9.4M3.3 8h9.4M4.7 4.7l6.6 6.6M11.3 4.7l-6.6 6.6"
+
+[launch]
+program = "claude"
+adapter = "@agentclientprotocol/claude-agent-acp@0.117.1"
+argv = ["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.117.1"]
+hand_env = "CLAUDE_CODE_EXECUTABLE"
+setting = "agents.claude.executable"
+minimum = "2.1.322"
+download = "https://code.claude.com/docs/en/setup"
+extra_env = { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION = "false" }
+
+[acp]
+protocol = "v2"
+
+[auth]
+what = "Claude login"
+how = "claude, then /login"
+
+[footprint]
+home_rw = [".claude", ".claude.json"]
+env_override = "CLAUDE_CONFIG_DIR"
+shared_ro = [".agents", ".config/dt"]
+
+[media]
+images = true
+files = true
+blobs = false
+image_limit = 10485760
+says = "images and text files; other files go as links"
+
+[quirks]
+says = "ACP v2 adapter (@agentclientprotocol/claude-agent-acp 0.117.1)"
+steering = "told to the running turn"

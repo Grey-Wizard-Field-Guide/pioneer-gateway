@@ -1,0 +1,19 @@
+# The agent chat: its own workspace, because the repository root workspace excludes `local docs
+#
+#   wire  — the one WebSocket's messages (host <-> page); shared by both sides, compiles native and wasm
+#   host  — the agent host: native Rust, serves the page and the WebSocket, starts agents over ACP on stdio
+#   chat  — the Dioxus 0.7.10 web crate: the chat components (lib) and the page that mounts them (bin)
+#   agent-types  — the plain types the agents' entries share with the page's messages (wire re-exports them)
+#   agent-slots  — the interface between host and the agents: each agent's entry, its slots, the shared readers
+#   agent-*      — one crate per agent (each folder agent-<name> with a [package.metadata.agent] table), depending only
+#                  on agent-slots; agent-types and agent-slots match the same pattern
+#   agents       — the list of agents, generated from the agent crates by agents/generate.py (with the release's
+#                  agents.toml); the Gateway reads the list from it and names no agent
+[workspace]
+resolver = "3"
+members = ["wire", "host", "chat", "agents", "agent-*"]
+
+[workspace.dependencies]
+agent-client-protocol-schema = { version = "=1.24.0", default-features = false, features = ["unstable_end_turn_token_usage", "unstable_session_fork", "unstable_session_options", "unstable_session_status", "unstable_quota", "unstable_llm_providers"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.152"

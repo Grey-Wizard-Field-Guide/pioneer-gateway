@@ -1,0 +1,1166 @@
+@import "tailwindcss";
+@source "./src";
+
+/* The house theme: Tokyo Night accents on dark, the values of the plan's mockups
+   (docs/site/assets/fig-agent-chat-workspace.html). Components name colours only through these. */
+@theme {
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-bg: #0d1017;
+  --color-panel: #10141b;
+  --color-card: #151a24;
+  --color-raised: #1a2030;
+  --color-line: #1f2533;
+  --color-line2: #2a3142;
+
+  --color-fg-strong: #e7ecf2;
+  --color-fg: #c0caf5;
+  --color-fg-soft: #a9b1d6;
+  --color-fg-dim: #9aa5ce;
+  --color-muted: #737aa2;
+  --color-faint: #565f89;
+  --color-ghost: #3b4261;
+
+  --color-blue: #7aa2f7;
+  --color-blue-deep: #6a8fe0;
+  --color-blue-edge: #5a7dc8;
+  --color-accent-ink: #0b0e14;
+  --color-purple: #bb9af7;
+  --color-cyan: #7dcfff;
+  --color-green: #9ece6a;
+  --color-orange: #ff9e64;
+  --color-yellow: #e0af68;
+  --color-red: #f7768e;
+  --color-code-inline: #161a26;
+  --color-mention: #1d2236;
+  /* Group 2, from the permission, review and sub-agent mockups. */
+  --color-code: #0b0e14;
+  --color-gate: #191510;
+  --color-gate-edge: #6b5220;
+  --color-gate-deep: #0d0b08;
+  --color-gate-key: #2a2214;
+  --color-gate-dim: #8c7a55;
+  --color-gate-opt: #211b12;
+  --color-gate-opt-edge: #3a3122;
+  --color-gate-go-ink: #16110a;
+  --color-gate-go-key: #c99a55;
+  --color-gate-go-key-edge: #a77f45;
+  --color-diff-add: rgba(158, 206, 106, 0.09);
+  --color-diff-add-ink: #c3e88d;
+  --color-diff-del: rgba(247, 118, 142, 0.09);
+  --color-diff-del-ink: #e3a1ad;
+  --color-diff-hunk: rgba(122, 162, 247, 0.06);
+  --color-result: rgba(158, 206, 106, 0.05);
+  --color-subtask: rgba(187, 154, 247, 0.08);
+  /*  Code's tree lines (fig-agent-chat-tree-lines).*/
+  --color-tree-line: #2f3b5a;
+  /*  File heat (fig-agent-chat-heat): one neutral warm colour, no colour per agent.*/
+  --color-heat: #ff9e64;
+
+  --color-agent-harness: var(--color-green);
+  --color-agent-codex: var(--color-cyan);
+  --color-agent-claude: var(--color-orange);
+  --color-agent-antigravity: var(--color-yellow);
+}
+
+/* Standard developer colour palettes (14 Dark + 6 Light). Default tokyo-night stays in @theme. */
+html:has(#chat-root[data-colours="tokyo-night-storm"]) {
+  --color-bg: #24283b;
+  --color-panel: #1f2335;
+  --color-card: #1f2335;
+  --color-raised: #292e42;
+  --color-line: #2f354d;
+  --color-line2: #3b4261;
+  --color-fg-strong: #eef2ff;
+  --color-fg: #c0caf5;
+  --color-fg-soft: #b4bdf0;
+  --color-fg-dim: #a9b1d6;
+  --color-muted: #7c85b0;
+  --color-faint: #5e678f;
+  --color-ghost: #414868;
+  --color-blue: #7aa2f7;
+  --color-blue-deep: #6a8fe0;
+  --color-blue-edge: #5a7dc8;
+  --color-accent-ink: #161926;
+  --color-purple: #bb9af7;
+  --color-cyan: #7dcfff;
+  --color-green: #9ece6a;
+  --color-orange: #ff9e64;
+  --color-yellow: #e0af68;
+  --color-red: #f7768e;
+  --color-code-inline: #1c2030;
+  --color-mention: #282e45;
+  --color-code: #1a1e2e;
+  --color-diff-add: rgba(158, 206, 106, 0.10);
+  --color-diff-add-ink: #c3e88d;
+  --color-diff-del: rgba(247, 118, 142, 0.10);
+  --color-diff-del-ink: #f999ab;
+  --color-diff-hunk: rgba(122, 162, 247, 0.06);
+  --color-result: rgba(158, 206, 106, 0.05);
+  --color-subtask: rgba(187, 154, 247, 0.08);
+  --color-tree-line: #3b4261;
+  --color-heat: #ff9e64;
+}
+
+html:has(#chat-root[data-colours="catppuccin-mocha"]) {
+  --color-bg: #1e1e2e;
+  --color-panel: #181825;
+  --color-card: #313244;
+  --color-raised: #3b3d52;
+  --color-line: #313244;
+  --color-line2: #45475a;
+  --color-fg-strong: #f5f7ff;
+  --color-fg: #cdd6f4;
+  --color-fg-soft: #bac2de;
+  --color-fg-dim: #bac2de;
+  --color-muted: #9399b2;
+  --color-faint: #7f849c;
+  --color-ghost: #585b70;
+  --color-blue: #89b4fa;
+  --color-blue-deep: #74a3f0;
+  --color-blue-edge: #5e8ee0;
+  --color-accent-ink: #11111b;
+  --color-purple: #cba6f7;
+  --color-cyan: #89dceb;
+  --color-green: #a6e3a1;
+  --color-orange: #fab387;
+  --color-yellow: #f9e2af;
+  --color-red: #f38ba8;
+  --color-code-inline: #262637;
+  --color-mention: #2a2b3d;
+  --color-code: #11111b;
+  --color-diff-add: rgba(166, 227, 161, 0.10);
+  --color-diff-add-ink: #a6e3a1;
+  --color-diff-del: rgba(243, 139, 168, 0.10);
+  --color-diff-del-ink: #f38ba8;
+  --color-diff-hunk: rgba(137, 180, 250, 0.06);
+  --color-result: rgba(166, 227, 161, 0.05);
+  --color-subtask: rgba(203, 166, 247, 0.08);
+  --color-tree-line: #45475a;
+  --color-heat: #fab387;
+}
+
+html:has(#chat-root[data-colours="catppuccin-macchiato"]) {
+  --color-bg: #24273a;
+  --color-panel: #1e2030;
+  --color-card: #363a4f;
+  --color-raised: #414559;
+  --color-line: #363a4f;
+  --color-line2: #494d64;
+  --color-fg-strong: #f4f7ff;
+  --color-fg: #cad3f5;
+  --color-fg-soft: #b8c0e0;
+  --color-fg-dim: #b8c0e0;
+  --color-muted: #939ab7;
+  --color-faint: #8087a2;
+  --color-ghost: #5b6078;
+  --color-blue: #8aadf4;
+  --color-blue-deep: #769be8;
+  --color-blue-edge: #6287d4;
+  --color-accent-ink: #181926;
+  --color-purple: #c6a0f6;
+  --color-cyan: #91d7e3;
+  --color-green: #a6da95;
+  --color-orange: #f5a97f;
+  --color-yellow: #eed49f;
+  --color-red: #ed8796;
+  --color-code-inline: #2b2f45;
+  --color-mention: #30344c;
+  --color-code: #181926;
+  --color-diff-add: rgba(166, 218, 149, 0.10);
+  --color-diff-add-ink: #a6da95;
+  --color-diff-del: rgba(237, 135, 150, 0.10);
+  --color-diff-del-ink: #ed8796;
+  --color-diff-hunk: rgba(138, 173, 244, 0.06);
+  --color-result: rgba(166, 218, 149, 0.05);
+  --color-subtask: rgba(198, 160, 246, 0.08);
+  --color-tree-line: #494d64;
+  --color-heat: #f5a97f;
+}
+
+html:has(#chat-root[data-colours="gruvbox-dark"]) {
+  --color-bg: #282828;
+  --color-panel: #1d2021;
+  --color-card: #3c3836;
+  --color-raised: #494340;
+  --color-line: #3c3836;
+  --color-line2: #504945;
+  --color-fg-strong: #fbf1c7;
+  --color-fg: #ebdbb2;
+  --color-fg-soft: #d5c4a1;
+  --color-fg-dim: #d5c4a1;
+  --color-muted: #a89984;
+  --color-faint: #928374;
+  --color-ghost: #665c54;
+  --color-blue: #8fb3a6;
+  --color-blue-deep: #789e91;
+  --color-blue-edge: #63877b;
+  --color-accent-ink: #1d2021;
+  --color-purple: #d3869b;
+  --color-cyan: #8ec07c;
+  --color-green: #b8bb26;
+  --color-orange: #fe8019;
+  --color-yellow: #fabd2f;
+  --color-red: #fc7e74;
+  --color-code-inline: #32302f;
+  --color-mention: #3c3836;
+  --color-code: #1d2021;
+  --color-diff-add: rgba(184, 187, 38, 0.10);
+  --color-diff-add-ink: #b8bb26;
+  --color-diff-del: rgba(252, 126, 116, 0.10);
+  --color-diff-del-ink: #fc7e74;
+  --color-diff-hunk: rgba(143, 179, 166, 0.06);
+  --color-result: rgba(184, 187, 38, 0.05);
+  --color-subtask: rgba(211, 134, 155, 0.08);
+  --color-tree-line: #504945;
+  --color-heat: #fe8019;
+}
+
+html:has(#chat-root[data-colours="nord"]) {
+  --color-bg: #2e3440;
+  --color-panel: #272c36;
+  --color-card: #3b4252;
+  --color-raised: #434c5e;
+  --color-line: #3b4252;
+  --color-line2: #4c566a;
+  --color-fg-strong: #eceff4;
+  --color-fg: #e5e9f0;
+  --color-fg-soft: #d8dee9;
+  --color-fg-dim: #d8dee9;
+  --color-muted: #a5b1c5;
+  --color-faint: #8b98ae;
+  --color-ghost: #616e88;
+  --color-blue: #88c0d0;
+  --color-blue-deep: #74aec0;
+  --color-blue-edge: #5e98aa;
+  --color-accent-ink: #1e222a;
+  --color-purple: #b48ead;
+  --color-cyan: #8fbcbb;
+  --color-green: #a3be8c;
+  --color-orange: #d08770;
+  --color-yellow: #ebcb8b;
+  --color-red: #f09aa2;
+  --color-code-inline: #353c4a;
+  --color-mention: #3b4252;
+  --color-code: #242933;
+  --color-diff-add: rgba(163, 190, 140, 0.10);
+  --color-diff-add-ink: #a3be8c;
+  --color-diff-del: rgba(240, 154, 162, 0.10);
+  --color-diff-del-ink: #f09aa2;
+  --color-diff-hunk: rgba(136, 192, 208, 0.06);
+  --color-result: rgba(163, 190, 140, 0.05);
+  --color-subtask: rgba(180, 142, 173, 0.08);
+  --color-tree-line: #4c566a;
+  --color-heat: #d08770;
+}
+
+html:has(#chat-root[data-colours="dracula"]) {
+  --color-bg: #282a36;
+  --color-panel: #21222c;
+  --color-card: #44475a;
+  --color-raised: #4d5066;
+  --color-line: #3a3d4e;
+  --color-line2: #52566e;
+  --color-fg-strong: #f8f8f2;
+  --color-fg: #f0f0ea;
+  --color-fg-soft: #e2e4f0;
+  --color-fg-dim: #d6d9e6;
+  --color-muted: #a4adc9;
+  --color-faint: #8690b3;
+  --color-ghost: #6272a4;
+  --color-blue: #cfaeff;
+  --color-blue-deep: #bd93f9;
+  --color-blue-edge: #a378e6;
+  --color-accent-ink: #191a21;
+  --color-purple: #ff79c6;
+  --color-cyan: #8be9fd;
+  --color-green: #50fa7b;
+  --color-orange: #ffb86c;
+  --color-yellow: #f1fa8c;
+  --color-red: #ffa0a0;
+  --color-code-inline: #343746;
+  --color-mention: #3c3f54;
+  --color-code: #1e1f29;
+  --color-diff-add: rgba(80, 250, 123, 0.10);
+  --color-diff-add-ink: #50fa7b;
+  --color-diff-del: rgba(255, 160, 160, 0.10);
+  --color-diff-del-ink: #ffa0a0;
+  --color-diff-hunk: rgba(207, 174, 255, 0.06);
+  --color-result: rgba(80, 250, 123, 0.05);
+  --color-subtask: rgba(255, 121, 198, 0.08);
+  --color-tree-line: #52566e;
+  --color-heat: #ffb86c;
+}
+
+html:has(#chat-root[data-colours="one-dark-pro"]) {
+  --color-bg: #282c34;
+  --color-panel: #21252b;
+  --color-card: #21252b;
+  --color-raised: #2c313c;
+  --color-line: #323844;
+  --color-line2: #3e4451;
+  --color-fg-strong: #f0f4f8;
+  --color-fg: #abb2bf;
+  --color-fg-soft: #a3abb9;
+  --color-fg-dim: #9da5b4;
+  --color-muted: #7f8796;
+  --color-faint: #636b78;
+  --color-ghost: #4b5263;
+  --color-blue: #61afef;
+  --color-blue-deep: #529bd9;
+  --color-blue-edge: #4185bf;
+  --color-accent-ink: #181b20;
+  --color-purple: #c678dd;
+  --color-cyan: #56b6c2;
+  --color-green: #98c379;
+  --color-orange: #d19a66;
+  --color-yellow: #e5c07b;
+  --color-red: #e87882;
+  --color-code-inline: #21252b;
+  --color-mention: #2c313c;
+  --color-code: #1e2228;
+  --color-diff-add: rgba(152, 195, 121, 0.10);
+  --color-diff-add-ink: #98c379;
+  --color-diff-del: rgba(232, 120, 130, 0.10);
+  --color-diff-del-ink: #e87882;
+  --color-diff-hunk: rgba(97, 175, 239, 0.06);
+  --color-result: rgba(152, 195, 121, 0.05);
+  --color-subtask: rgba(198, 120, 221, 0.08);
+  --color-tree-line: #3e4451;
+  --color-heat: #d19a66;
+}
+
+html:has(#chat-root[data-colours="solarized-dark"]) {
+  --color-bg: #002b36;
+  --color-panel: #00242e;
+  --color-card: #073642;
+  --color-raised: #0b4250;
+  --color-line: #0d4352;
+  --color-line2: #165466;
+  --color-fg-strong: #fdf6e3;
+  --color-fg: #b8c7c7;
+  --color-fg-soft: #a5b5b5;
+  --color-fg-dim: #93a1a1;
+  --color-muted: #778e91;
+  --color-faint: #586e75;
+  --color-ghost: #3c545c;
+  --color-blue: #48a2e6;
+  --color-blue-deep: #268bd2;
+  --color-blue-edge: #1d73b0;
+  --color-accent-ink: #001f27;
+  --color-purple: #9599e6;
+  --color-cyan: #2aa198;
+  --color-green: #96ad16;
+  --color-orange: #db6735;
+  --color-yellow: #d49f16;
+  --color-red: #f57674;
+  --color-code-inline: #073642;
+  --color-mention: #0b4250;
+  --color-code: #00212b;
+  --color-diff-add: rgba(150, 173, 22, 0.10);
+  --color-diff-add-ink: #96ad16;
+  --color-diff-del: rgba(245, 118, 116, 0.10);
+  --color-diff-del-ink: #f57674;
+  --color-diff-hunk: rgba(72, 162, 230, 0.06);
+  --color-result: rgba(150, 173, 22, 0.05);
+  --color-subtask: rgba(149, 153, 230, 0.08);
+  --color-tree-line: #165466;
+  --color-heat: #db6735;
+}
+
+html:has(#chat-root[data-colours="rose-pine"]) {
+  --color-bg: #191724;
+  --color-panel: #1f1d2e;
+  --color-card: #26233a;
+  --color-raised: #312d49;
+  --color-line: #2a273f;
+  --color-line2: #403d52;
+  --color-fg-strong: #f4f2fc;
+  --color-fg: #e0def4;
+  --color-fg-soft: #ccc8e3;
+  --color-fg-dim: #b8b3cf;
+  --color-muted: #908caa;
+  --color-faint: #6e6a86;
+  --color-ghost: #524f67;
+  --color-blue: #c4a7e7;
+  --color-blue-deep: #af91d4;
+  --color-blue-edge: #987bbf;
+  --color-accent-ink: #191724;
+  --color-purple: #c4a7e7;
+  --color-cyan: #9ccfd8;
+  --color-green: #9ccfd8;
+  --color-orange: #ea9a97;
+  --color-yellow: #f6c177;
+  --color-red: #eb6f92;
+  --color-code-inline: #211f32;
+  --color-mention: #2a2740;
+  --color-code: #14121d;
+  --color-diff-add: rgba(156, 207, 216, 0.10);
+  --color-diff-add-ink: #9ccfd8;
+  --color-diff-del: rgba(235, 111, 146, 0.10);
+  --color-diff-del-ink: #eb6f92;
+  --color-diff-hunk: rgba(196, 167, 231, 0.06);
+  --color-result: rgba(156, 207, 216, 0.05);
+  --color-subtask: rgba(196, 167, 231, 0.08);
+  --color-tree-line: #403d52;
+  --color-heat: #f6c177;
+}
+
+html:has(#chat-root[data-colours="kanagawa"]) {
+  --color-bg: #1f1f28;
+  --color-panel: #181820;
+  --color-card: #2a2a37;
+  --color-raised: #363646;
+  --color-line: #2a2a37;
+  --color-line2: #3b3b4e;
+  --color-fg-strong: #f2ecbc;
+  --color-fg: #dcd7ba;
+  --color-fg-soft: #d2cca9;
+  --color-fg-dim: #c8c093;
+  --color-muted: #9a957c;
+  --color-faint: #727169;
+  --color-ghost: #54546d;
+  --color-blue: #7e9cd8;
+  --color-blue-deep: #6a88c4;
+  --color-blue-edge: #5773ad;
+  --color-accent-ink: #16161d;
+  --color-purple: #957fb8;
+  --color-cyan: #7fb4ca;
+  --color-green: #98bb6c;
+  --color-orange: #ffa066;
+  --color-yellow: #e6c384;
+  --color-red: #f0727a;
+  --color-code-inline: #252531;
+  --color-mention: #2d2d3d;
+  --color-code: #16161d;
+  --color-diff-add: rgba(152, 187, 108, 0.10);
+  --color-diff-add-ink: #98bb6c;
+  --color-diff-del: rgba(240, 114, 122, 0.10);
+  --color-diff-del-ink: #f0727a;
+  --color-diff-hunk: rgba(126, 156, 216, 0.06);
+  --color-result: rgba(152, 187, 108, 0.05);
+  --color-subtask: rgba(149, 127, 184, 0.08);
+  --color-tree-line: #3b3b4e;
+  --color-heat: #ffa066;
+}
+
+html:has(#chat-root[data-colours="everforest-dark"]) {
+  --color-bg: #2d353b;
+  --color-panel: #272e33;
+  --color-card: #343f44;
+  --color-raised: #3d484d;
+  --color-line: #3b454b;
+  --color-line2: #4a555b;
+  --color-fg-strong: #f1e8d2;
+  --color-fg: #d3c6aa;
+  --color-fg-soft: #c6bdab;
+  --color-fg-dim: #b9c0ab;
+  --color-muted: #9da9a0;
+  --color-faint: #859289;
+  --color-ghost: #5c6a72;
+  --color-blue: #7fbbb3;
+  --color-blue-deep: #6aa8a0;
+  --color-blue-edge: #56948c;
+  --color-accent-ink: #1e2326;
+  --color-purple: #d699b6;
+  --color-cyan: #83c092;
+  --color-green: #a7c080;
+  --color-orange: #e69875;
+  --color-yellow: #dbbc7f;
+  --color-red: #f38c8e;
+  --color-code-inline: #323c41;
+  --color-mention: #384349;
+  --color-code: #232a2e;
+  --color-diff-add: rgba(167, 192, 128, 0.10);
+  --color-diff-add-ink: #a7c080;
+  --color-diff-del: rgba(243, 140, 142, 0.10);
+  --color-diff-del-ink: #f38c8e;
+  --color-diff-hunk: rgba(127, 187, 179, 0.06);
+  --color-result: rgba(167, 192, 128, 0.05);
+  --color-subtask: rgba(214, 153, 182, 0.08);
+  --color-tree-line: #4a555b;
+  --color-heat: #e69875;
+}
+
+html:has(#chat-root[data-colours="noctis"]) {
+  --color-bg: #041d20;
+  --color-panel: #052529;
+  --color-card: #062e32;
+  --color-raised: #073940;
+  --color-line: #0f3a3f;
+  --color-line2: #0b515b;
+  --color-fg-strong: #c1d4d7;
+  --color-fg: #b2cacd;
+  --color-fg-soft: #a5b5b5;
+  --color-fg-dim: #929ea0;
+  --color-muted: #5b858b;
+  --color-faint: #4e6b6e;
+  --color-ghost: #324a4d;
+  --color-blue: #49ace9;
+  --color-blue-deep: #169fb1;
+  --color-blue-edge: #107684;
+  --color-accent-ink: #03191b;
+  --color-purple: #df769b;
+  --color-cyan: #49d6e9;
+  --color-green: #49e9a6;
+  --color-orange: #e66533;
+  --color-yellow: #e4b781;
+  --color-red: #f07158;
+  --color-code-inline: #062e32;
+  --color-mention: #073940;
+  --color-code: #03191b;
+  --color-diff-add: rgba(73, 233, 166, 0.15);
+  --color-diff-add-ink: #60ebb1;
+  --color-diff-del: rgba(240, 113, 88, 0.15);
+  --color-diff-del-ink: #e97749;
+  --color-diff-hunk: rgba(73, 172, 233, 0.06);
+  --color-result: rgba(73, 233, 166, 0.05);
+  --color-subtask: rgba(223, 118, 155, 0.08);
+  --color-tree-line: #0b515b;
+  --color-heat: #e69533;
+}
+
+html:has(#chat-root[data-colours="high-contrast-dark"]) {
+  --color-bg: #000000;
+  --color-panel: #0a0a0a;
+  --color-card: #141414;
+  --color-raised: #1f1f1f;
+  --color-line: #333333;
+  --color-line2: #525252;
+  --color-fg-strong: #ffffff;
+  --color-fg: #f3f4f6;
+  --color-fg-soft: #e5e7eb;
+  --color-fg-dim: #d1d5db;
+  --color-muted: #a3a3a3;
+  --color-faint: #8a8a8a;
+  --color-ghost: #6b7280;
+  --color-blue: #60a5fa;
+  --color-blue-deep: #3b82f6;
+  --color-blue-edge: #2563eb;
+  --color-accent-ink: #000000;
+  --color-purple: #d8b4fe;
+  --color-cyan: #67e8f9;
+  --color-green: #4ade80;
+  --color-orange: #fb923c;
+  --color-yellow: #facc15;
+  --color-red: #ff7a8a;
+  --color-code-inline: #141414;
+  --color-mention: #1f2937;
+  --color-code: #000000;
+  --color-gate: #141008;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #000000;
+  --color-gate-key: #29200b;
+  --color-gate-dim: #d1d5db;
+  --color-gate-opt: #1f190c;
+  --color-gate-opt-edge: #785a1a;
+  --color-gate-go-ink: #000000;
+  --color-gate-go-key: #eab308;
+  --color-gate-go-key-edge: #ca8a04;
+  --color-diff-add: rgba(74, 222, 128, 0.10);
+  --color-diff-add-ink: #4ade80;
+  --color-diff-del: rgba(255, 122, 138, 0.10);
+  --color-diff-del-ink: #ff7a8a;
+  --color-diff-hunk: rgba(96, 165, 250, 0.06);
+  --color-result: rgba(74, 222, 128, 0.05);
+  --color-subtask: rgba(216, 180, 254, 0.08);
+  --color-tree-line: #525252;
+  --color-heat: #fb923c;
+}
+
+html:has(#chat-root[data-colours="pioneer-light"]) {
+  --color-bg: #f8fafc;
+  --color-panel: #f1f5f9;
+  --color-card: #ffffff;
+  --color-raised: #e2e8f0;
+  --color-line: #e2e8f0;
+  --color-line2: #cbd5e1;
+  --color-fg-strong: #0f172a;
+  --color-fg: #1e293b;
+  --color-fg-soft: #334155;
+  --color-fg-dim: #475569;
+  --color-muted: #64748b;
+  --color-faint: #64748b;
+  --color-ghost: #94a3b8;
+  --color-blue: #2563eb;
+  --color-blue-deep: #1d4ed8;
+  --color-blue-edge: #1e40af;
+  --color-accent-ink: #ffffff;
+  --color-purple: #6d28d9;
+  --color-cyan: #0e7490;
+  --color-green: #15803d;
+  --color-orange: #c2410c;
+  --color-yellow: #92400e;
+  --color-red: #b91c1c;
+  --color-code-inline: #e2e8f0;
+  --color-mention: #dbeafe;
+  --color-code: #f1f5f9;
+  --color-gate: #fffbeb;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #f1f5f9;
+  --color-gate-key: #fde68a;
+  --color-gate-dim: #78350f;
+  --color-gate-opt: #fef3c7;
+  --color-gate-opt-edge: #f59e0b;
+  --color-gate-go-ink: #ffffff;
+  --color-gate-go-key: #b45309;
+  --color-gate-go-key-edge: #92400e;
+  --color-diff-add: rgba(21, 128, 61, 0.14);
+  --color-diff-add-ink: #166534;
+  --color-diff-del: rgba(185, 28, 28, 0.14);
+  --color-diff-del-ink: #991b1b;
+  --color-diff-hunk: rgba(37, 99, 235, 0.10);
+  --color-result: rgba(21, 128, 61, 0.08);
+  --color-subtask: rgba(109, 40, 217, 0.10);
+  --color-tree-line: #cbd5e1;
+  --color-heat: #ea580c;
+}
+
+html:has(#chat-root[data-colours="catppuccin-latte"]) {
+  --color-bg: #eff1f5;
+  --color-panel: #e6e9ef;
+  --color-card: #ffffff;
+  --color-raised: #dce0e8;
+  --color-line: #ccd0da;
+  --color-line2: #bcc0cc;
+  --color-fg-strong: #1e2030;
+  --color-fg: #383c52;
+  --color-fg-soft: #4c4f69;
+  --color-fg-dim: #525770;
+  --color-muted: #6c6f85;
+  --color-faint: #7c7f93;
+  --color-ghost: #9ca0b0;
+  --color-blue: #1759d8;
+  --color-blue-deep: #144ec0;
+  --color-blue-edge: #11409e;
+  --color-accent-ink: #ffffff;
+  --color-purple: #7232c9;
+  --color-cyan: #0f7085;
+  --color-green: #2a7b22;
+  --color-orange: #b84a0b;
+  --color-yellow: #8a5200;
+  --color-red: #b80d33;
+  --color-code-inline: #e6e9ef;
+  --color-mention: #dce4f7;
+  --color-code: #e6e9ef;
+  --color-gate: #fffbeb;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #e6e9ef;
+  --color-gate-key: #fde68a;
+  --color-gate-dim: #78350f;
+  --color-gate-opt: #fef3c7;
+  --color-gate-opt-edge: #f59e0b;
+  --color-gate-go-ink: #ffffff;
+  --color-gate-go-key: #b45309;
+  --color-gate-go-key-edge: #92400e;
+  --color-diff-add: rgba(42, 123, 34, 0.14);
+  --color-diff-add-ink: #246b1d;
+  --color-diff-del: rgba(184, 13, 51, 0.14);
+  --color-diff-del-ink: #9e0b2b;
+  --color-diff-hunk: rgba(23, 89, 216, 0.10);
+  --color-result: rgba(42, 123, 34, 0.08);
+  --color-subtask: rgba(114, 50, 201, 0.10);
+  --color-tree-line: #bcc0cc;
+  --color-heat: #d95b12;
+}
+
+html:has(#chat-root[data-colours="solarized-light"]) {
+  --color-bg: #fdf6e3;
+  --color-panel: #f5eed9;
+  --color-card: #eee8d5;
+  --color-raised: #e4ddc7;
+  --color-line: #dfd7be;
+  --color-line2: #cbc3ab;
+  --color-fg-strong: #073642;
+  --color-fg: #2e464e;
+  --color-fg-soft: #3d555c;
+  --color-fg-dim: #4e6268;
+  --color-muted: #5f7278;
+  --color-faint: #6c7e83;
+  --color-ghost: #93a1a1;
+  --color-blue: #1466a1;
+  --color-blue-deep: #105587;
+  --color-blue-edge: #0c436b;
+  --color-accent-ink: #ffffff;
+  --color-purple: #5258a8;
+  --color-cyan: #1c7871;
+  --color-green: #4d6b00;
+  --color-orange: #a83e12;
+  --color-yellow: #855a00;
+  --color-red: #ba2523;
+  --color-code-inline: #eee8d5;
+  --color-mention: #e5dec9;
+  --color-code: #f5eed9;
+  --color-gate: #fbf1d3;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #f5eed9;
+  --color-gate-key: #fde68a;
+  --color-gate-dim: #78350f;
+  --color-gate-opt: #f3e5bc;
+  --color-gate-opt-edge: #f59e0b;
+  --color-gate-go-ink: #ffffff;
+  --color-gate-go-key: #b45309;
+  --color-gate-go-key-edge: #92400e;
+  --color-diff-add: rgba(77, 107, 0, 0.14);
+  --color-diff-add-ink: #405900;
+  --color-diff-del: rgba(186, 37, 35, 0.14);
+  --color-diff-del-ink: #9e1f1d;
+  --color-diff-hunk: rgba(20, 102, 161, 0.10);
+  --color-result: rgba(77, 107, 0, 0.08);
+  --color-subtask: rgba(82, 88, 168, 0.10);
+  --color-tree-line: #cbc3ab;
+  --color-heat: #cb4b16;
+}
+
+html:has(#chat-root[data-colours="gruvbox-light"]) {
+  --color-bg: #fbf1c7;
+  --color-panel: #f2e5bc;
+  --color-card: #ebdbb2;
+  --color-raised: #dfd0a6;
+  --color-line: #d5c4a1;
+  --color-line2: #bdae93;
+  --color-fg-strong: #282828;
+  --color-fg: #3c3836;
+  --color-fg-soft: #47413e;
+  --color-fg-dim: #504945;
+  --color-muted: #665c54;
+  --color-faint: #7c6f64;
+  --color-ghost: #928374;
+  --color-blue: #076678;
+  --color-blue-deep: #065363;
+  --color-blue-edge: #04414e;
+  --color-accent-ink: #ffffff;
+  --color-purple: #8f3f71;
+  --color-cyan: #3b6e4d;
+  --color-green: #555704;
+  --color-orange: #af3a03;
+  --color-yellow: #8a5303;
+  --color-red: #9d0006;
+  --color-code-inline: #ebdbb2;
+  --color-mention: #e2d2a7;
+  --color-code: #f2e5bc;
+  --color-gate: #faf0c8;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #f2e5bc;
+  --color-gate-key: #fde68a;
+  --color-gate-dim: #78350f;
+  --color-gate-opt: #f0e1a8;
+  --color-gate-opt-edge: #f59e0b;
+  --color-gate-go-ink: #ffffff;
+  --color-gate-go-key: #b45309;
+  --color-gate-go-key-edge: #92400e;
+  --color-diff-add: rgba(85, 87, 4, 0.14);
+  --color-diff-add-ink: #4b4d03;
+  --color-diff-del: rgba(157, 0, 6, 0.14);
+  --color-diff-del-ink: #8c0005;
+  --color-diff-hunk: rgba(7, 102, 120, 0.10);
+  --color-result: rgba(85, 87, 4, 0.08);
+  --color-subtask: rgba(143, 63, 113, 0.10);
+  --color-tree-line: #bdae93;
+  --color-heat: #af3a03;
+}
+
+html:has(#chat-root[data-colours="rose-pine-dawn"]) {
+  --color-bg: #faf4ed;
+  --color-panel: #f4ede8;
+  --color-card: #f2e9e1;
+  --color-raised: #e8dfd7;
+  --color-line: #e2d9d1;
+  --color-line2: #cecacd;
+  --color-fg-strong: #2e2a45;
+  --color-fg: #433e5c;
+  --color-fg-soft: #504a6b;
+  --color-fg-dim: #5b5575;
+  --color-muted: #706a8a;
+  --color-faint: #7e7896;
+  --color-ghost: #9893a5;
+  --color-blue: #6a528a;
+  --color-blue-deep: #594375;
+  --color-blue-edge: #493661;
+  --color-accent-ink: #ffffff;
+  --color-purple: #6a528a;
+  --color-cyan: #286983;
+  --color-green: #1d637d;
+  --color-orange: #a64c4a;
+  --color-yellow: #8d5608;
+  --color-red: #a83354;
+  --color-code-inline: #f2e9e1;
+  --color-mention: #ebe1e8;
+  --color-code: #f4ede8;
+  --color-gate: #fbf3e4;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #f4ede8;
+  --color-gate-key: #fde68a;
+  --color-gate-dim: #78350f;
+  --color-gate-opt: #f4e6cc;
+  --color-gate-opt-edge: #f59e0b;
+  --color-gate-go-ink: #ffffff;
+  --color-gate-go-key: #b45309;
+  --color-gate-go-key-edge: #92400e;
+  --color-diff-add: rgba(29, 99, 125, 0.14);
+  --color-diff-add-ink: #185369;
+  --color-diff-del: rgba(168, 51, 84, 0.14);
+  --color-diff-del-ink: #8f2a47;
+  --color-diff-hunk: rgba(106, 82, 138, 0.10);
+  --color-result: rgba(29, 99, 125, 0.08);
+  --color-subtask: rgba(106, 82, 138, 0.10);
+  --color-tree-line: #cecacd;
+  --color-heat: #b4637a;
+}
+
+html:has(#chat-root[data-colours="github-light"]) {
+  --color-bg: #ffffff;
+  --color-panel: #f6f8fa;
+  --color-card: #f6f8fa;
+  --color-raised: #eaeef2;
+  --color-line: #d8dee4;
+  --color-line2: #c2cad1;
+  --color-fg-strong: #1f2328;
+  --color-fg: #24292f;
+  --color-fg-soft: #3b434b;
+  --color-fg-dim: #57606a;
+  --color-muted: #656d76;
+  --color-faint: #6e7781;
+  --color-ghost: #8c959f;
+  --color-blue: #0969da;
+  --color-blue-deep: #0757b8;
+  --color-blue-edge: #054799;
+  --color-accent-ink: #ffffff;
+  --color-purple: #6e40c9;
+  --color-cyan: #1b7c83;
+  --color-green: #1a7f37;
+  --color-orange: #bc4c00;
+  --color-yellow: #8a5400;
+  --color-red: #cf222e;
+  --color-code-inline: #eff1f3;
+  --color-mention: #ddf4ff;
+  --color-code: #f6f8fa;
+  --color-gate: #fffbeb;
+  --color-gate-edge: #d97706;
+  --color-gate-deep: #f6f8fa;
+  --color-gate-key: #fde68a;
+  --color-gate-dim: #78350f;
+  --color-gate-opt: #fef3c7;
+  --color-gate-opt-edge: #f59e0b;
+  --color-gate-go-ink: #ffffff;
+  --color-gate-go-key: #b45309;
+  --color-gate-go-key-edge: #92400e;
+  --color-diff-add: rgba(26, 127, 55, 0.14);
+  --color-diff-add-ink: #116329;
+  --color-diff-del: rgba(207, 34, 46, 0.14);
+  --color-diff-del-ink: #a40e26;
+  --color-diff-hunk: rgba(9, 105, 218, 0.10);
+  --color-result: rgba(26, 127, 55, 0.08);
+  --color-subtask: rgba(110, 64, 201, 0.10);
+  --color-tree-line: #d0d7de;
+  --color-heat: #bc4c00;
+}
+
+html:has(#chat-root[data-theme-mode="light"]) {
+  color-scheme: light;
+}
+
+html:has(#chat-root[data-theme-mode="light"]) .code-image-canvas {
+  background-image: linear-gradient(45deg, rgba(0,0,0,.04) 25%, transparent 25%, transparent 75%, rgba(0,0,0,.04) 75%), linear-gradient(45deg, rgba(0,0,0,.04) 25%, transparent 25%, transparent 75%, rgba(0,0,0,.04) 75%);
+}
+
+@layer base {
+  /* The page itself never scrolls: only the rail, the threads and dialogs do (turn 27). */
+  html { color-scheme: dark; background: var(--color-bg); overflow: hidden; }
+  body { margin: 0; font-variant-ligatures: none; }
+}
+
+@layer components {
+  .kbd {
+    display: inline-block; min-width: 18px; padding: 0 5px;
+    border: 1px solid var(--color-line2); border-bottom-width: 2px; border-radius: 4px;
+    background: var(--color-card); color: var(--color-fg-dim);
+    font: 10.5px/16px var(--font-mono); text-align: center; white-space: nowrap;
+  }
+  .kbd-on-blue { background: var(--color-blue-deep); border-color: var(--color-blue-edge); color: var(--color-accent-ink); }
+}
+
+/* Every menu's box (MenuBox) and its rows (turn 119): a row is one line, never wrapped onto a second line
+   inside its fixed height (a long project name in the + menu ran over the row below). A name sits in a
+   `.menu-label`: it ends in an ellipsis with its full text in a title, as Recent and the rail show long
+   names. No box is wider than the window; a menu's own max-w-[…] narrows it further. */
+@layer components {
+  .menu-box { max-width: calc(100vw - 16px); }
+  .menu-box .menu-item { white-space: nowrap; min-width: 0; }
+  .menu-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+@layer components {
+  .thought[open] .caret { display: inline-block; transform: rotate(90deg); }
+  .thought summary::-webkit-details-marker { display: none; }
+}
+
+/* Markdown in agent text and thinking: the house look (workspace figure). */
+@layer components {
+  .md { line-height: 1.6; overflow-wrap: anywhere; }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md p { margin: 0 0 0.6em; }
+  .md h1, .md h2, .md h3, .md h4 { color: var(--color-fg-strong); font-weight: 600; margin: 0.9em 0 0.4em; line-height: 1.3; }
+  .md h1 { font-size: 16px; }
+  .md h2 { font-size: 15px; }
+  .md h3 { font-size: 14px; }
+  .md h4 { font-size: 13px; }
+  .md ul, .md ol { margin: 0 0 0.6em; padding-left: 1.4em; }
+  .md ul { list-style: disc; }
+  .md ol { list-style: decimal; }
+  .md li { margin: 0.15em 0; }
+  .md li::marker { color: var(--color-faint); }
+  .md strong { color: var(--color-fg-strong); font-weight: 600; }
+  .md em { font-style: italic; }
+  .md del { color: var(--color-faint); }
+  .md a { color: var(--color-blue); text-decoration: underline; text-decoration-color: var(--color-line2); text-underline-offset: 2px; }
+  .md a:hover { text-decoration-color: var(--color-blue); }
+  .md code { font-family: var(--font-mono); font-size: 12px; color: var(--color-purple); background: var(--color-code-inline); border-radius: 4px; padding: 0 4px; }
+  .md a code, a.file-link code, a.web-link code { color: var(--color-blue); cursor: pointer; }
+  .md a:hover code, a.file-link:hover code, a.web-link:hover code { color: var(--color-blue); }
+  .md pre { margin: 0.4em 0 0.7em; background: var(--color-panel); border: 1px solid var(--color-line); border-radius: 9px; padding: 8px 12px; overflow-x: auto; }
+  .md pre code { color: var(--color-fg-soft); background: none; padding: 0; font-size: 11.5px; line-height: 18px; }
+  .md blockquote { margin: 0 0 0.6em; padding-left: 0.8em; border-left: 2px solid var(--color-line2); color: var(--color-fg-dim); }
+  .md hr { border: 0; border-top: 1px solid var(--color-line); margin: 0.8em 0; }
+  .md table { border-collapse: collapse; margin: 0 0 0.6em; font-size: 12.5px; }
+  .md th, .md td { border: 1px solid var(--color-line); padding: 3px 8px; text-align: left; }
+  .md th { color: var(--color-fg-strong); background: var(--color-card); }
+  /* A code block's Copy (the `code-copy` flag; only drawn with it on): top right inside the block, shown on
+     hover or focus where there is a pointer that hovers, always on touch. The Editor's Copy look (Summary's). */
+  .md .code-block { position: relative; margin: 0.4em 0 0.7em; }
+  .md .code-block > pre { margin: 0; }
+  .md .code-copy { position: absolute; top: 5px; right: 5px; height: 24px; padding: 0 9px; border-radius: 7px;
+    border: 1px solid var(--color-line2); background: var(--color-card); color: var(--color-fg); font-family: var(--font-sans);
+    font-size: 11.5px; line-height: 22px; cursor: pointer; transition: opacity .12s; }
+  .md .code-copy:hover { border-color: var(--color-blue); }
+  .md .code-copy:focus-visible { outline: 2px solid var(--color-blue); outline-offset: 1px; }
+  .md .code-copy[data-copied] { color: var(--color-green); border-color: var(--color-green); }
+  @media (hover: hover) {
+    .md .code-block .code-copy { opacity: 0; }
+    .md .code-block:hover .code-copy, .md .code-block:focus-within .code-copy { opacity: 1; }
+  }
+  /*  The copy icon always shown (the `copy-icon-always-shown` flag; only drawn with it on): the standard copy
+     icon at the block's top right at all times, hover or not; the block's first line starts below it, so it never
+     covers code, scrolled sideways or not. After a click the word Copied a moment, as the Copy button. */
+  .md .code-block .code-copy.code-copy-icon { opacity: 1; top: 4px; right: 4px; height: 22px; min-width: 22px; padding: 0 4px;
+    display: inline-flex; align-items: center; justify-content: center; line-height: 20px; color: var(--color-fg-dim); }
+  .md .code-block .code-copy.code-copy-icon:hover { color: var(--color-fg); }
+  .md .code-block .code-copy.code-copy-icon[data-copied] { color: var(--color-green); padding: 0 8px; }
+  .md .code-block-icon > pre { padding-top: 28px; }
+  .thought .md, .thought .md strong, .thought .md h1, .thought .md h2, .thought .md h3 { color: var(--color-faint); }
+}
+
+/* Diffs, the gate's answers (group 2). */
+@layer components {
+  .diff .dl .no { color: var(--color-ghost); user-select: none; }
+  .diff .dl .sg { color: var(--color-ghost); user-select: none; }
+  .diff .dl .cd { color: var(--color-fg-soft); }
+  .diff .dl.add { background: var(--color-diff-add); }
+  .diff .dl.add .sg { color: var(--color-green); }
+  .diff .dl.add .cd { color: var(--color-diff-add-ink); }
+  .diff .dl.del { background: var(--color-diff-del); }
+  .diff .dl.del .sg { color: var(--color-red); }
+  .diff .dl.del .cd { color: var(--color-diff-del-ink); }
+  .diff .dl.hunk { background: var(--color-diff-hunk); }
+  .diff .dl.hunk .cd { color: var(--color-faint); }
+  .gate-opt { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 9px 11px;
+    border-radius: 7px; border: 1px solid var(--color-gate-opt-edge); background: var(--color-gate-opt);
+    color: var(--color-fg-strong); font-size: 12.5px; text-align: left; cursor: pointer; }
+  .gate-opt .sub { color: var(--color-gate-dim); font-size: 11.5px; }
+  /* A card with Pioneer's answers: every tile one name line and one short line, so the tiles read evenly. */
+  .gate-opt .sub.one-line { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gate-opt:has(.sub.one-line) { min-width: 0; }
+  .gate-opt.no { color: var(--color-red); }
+  .gate-opt.on { background: var(--color-yellow); border-color: var(--color-yellow); color: var(--color-gate-go-ink); }
+  .gate-opt.on .sub { color: var(--color-gate-go-ink); opacity: .75; }
+  .gate-opt.on .kbd { background: var(--color-gate-go-key); border-color: var(--color-gate-go-key-edge); color: var(--color-gate-go-ink); }
+}
+
+/* File links (any file the agent names, on cards, the gate and the review too). */
+@layer components {
+  a.file-link { cursor: pointer; text-decoration: underline; text-decoration-color: var(--color-line2);
+    text-underline-offset: 2px; }
+  a.file-link:hover { color: var(--color-blue); text-decoration-color: var(--color-blue); }
+}
+
+/* Prose in a wide pane wraps at a readable measure; code, tables, diffs and tool output take the
+   pane's full width (turn 27). */
+@layer components {
+  .md > p, .md > ul, .md > ol, .md > blockquote, .md > h1, .md > h2, .md > h3, .md > h4, .md > h5, .md > h6 { max-width: var(--reply-width, 120ch); }
+}
+
+/* The Code widget's editor (turn 35): the chat's own mono face and size. Unlayered, as the
+   editor's own stylesheet is, so this wins by specificity. */
+.code-surface.dxc-editor { --dxc-editor-font-size: 12.5px; --dxc-editor-line-height: 20px; font-family: var(--font-mono); background: var(--color-bg); border-radius: 0; }
+
+/*  Settings' appearance: the root sets --chat-px, --code-px, --reply-width and data-density.
+   Unlayered, so they win over the size utilities; their defaults are the sizes before Settings. */
+.agent-text, .user-bubble { font-size: var(--chat-px, 13px); }
+.thought { font-size: calc(var(--chat-px, 13px) - 1px); }
+.md h1 { font-size: calc(var(--chat-px, 13px) + 3px); }
+.md h2 { font-size: calc(var(--chat-px, 13px) + 2px); }
+.md h3 { font-size: calc(var(--chat-px, 13px) + 1px); }
+.md h4 { font-size: var(--chat-px, 13px); }
+.md table { font-size: calc(var(--chat-px, 13px) - 0.5px); }
+.md code { font-size: calc(var(--code-px, 11.5px) + 0.5px); }
+.md pre code, .tool-card pre, .gate pre, .diff { font-size: var(--code-px, 11.5px); }
+.code-surface.dxc-editor { --dxc-editor-font-size: calc(var(--code-px, 11.5px) + 1px); }
+/* Compact: rows closer together, lines a little tighter. */
+#chat-root[data-density='compact'] .row-gap { padding-bottom: 4px; }
+#chat-root[data-density='compact'] .md { line-height: 1.45; }
+#chat-root[data-density='compact'] .rail-session { padding-top: 3px; padding-bottom: 3px; }
+#chat-root[data-density='compact'] .tool-line { height: 28px; }
+#chat-root[data-density='compact'] .settings-row { min-height: 38px; padding-top: 4px; padding-bottom: 4px; }
+/*  Code's formatted Markdown: a page read in a pane, a step up from a reply's sizes.*/
+.code-md.md { font-size: calc(var(--chat-px, 13px) + 0.5px); color: var(--color-fg); }
+.code-md.md h1 { font-size: calc(var(--chat-px, 13px) + 7px); }
+.code-md.md h2 { font-size: calc(var(--chat-px, 13px) + 4px); }
+.code-md.md h3 { font-size: calc(var(--chat-px, 13px) + 2px); }
+.code-md.md > * { max-width: none; }
+.code-md .md-img { max-width: 100%; height: auto; border-radius: 6px; margin: 0.4em 0; }
+/* Code's image view: a quiet checkerboard under a picture with transparent parts. */
+.code-image-canvas { background-color: var(--color-bg); background-image: linear-gradient(45deg, rgba(255,255,255,.03) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.03) 75%), linear-gradient(45deg, rgba(255,255,255,.03) 25%, transparent 25%, transparent 75%, rgba(255,255,255,.03) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
+
+/* A divider being dragged (turn 72): no browser pane's frame takes the pointer, nothing is selected. */
+.dragging-divider { user-select: none; }
+.dragging-divider iframe { pointer-events: none; }
+
+/*  Floating panes: the layout's panes sit at the bottom of the area and the floats above them,
+   back to front; a pane with a non-top-layer fixed menu open comes over every float while it is open,
+   so a menu never hides behind one (TopLayer popovers already paint in the browser top layer). */
+.pane-area.has-floats > .pane-slot:has(.fixed:not(.top-layer *)) { z-index: 40 !important; }
+
+/*  A pane's dialog in the top layer (components/top_layer.rs; T11): one full-window layer, drawn even before
+   it is shown (a dialog that takes focus on mount gets it), taking no clicks itself; its backdrop and box are
+   placed as before. */
+.top-layer[popover] { display: block; position: fixed; inset: 0; width: auto; height: auto; max-width: none;
+  max-height: none; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible;
+  pointer-events: none; }
+.top-layer[popover] > * { pointer-events: auto; }
+
+/*  Code's tree: the lines joining each row to its folder, one 14 px column per folder it sits in
+   and one for its own joint (├ or └); and each file type's badge. */
+.tree-guide { position: relative; display: block; width: 14px; flex: 0 0 14px; }
+.tree-guide.pass::before, .tree-guide.tee::before, .tree-guide.elbow::before {
+  content: ""; position: absolute; left: 6px; top: 0; border-left: 1px solid var(--color-tree-line); }
+.tree-guide.pass::before, .tree-guide.tee::before { bottom: 0; }
+.tree-guide.elbow::before { height: 50%; }
+.tree-guide.tee::after, .tree-guide.elbow::after {
+  content: ""; position: absolute; left: 6px; top: 50%; width: 7px; border-top: 1px solid var(--color-tree-line); }
+/*  File heat: a faint warm background behind a row's lines, icon and name (they sit at z 1); its
+   strength is the opacity the page sets. It eases as recent heat fades between looks. */
+/*  What git ignores, dimmed as VS Code does: the name in --color-muted, the icon faded.*/
+.tree-ignored .tree-icon { opacity: 0.5; }
+.file-heat { position: absolute; left: 0; right: 0; top: 2px; bottom: 2px; border-radius: 4px; z-index: 0;
+  background: var(--color-heat); pointer-events: none; transition: opacity 1.2s linear; }
+@media (prefers-reduced-motion: reduce) { .file-heat { transition: none; } }
+.file-badge { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 3px;
+  font: 700 8px/1 var(--font-mono); letter-spacing: -0.02em; color: var(--color-bg); }
+
+/*  Back to the bottom: the button fades up into place when the thread leaves its end; the new
+   mark's dot breathes twice when it first shows. Reduced motion: it simply appears. */
+@keyframes to-latest-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes to-latest-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.to-latest { animation: to-latest-in 0.16s ease-out; }
+.to-latest-dot { animation: to-latest-dot 1.2s ease-in-out 2; }
+@media (prefers-reduced-motion: reduce) { .to-latest, .to-latest-dot { animation: none; } }
+
+/* A narrow pane's header gives way (item 75): while something is out of it (`data-out`), a chat's name, or the
+   session viewer's, keeps its least width (about a word, `--name-least`, set per pane) as it shortens with "…".
+   The name's own line with Panel Top Session Title on is not part of it. */
+.pane-header[data-out]:not(.top-title) .session-title,
+.pane-header[data-out]:not(.top-title) .dt-title {
+  min-width: var(--name-least, 0px);
+}
+
+/*  Pane lock: amber when on; when it blocks a click it pulses and shakes. Two names for the same
+   motion, so a second block in a row starts it again. Reduced motion: it only pulses, in place. */
+.pane-lock.lock-on { background: var(--color-gate-key); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-yellow) 22%, transparent); }
+@keyframes lock-shake-a {
+  0%, 100% { transform: translateX(0) rotate(0); }
+  15% { transform: translateX(-3px) rotate(-12deg); }
+  30% { transform: translateX(3px) rotate(10deg); }
+  45% { transform: translateX(-2px) rotate(-8deg); }
+  60% { transform: translateX(2px) rotate(6deg); }
+  78% { transform: translateX(-1px) rotate(-3deg); }
+}
+@keyframes lock-shake-b {
+  0%, 100% { transform: translateX(0) rotate(0); }
+  15% { transform: translateX(-3px) rotate(-12deg); }
+  30% { transform: translateX(3px) rotate(10deg); }
+  45% { transform: translateX(-2px) rotate(-8deg); }
+  60% { transform: translateX(2px) rotate(6deg); }
+  78% { transform: translateX(-1px) rotate(-3deg); }
+}
+@keyframes lock-pulse-a {
+  0% { box-shadow: 0 0 0 0 rgba(224, 175, 104, 0.7); background: #4a3a1c; }
+  100% { box-shadow: 0 0 0 9px rgba(224, 175, 104, 0); }
+}
+@keyframes lock-pulse-b {
+  0% { box-shadow: 0 0 0 0 rgba(224, 175, 104, 0.7); background: #4a3a1c; }
+  100% { box-shadow: 0 0 0 9px rgba(224, 175, 104, 0); }
+}
+@keyframes lock-glow-a { 0%, 100% { background: var(--color-gate-key); } 40% { background: #6b5220; color: #ffd28a; } }
+@keyframes lock-glow-b { 0%, 100% { background: var(--color-gate-key); } 40% { background: #6b5220; color: #ffd28a; } }
+.pane-lock.lock-blocked-a { animation: lock-shake-a 0.5s ease-in-out, lock-pulse-a 0.42s ease-out 2; }
+.pane-lock.lock-blocked-b { animation: lock-shake-b 0.5s ease-in-out, lock-pulse-b 0.42s ease-out 2; }
+@media (prefers-reduced-motion: reduce) {
+  .pane-lock.lock-blocked-a { animation: lock-glow-a 0.42s ease-out 2; }
+  .pane-lock.lock-blocked-b { animation: lock-glow-b 0.42s ease-out 2; }
+}
+
+/*  Working: a small ring turning, the same everywhere working is shown. Its colour is its
+   background; the mask cuts it to a ring with a fading tail. Reduced motion: still, a ring round a
+   dot, so it never reads as a done dot. */
+.work-ring {
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  mask: conic-gradient(from 0deg, rgb(0 0 0 / .15), #000), radial-gradient(farthest-side, #0000 calc(100% - 1.7px), #000 calc(100% - 1.2px));
+  mask-composite: intersect;
+  animation: work-ring-turn .9s linear infinite;
+}
+@keyframes work-ring-turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  .work-ring {
+    animation: none;
+    mask: radial-gradient(farthest-side, #000 30%, #0000 34% calc(100% - 1.7px), #000 calc(100% - 1.2px));
+  }
+}
+
+/*  Codex's "show this page": the reference becomes a chip where it stood.*/
+.vis-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 10px 0 8px;
+  margin: 0 2px;
+  vertical-align: middle;
+  border: 1px solid var(--color-line2);
+  border-radius: 12px;
+  background: var(--color-card);
+  color: var(--color-fg-dim);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.vis-chip .vis-ico { flex-shrink: 0; color: var(--color-purple); }
+.vis-chip .vis-who { flex-shrink: 0; color: var(--color-muted); }
+.vis-chip .vis-name { flex: 0 1 auto; min-width: 3em; color: var(--color-fg-strong); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.vis-chip .vis-sep { flex-shrink: 0; color: var(--color-ghost); }
+.vis-chip .vis-open { flex-shrink: 0; color: var(--color-blue); }
+.vis-chip .vis-why { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--color-yellow); }
+.vis-chip[data-state='ok'] { cursor: pointer; }
+.vis-chip[data-state='ok']:hover { border-color: var(--color-blue); }
+.vis-chip[data-state='ok']:hover .vis-open { text-decoration: underline; text-underline-offset: 2px; }
+.vis-chip[data-state='missing'] .vis-ico, .vis-chip[data-state='blocked'] .vis-ico { color: var(--color-faint); }
+
+/* Safe-Share: a token drawn in the quiet colour; the page hidden for the frames it takes to move off a
+   private tab; a link whose address is kept out of sight still looks and acts like one. */
+.ss-tok { color: var(--color-muted); font-style: normal; }
+html.ss-hold body { visibility: hidden; }
+a[data-ss-href] { cursor: pointer; }

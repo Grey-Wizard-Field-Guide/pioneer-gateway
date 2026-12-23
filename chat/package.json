@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "Build-time only: the Tailwind 4 CLI for the chat page's CSS. Nothing here ships in the page.",
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.3",
+    "tailwindcss": "4.3.3"
+  }
+}

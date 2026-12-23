@@ -1,0 +1,14 @@
+[package]
+name = "agents"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure TOML agent manifest registry (built-in agents/manifests/*.toml + user drop-ins in ~/.pioneer/agents/*.toml)"
+
+[dependencies]
+agent-slots = { path = "../agent-slots" }
+agent-harness = { path = "../agent-harness" }
+agent-codex = { path = "../agent-codex" }
+agent-claude = { path = "../agent-claude" }
+serde = { workspace = true }
+toml = { version = "=1.2.1", default-features = false, features = ["std", "serde", "parse", "display"] }

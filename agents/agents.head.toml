@@ -1,0 +1,20 @@
+# The ACP adapters this release of the Gateway Service runs, and the oldest version of the person's own
+# agent each one supports (aligned with the installer).
+#
+# One place: the Gateway Service is built with this file (it starts the adapter named here, never a newer
+# one resolved from npm at run time), and the release ships it beside bin/ as `agents.toml`, so the
+# install reads the same minimums before the Gateway Service starts. Each release moves `adapter` to the
+# adapter's latest stable release (deploy/release says when a newer one exists) and is tested on test.
+#
+# `minimum`: from the adapter release in use. codex-acp's dependency range on @openai/codex (2.6.0:
+# ^0.166.0); claude-agent-acp's @anthropic-ai/claude-agent-sdk, which bundles the Claude Code it was built
+# and tested with (0.106.0 → SDK 0.3.322 → Claude Code 2.1.322).
+#
+# Detection, the same on both sides: the setting `agents.<id>.executable` if set, else
+# `$SHELL -lc 'command -v <program>'`; then `<path> --version`; the version is the first \d+\.\d+\.\d+ in
+# that output, compared numerically with `minimum`.
+
+# `download`: the maker's own install page, shown by the install and the Editor as a link; Pioneer does not install or
+# update agents ("offer a link to the agent to download and install themselves. I don't want the
+# responsibility of maintaining versions for the user"). Pages checked.
+

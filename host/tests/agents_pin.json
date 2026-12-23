@@ -1,0 +1,384 @@
+{
+  "start": [
+    {
+      "entry": {
+        "id": "harness/builder",
+        "kind": "harness",
+        "label": "builder",
+        "availability": {
+          "state": "ready"
+        },
+        "modes": [
+          {
+            "id": "ask_first",
+            "name": "Ask first",
+            "description": "Asks before every edit, command and other action"
+          },
+          {
+            "id": "accept_edits",
+            "name": "Accept edits",
+            "description": "File edits in this folder go ahead; commands and other actions still ask"
+          }
+        ],
+        "sign_in": null,
+        "source": "our harness",
+        "memory_capture": "record",
+        "reviews": true,
+        "memory_label": "pioneer"
+      },
+      "argv": [
+        "uv",
+        "run",
+        "--project",
+        "/APP/harness-acp",
+        "harness-acp",
+        "builder"
+      ]
+    },
+    {
+      "entry": {
+        "id": "harness/agent1",
+        "kind": "harness",
+        "label": "agent1",
+        "availability": {
+          "state": "ready"
+        },
+        "modes": [
+          {
+            "id": "ask_first",
+            "name": "Ask first",
+            "description": "Asks before every edit, command and other action"
+          },
+          {
+            "id": "accept_edits",
+            "name": "Accept edits",
+            "description": "File edits in this folder go ahead; commands and other actions still ask"
+          }
+        ],
+        "sign_in": null,
+        "source": "our harness",
+        "memory_capture": "record",
+        "reviews": true,
+        "memory_label": "pioneer"
+      },
+      "argv": [
+        "uv",
+        "run",
+        "--project",
+        "/APP/harness-acp",
+        "harness-acp",
+        "agent1"
+      ]
+    },
+    {
+      "entry": {
+        "id": "codex",
+        "kind": "codex",
+        "label": "codex",
+        "availability": {
+          "state": "ready"
+        },
+        "modes": [],
+        "sign_in": {
+          "signed_in": true,
+          "what": "ChatGPT login",
+          "how": "codex login"
+        },
+        "source": "codex-acp 2.14.1",
+        "memory_capture": "own-files",
+        "page_marker": "::codex-inline-vis{",
+        "memory_label": "codex",
+        "shows_pages": true,
+        "reviews": false
+      },
+      "argv": [
+        "npx",
+        "-y",
+        "@agentclientprotocol/codex-acp@2.14.1"
+      ]
+    },
+    {
+      "entry": {
+        "id": "claude",
+        "kind": "claude",
+        "label": "claude",
+        "availability": {
+          "state": "ready"
+        },
+        "modes": [],
+        "sign_in": {
+          "signed_in": true,
+          "what": "Claude login",
+          "how": "claude, then /login"
+        },
+        "source": "claude-agent-acp 0.117.1",
+        "memory_capture": "own-files",
+        "memory_label": "claude-code",
+        "reviews": false
+      },
+      "argv": [
+        "npx",
+        "-y",
+        "@agentclientprotocol/claude-agent-acp@0.117.1"
+      ]
+    },
+    {
+      "entry": {
+        "id": "antigravity",
+        "kind": "antigravity",
+        "label": "antigravity",
+        "availability": {
+          "state": "ready"
+        },
+        "modes": [],
+        "sign_in": null,
+        "source": "Antigravity CLI's built-in ACP server (agy acp)",
+        "memory_capture": "record",
+        "memory_label": "pioneer",
+        "mcp_bounded_approval": true,
+        "reviews": false
+      },
+      "argv": [
+        "$ROOT/bin/agy",
+        "acp",
+        "--process-per-session"
+      ]
+    }
+  ],
+  "recent": [
+    {
+      "row": {
+        "id": "019a0000-0000-7000-8000-000000000001",
+        "kind": "codex",
+        "source": "codex",
+        "title": "Fix the retry test",
+        "folder": {
+          "path": "$ROOT/work",
+          "name": "work",
+          "display": "$ROOT/work",
+          "branch": null
+        },
+        "terminal_run": null,
+        "entry": null,
+        "resumable": false,
+        "note": "Live in Codex — Start here once it lets go",
+        "open_elsewhere": true
+      },
+      "elsewhere": "Codex",
+      "path": "$ROOT/home/.codex/sessions/2026/10/15/rollout-2026-10-15T10-00-00-019a0000-0000-7000-8000-000000000001.jsonl"
+    },
+    {
+      "row": {
+        "id": "019a0000-0000-7000-8000-000000000003",
+        "kind": "codex",
+        "source": "codex",
+        "title": "An exec run",
+        "folder": {
+          "path": "$ROOT/work",
+          "name": "work",
+          "display": "$ROOT/work",
+          "branch": null
+        },
+        "terminal_run": "codex exec",
+        "entry": null,
+        "resumable": true,
+        "note": null,
+        "open_elsewhere": false
+      },
+      "elsewhere": null,
+      "path": null
+    },
+    {
+      "row": {
+        "id": "aaaaaaaa-1111-2222-3333-444444444444",
+        "kind": "claude",
+        "source": "claude-code",
+        "title": "Find greet",
+        "folder": {
+          "path": "$ROOT/work",
+          "name": "work",
+          "display": "$ROOT/work",
+          "branch": null
+        },
+        "terminal_run": null,
+        "entry": null,
+        "resumable": false,
+        "note": "Live in Claude Code — Start here once it lets go",
+        "open_elsewhere": true
+      },
+      "elsewhere": "Claude Code",
+      "path": "$ROOT/home/.claude/projects/-tmp-agents-pin-fixture-work/aaaaaaaa-1111-2222-3333-444444444444.jsonl"
+    },
+    {
+      "row": {
+        "id": "ffffffff-1111-2222-3333-444444444444",
+        "kind": "claude",
+        "source": "claude-code",
+        "title": "A terminal run",
+        "folder": {
+          "path": "$ROOT/work",
+          "name": "work",
+          "display": "$ROOT/work",
+          "branch": null
+        },
+        "terminal_run": "claude -p",
+        "entry": null,
+        "resumable": true,
+        "note": null,
+        "open_elsewhere": false
+      },
+      "elsewhere": null,
+      "path": "$ROOT/home/.claude/projects/-tmp-agents-pin-fixture-work/ffffffff-1111-2222-3333-444444444444.jsonl"
+    },
+    {
+      "row": {
+        "id": "run:$PID",
+        "kind": "harness",
+        "source": "harness-cli",
+        "title": "builder · a harness talk in progress",
+        "folder": {
+          "path": "$HOST_DIR",
+          "name": "host",
+          "display": "$HOST_DIR",
+          "branch": null
+        },
+        "terminal_run": null,
+        "entry": null,
+        "resumable": false,
+        "note": "running in the terminal; its record appears here when it ends",
+        "open_elsewhere": true
+      },
+      "elsewhere": "the terminal",
+      "path": null
+    },
+    {
+      "row": {
+        "id": "talk:talks/2026-10-15/builder-1.md",
+        "kind": "harness",
+        "source": "harness-cli",
+        "title": "builder · Say what greet returns",
+        "folder": {
+          "path": "$ROOT/repo",
+          "name": "repo",
+          "display": "$ROOT/repo",
+          "branch": null
+        },
+        "terminal_run": null,
+        "entry": null,
+        "resumable": false,
+        "note": "a harness talk: its record is a text summary, not a history the harness can load, so it opens read-only",
+        "open_elsewhere": false
+      },
+      "elsewhere": null,
+      "path": "$ROOT/repo/talks/2026-10-15/builder-1.md"
+    }
+  ],
+  "history": {
+    "claude": {
+      "file": "$ROOT/home/.claude/projects/-tmp-agents-pin-fixture-work/aaaaaaaa-1111-2222-3333-444444444444.jsonl",
+      "events": [
+        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Find greet and say what it returns\"}} Some(1792058400000.0)",
+        "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"look\"}} Some(1792058401000.0)",
+        "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"toolu_01Pin\",\"title\":\"Agent\",\"status\":\"completed\",\"rawInput\":{\"description\":\"Find greet\",\"prompt\":\"Find which file defines greet.\",\"subagent_type\":\"Explore\"}} Some(1792058401000.0)",
+        "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"greet returns hello\"}} Some(1792058405000.0)"
+      ]
+    },
+    "codex": {
+      "file": "$ROOT/home/.codex/sessions/2026/10/15/rollout-2026-10-15T10-00-00-019a0000-0000-7000-8000-000000000001.jsonl",
+      "events": [
+        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"fix the retry test\"}} None",
+        "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"shell\",\"status\":\"completed\",\"rawInput\":\"{}\"} None",
+        "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"fixed\"}} None",
+        "end EndTurn"
+      ]
+    },
+    "harness": null
+  },
+  "subagents": {
+    "claude_by_agent": {
+      "file": "$ROOT/home/.claude/projects/-tmp-agents-pin-fixture-work/aaaaaaaa-1111-2222-3333-444444444444/subagents/agent-a0pin01.jsonl",
+      "events": [
+        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Find which file defines greet.\"}} None",
+        "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"toolu_r1\",\"title\":\"Read\",\"status\":\"completed\",\"rawInput\":{\"file_path\":\"greet.py\"}} None",
+        "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"greet.py; it returns hello\"}} None"
+      ],
+      "about": {
+        "title": "Find greet",
+        "task": "Find which file defines greet."
+      }
+    },
+    "claude_by_tool": {
+      "file": "$ROOT/home/.claude/projects/-tmp-agents-pin-fixture-work/aaaaaaaa-1111-2222-3333-444444444444/subagents/agent-a0pin01.jsonl",
+      "events": [
+        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Find which file defines greet.\"}} None",
+        "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"toolu_r1\",\"title\":\"Read\",\"status\":\"completed\",\"rawInput\":{\"file_path\":\"greet.py\"}} None",
+        "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"greet.py; it returns hello\"}} None"
+      ],
+      "about": {
+        "title": "Find greet",
+        "task": "Find which file defines greet."
+      }
+    },
+    "claude_key": "toolu_01Pin",
+    "codex": {
+      "file": "$ROOT/home/.codex/sessions/2026/10/15/rollout-2026-10-15T10-00-02-019a0000-0000-7000-8000-000000000002.jsonl",
+      "events": [
+        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"look at the test\"}} None",
+        "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"it sleeps\"}} None"
+      ],
+      "about": null
+    },
+    "harness": {
+      "file": null,
+      "events": null,
+      "about": null
+    }
+  },
+  "elsewhere": {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "harness": [
+      [
+        "$HOST_DIR",
+        "builder",
+        false
+      ]
+    ]
+  },
+  "rules": [
+    {
+      "id": "claude:$ROOT/work/.claude/settings.local.json:allow:Bash(ls:*)",
+      "kind": "claude",
+      "decision": "allow",
+      "text": "Bash(ls:*)",
+      "every_folder": false,
+      "source": "$ROOT/work/.claude/settings.local.json"
+    },
+    {
+      "id": "claude:$ROOT/work/.claude/settings.local.json:deny:Bash(rm:*)",
+      "kind": "claude",
+      "decision": "reject",
+      "text": "Bash(rm:*)",
+      "every_folder": false,
+      "source": "$ROOT/work/.claude/settings.local.json"
+    },
+    {
+      "id": "codex:$ROOT/home/.codex/rules/default.rules:prefix_rule(pattern=[\"cargo\", \"test\"], decision=\"allow\")",
+      "kind": "codex",
+      "decision": "allow",
+      "text": "commands starting cargo test",
+      "every_folder": true,
+      "source": "$ROOT/home/.codex/rules/default.rules"
+    }
+  ],
+  "machine_rules": [
+    {
+      "id": "codex:$ROOT/home/.codex/rules/default.rules:prefix_rule(pattern=[\"cargo\", \"test\"], decision=\"allow\")",
+      "kind": "codex",
+      "decision": "allow",
+      "text": "commands starting cargo test",
+      "every_folder": true,
+      "source": "$ROOT/home/.codex/rules/default.rules"
+    }
+  ]
+}

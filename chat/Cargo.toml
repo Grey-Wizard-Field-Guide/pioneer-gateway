@@ -1,0 +1,28 @@
+[package]
+name = "chat"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The agent chat: Dioxus components fed by one session's ACP updates (lib), and the page that mounts them (bin)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "chat"
+path = "src/main.rs"
+
+[dependencies]
+wire = { path = "../wire" }
+agent-client-protocol-schema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dioxus = { version = "=0.7.10", features = ["web"] }
+dioxus-code-editor = "=0.1.2"
+dioxus-code = { version = "=0.1.2", features = ["lang-python", "lang-toml", "lang-markdown", "lang-json", "lang-javascript", "lang-typescript", "lang-css", "lang-html", "lang-yaml", "lang-bash"] }
+futures = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "=0.4.79"
+js-sys = "=0.3.106"
+pulldown-cmark = { version = "=0.13.4", default-features = false, features = ["html"] }
+web-sys = { version = "=0.3.106", features = ["WebSocket", "MessageEvent", "CloseEvent", "Event", "Window", "Location", "History", "Element", "MouseEvent", "EventTarget", "HtmlTextAreaElement", "Navigator", "MediaDevices", "MediaStream", "MediaStreamConstraints", "MediaStreamTrack", "AudioContext", "AudioContextOptions", "AudioContextState", "BaseAudioContext", "AudioNode", "AudioDestinationNode", "AudioParam", "AudioWorklet", "AudioWorkletNode", "AudioWorkletNodeOptions", "GainNode", "MessagePort", "MediaStreamAudioSourceNode", "ScriptProcessorNode", "AudioProcessingEvent", "AudioBuffer", "Notification", "NotificationOptions", "NotificationPermission", "Document", "VisibilityState", "BinaryType", "console", "DomRect", "KeyboardEvent", "InputEvent", "HtmlElement", "HtmlInputElement", "KeyboardEventInit", "Storage", "StorageEvent", "ClipboardEvent", "Clipboard", "Selection", "HtmlAnchorElement", "DomTokenList", "DataTransfer", "DataTransferItem", "DataTransferItemList", "DragEvent", "File", "FileList", "Blob", "BlobPropertyBag", "Url", "FileReader", "HtmlImageElement", "Request", "RequestInit", "Response", "Headers", "PointerEvent", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageBitmap", "ImageBitmapOptions", "ResizeQuality", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "TimeRanges", "CssStyleDeclaration", "MutationObserver", "MutationObserverInit", "MutationRecord", "FocusOptions", "Node"] }

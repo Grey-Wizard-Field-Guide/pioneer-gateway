@@ -1,0 +1,17 @@
+[package]
+name = "wire"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The agent chat's one local WebSocket: ACP carried unchanged, plus the host-only messages"
+
+[dependencies]
+agent-types = { path = "../agent-types" }
+agent-client-protocol-schema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+similar = { version = "=3.2.0", default-features = false, features = ["std", "text"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# similar's optional deadline uses a clock; on wasm it needs the browser's.
+similar = { version = "=3.2.0", default-features = false, features = ["std", "text", "wasm32_web_time"] }

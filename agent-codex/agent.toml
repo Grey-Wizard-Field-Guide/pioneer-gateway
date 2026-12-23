@@ -1,0 +1,4 @@
+[codex]
+adapter = "@agentclientprotocol/codex-acp@2.14.1"
+minimum = "0.166.0"
+download = "https://learn.chatgpt.com/docs/codex/cli"

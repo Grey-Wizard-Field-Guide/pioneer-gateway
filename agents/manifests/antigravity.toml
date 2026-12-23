@@ -1,0 +1,81 @@
+# Antigravity (Google) — Pure TOML Agent Manifest (zero Rust crate required).
+# Built-in ACP v1 server (`agy acp --process-per-session`).
+id = "antigravity"
+kind = "antigravity"
+label = "antigravity"
+changes = ["attach-while-steering"]
+learns_options = true
+
+[look]
+name = "Antigravity"
+short = "antigravity"
+icon = "arch"
+colour = "agent-antigravity"
+hex = "#e0af68"
+path = "M4.4 12.2V8.1a3.6 3.6 0 0 1 7.2 0v4.1"
+
+[launch]
+program = "agy"
+argv = ["agy", "acp", "--process-per-session"]
+setting = "agents.antigravity.executable"
+minimum = "1.5.17"
+source = "Antigravity CLI's built-in ACP server (agy acp)"
+download = "https://antigravity.google/docs/getting-started?tab=cli"
+licence = "https://antigravity.google/terms"
+note = "Google's; Google uses your Interactions to improve its products unless you turn this off in Antigravity's settings"
+
+[acp]
+protocol = "v1"
+
+[auth]
+what = "Google login"
+how = "agy acp --login"
+retry_env = { SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22" }
+
+[folder]
+args = ["--gemini-dir", "{dir}/gemini", "--app-data-dir", "app"]
+make = ["{dir}/gemini"]
+
+[footprint]
+home_rw = [".gemini/antigravity-cli"]
+home_ro = [".gemini/config", ".gemini/settings.json"]
+isolated_rw = ["gemini/app"]
+isolated_ro = ["gemini/config"]
+shared_ro = [".agents", ".config/dt"]
+session_scratch_home = [".gemini/antigravity-cli/brain/{session_id}"]
+session_scratch_isolated = ["gemini/app/brain/{session_id}"]
+session_scratch_exclude = [".system_generated"]
+
+[pre_tool_hook]
+format = "gemini-hooks-json"
+config_rel_home = ".gemini/config/hooks.json"
+config_rel_isolated = "gemini/config/hooks.json"
+matcher = "*"
+env_var = "PIONEER_SECURITY_HOOK"
+
+[media]
+images = true
+files = true
+blobs = true
+says = "images and files"
+
+[quirks]
+says = "none: a plain ACP client; started with --process-per-session, which its HTTP MCP server needs"
+steering = "told to the running turn: a prompt sent while it runs steers it (plain ACP, as its docs say)"
+system_prompt_meta = "antigravity"
+subagent_tool = "invoke_subagent"
+mcp_bounded_approval = true
+
+[memory]
+label = "pioneer"
+capture_label = "antigravity"
+called = "harness chat"
+capture_called = "Antigravity chat"
+says = "this app sends its record of each chat to this instance's store, labelled pioneer, as antigravity__chat-<session>"
+
+[why_not]
+state = 'known when a chat opens: it answers "Authentication required" if not signed in (sign in by running `agy` in a terminal)'
+sessions = "not yet: its past conversations are ACP's session/list, which this app reads once agents are declared; none of its files is read"
+history = "this app's own record of each chat; none of its files is read"
+subagents = "none of its own records is read; live ones show as it reports them"
+elsewhere = "not probed: none of its files or processes is read"

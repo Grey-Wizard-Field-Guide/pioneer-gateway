@@ -1,0 +1,47 @@
+[package]
+name = "host"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The agent host: serves the chat page and one local WebSocket, starts agents over ACP on stdio"
+
+[[bin]]
+name = "agent-chat-host"
+path = "src/main.rs"
+
+[dependencies]
+wire = { path = "../wire" }
+# The agents: the interface, and the list of agents generated from the agent crates (`agents/generate.py`); the
+# Gateway names no agent crate.
+agent-slots = { path = "../agent-slots" }
+agents = { path = "../agents" }
+agent-client-protocol-schema = { workspace = true }
+serde = { workspace = true }
+# Raw values: a record's events are known by their bytes, read without building them.
+serde_json = { workspace = true, features = ["raw_value"] }
+axum = { version = "=0.8.9", features = ["ws"] }
+tokio = { version = "=1.53.2", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "signal"] }
+tower-http = { version = "=0.7.1", features = ["fs"] }
+futures = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
+agent-client-protocol = { version = "=5.8.0", features = ["process", "unstable_end_turn_token_usage", "unstable_session_fork", "unstable_session_options", "unstable_session_status", "unstable_quota", "unstable_llm_providers", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
+sha2 = "=0.11.0"
+base64 = "=0.23.1"
+# Dictation on this machine: a model folder the person picks, read by `parakeet-rs`, run by the
+# Gateway Service's own ONNX Runtime: `ort`'s prebuilt static library (ONNX Runtime 1.28.0, MIT,
+# built by pyke), downloaded once at build time and linked into this binary, so it ships inside it.
+parakeet-rs = { version = "=0.4.0", default-features = false, features = ["cpu"] }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["download-binaries", "tls-native", "std", "ndarray", "api-24"] }
+# Dictation through a model service: one HTTP request per dictation (rustls, no system TLS library).
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "multipart"] }
+# The settings list (`settings-list.toml`, Stage 1 of the settings format), read once at start.
+toml = { version = "=1.2.1", default-features = false, features = ["std", "serde", "parse", "display"] }
+# The allowed hosts edited from Settings: `~/.pioneer/config` written with only that key changed,
+# its comments and order kept (toml_edit keeps the file's own formatting).
+toml_edit = { version = "=0.25.17", default-features = false, features = ["parse", "display"] }
+# The mailbox folder: one watcher, told by the system when a file appears (inotify, FSEvents).
+notify = "=8.2.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Wall 1 OS Kernel-Enforced Disk Guards: Linux Landlock LSM bindings + PR_SET_DUMPABLE.
+landlock = "=0.4.8"
+libc = "=0.2.190"

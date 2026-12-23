@@ -1,0 +1,83 @@
+{
+  "source": "recorded agent initialize probe, matrix.<agent>.capabilities (2026-12-06T10:13:26-06:00): each agent's initialize answer, session parts only, in ACP's shape",
+  "agents": {
+    "harness/builder": {
+      "recorded": {
+        "loadSession": "yes",
+        "session: list": "no",
+        "session: resume": "no",
+        "session: fork": "yes",
+        "session: close": "yes",
+        "session: systemPrompt": "yes",
+        "session: other": "none"
+      },
+      "agentCapabilities": {
+        "loadSession": true,
+        "sessionCapabilities": {
+          "fork": {},
+          "close": {}
+        }
+      }
+    },
+    "codex": {
+      "recorded": {
+        "loadSession": "yes",
+        "session: list": "yes",
+        "session: resume": "yes",
+        "session: fork": "yes",
+        "session: close": "yes",
+        "session: systemPrompt": "yes",
+        "session: other": "delete, title, additionalDirectories, subagents"
+      },
+      "agentCapabilities": {
+        "loadSession": true,
+        "sessionCapabilities": {
+          "list": {},
+          "resume": {},
+          "fork": {},
+          "close": {}
+        }
+      }
+    },
+    "claude": {
+      "recorded": {
+        "loadSession": "yes",
+        "session: list": "yes",
+        "session: resume": "yes",
+        "session: fork": "yes",
+        "session: close": "yes",
+        "session: systemPrompt": "yes (+override)",
+        "session: other": "additionalDirectories, delete, options, status, title"
+      },
+      "agentCapabilities": {
+        "loadSession": true,
+        "sessionCapabilities": {
+          "list": {},
+          "resume": {},
+          "fork": {},
+          "close": {}
+        }
+      }
+    },
+    "antigravity": {
+      "recorded": {
+        "loadSession": "yes",
+        "session: list": "yes",
+        "session: resume": "yes",
+        "session: fork": "yes",
+        "session: close": "yes",
+        "session: systemPrompt": "no",
+        "session: other": "load, additionalDirectories"
+      },
+      "agentCapabilities": {
+        "loadSession": true,
+        "sessionCapabilities": {
+          "list": {},
+          "resume": {},
+          "fork": {},
+          "close": {}
+        }
+      }
+    }
+  }
+}

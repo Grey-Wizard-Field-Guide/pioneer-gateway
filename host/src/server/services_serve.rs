@@ -1,0 +1,1219 @@
+//! Project services in the Gateway Service's state: the service tool served over
+//! MCP to every chat, the Services view's asks, and the projects' ranges. The catalog, the ports and the user
+//! service manager are in `crate::services`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::{Path as UrlPath, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use wire::{HostToPage, PortBlock, ServiceRow};
+
+use super::HostState;
+use crate::services::{self, tool};
+
+/// Who asked, as a request names it.
+pub struct Asker {
+    /// The projects holding the asking chat (or the one the Services view shows).
+    pub projects: Vec<String>,
+    pub chat: String,
+    pub chat_title: String,
+    pub folder: String,
+    pub by: &'static str,
+}
+
+/// Result of validating a requested service working folder against the calling chat's session scope.
+#[derive(Debug, Clone)]
+pub struct ServiceFolderCheck {
+    pub resolved: PathBuf,
+    pub within_session_scope: bool,
+    pub project_folders: Vec<PathBuf>,
+}
+
+impl HostState {
+    /// True when a kernel OS sandbox backend (`Landlock` or `bwrap`) is available on this host.
+    /// Services launched through `service_start` / `service_restart` ALWAYS enforce the OS sandbox
+    /// whenever available (even if per-agent `sandbox_enabled` is off), and fail closed to explicit
+    /// manual owner approval whenever `SandboxKind::None`.
+    pub fn service_sandbox_enforcing(&self) -> bool {
+        self.sandbox.info.kind != wire::perms::SandboxKind::None
+    }
+
+    fn project_folders_for(&self, project_ids: &[String], home: &Path) -> Vec<PathBuf> {
+        let w = self.workspace.lock().unwrap();
+        let mut out = Vec::new();
+        for pid in project_ids {
+            if let Some(p) = w.store.projects.iter().find(|x| &x.id == pid) {
+                for f in &p.folders {
+                    let r = crate::sandbox::resolve_path_strict(Path::new(f));
+                    if crate::sandbox::is_kernel_excluded_secret_root(&r, home).is_none()
+                        && crate::sandbox::is_sensitive_file_carveout(&r, home).is_none()
+                        && !out.contains(&r)
+                    {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Validate a service's requested working folder against kernel-excluded secret roots and the
+    /// calling session's authoritative `SessionAccessModel`.
+    ///
+    /// - Kernel-excluded secret roots (`~/.ssh`, `~/.aws`, `~/.pioneer/secrets`, `~/.pioneer/data/gateway`,
+    ///   Gateway `state_dir`, `$HOME`, `/`, etc.) and sensitive file carve-outs are **hard-denied immediately**.
+    /// - Returns `within_session_scope == true` ONLY when `resolved` lies inside the calling session's
+    ///   workspace/worktrees, its project's folders, an approved Folder Exception grant, or a strict
+    ///   subdirectory of a standard OS temp root.
+    pub fn validate_service_folder(&self, who: &Asker, raw_folder: &str) -> Result<ServiceFolderCheck, String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let candidate = Path::new(raw_folder);
+        let abs = if candidate.is_absolute() || who.folder.trim().is_empty() {
+            candidate.to_path_buf()
+        } else {
+            Path::new(&who.folder).join(candidate)
+        };
+        let resolved = crate::sandbox::resolve_path_strict(&abs);
+        if let Some(reason) = crate::sandbox::is_kernel_excluded_secret_root(&resolved, &home) {
+            return Err(format!(
+                "Refused: cannot run a service in protected secret or system directory ({reason})"
+            ));
+        }
+        if let Some(reason) = crate::sandbox::is_sensitive_file_carveout(&resolved, &home) {
+            return Err(format!(
+                "Refused: cannot run a service in protected sensitive path ({reason})"
+            ));
+        }
+        if !resolved.is_dir() {
+            return Err(format!("{} is not a folder on this machine", resolved.display()));
+        }
+
+        let project_folders = self.project_folders_for(&who.projects, &home);
+        let session_root = if who.folder.trim().is_empty() {
+            resolved.clone()
+        } else {
+            crate::sandbox::resolve_path_strict(Path::new(&who.folder))
+        };
+        let worktrees = crate::risk::worktrees_cached(&session_root);
+        let (disk_grants, projects, effective_devices) = {
+            let perms = self.perms.lock().unwrap();
+            let s = perms.state();
+            (
+                s.disk_grants.clone(),
+                s.projects.clone(),
+                crate::perms::effective_devices_for_folder(s, &session_root, &worktrees, true),
+            )
+        };
+        let session_model = crate::sandbox::SessionAccessModel::for_session_with_devices(
+            &session_root,
+            &worktrees,
+            &[],
+            &[],
+            None,
+            &disk_grants,
+            &projects,
+            &home,
+            effective_devices,
+        );
+
+        let in_workspace_rw = session_model.rules.iter().any(|rule| {
+            rule.tier == crate::sandbox::AccessTier::WorkspaceRw
+                && !rule.is_temp_root
+                && resolved.starts_with(&rule.path)
+        });
+        let in_disk_grant = disk_grants.iter().any(|g| {
+            let gp = crate::sandbox::resolve_path_strict(Path::new(&g.path));
+            if crate::sandbox::is_kernel_excluded_secret_root(&gp, &home).is_some() {
+                return false;
+            }
+            let scope_matches = match &g.scope {
+                wire::perms::GrantScope::Global => true,
+                wire::perms::GrantScope::Chat { session_id } => session_id == &who.chat,
+                wire::perms::GrantScope::Project { folder: p } => {
+                    let sp = crate::sandbox::resolve_path_strict(Path::new(p));
+                    session_root.starts_with(&sp)
+                        || worktrees.iter().any(|wt| crate::sandbox::resolve_path_strict(wt).starts_with(&sp))
+                }
+            };
+            scope_matches && resolved.starts_with(&gp)
+        });
+        let in_project_folders = project_folders.iter().any(|pf| resolved.starts_with(pf));
+
+        Ok(ServiceFolderCheck {
+            resolved,
+            within_session_scope: !who.folder.trim().is_empty()
+                && (in_workspace_rw || in_disk_grant || in_project_folders),
+            project_folders,
+        })
+    }
+
+    /// Build a kernel-enforced OS sandbox execution wrapper (`ServiceExec`) for `r`.
+    /// Fails closed (`Err`) on secret roots or if the sandbox backend cannot wrap the command.
+    pub fn build_service_exec(
+        &self,
+        r: &ServiceRow,
+        extra_project_folders: &[PathBuf],
+    ) -> Result<services::ServiceExec, String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let resolved = crate::sandbox::resolve_path_strict(Path::new(&r.folder));
+        if let Some(reason) = crate::sandbox::is_kernel_excluded_secret_root(&resolved, &home) {
+            return Err(format!("Refused: service folder targets protected secret root ({reason})"));
+        }
+        if let Some(reason) = crate::sandbox::is_sensitive_file_carveout(&resolved, &home) {
+            return Err(format!("Refused: service folder targets protected sensitive path ({reason})"));
+        }
+        let worktrees = crate::risk::worktrees_cached(&resolved);
+        let (disk_grants, projects, effective_devices) = {
+            let perms = self.perms.lock().unwrap();
+            let s = perms.state();
+            (
+                s.disk_grants.clone(),
+                s.projects.clone(),
+                crate::perms::effective_devices_for_folder(s, &resolved, &worktrees, true),
+            )
+        };
+        let mut model = crate::sandbox::SessionAccessModel::for_session_with_devices(
+            &resolved,
+            &worktrees,
+            &[],
+            &[],
+            None,
+            &disk_grants,
+            &projects,
+            &home,
+            effective_devices,
+        );
+        for pf in extra_project_folders {
+            let pfr = crate::sandbox::resolve_path_strict(pf);
+            if crate::sandbox::is_kernel_excluded_secret_root(&pfr, &home).is_none()
+                && crate::sandbox::is_sensitive_file_carveout(&pfr, &home).is_none()
+            {
+                model.rules.push(crate::sandbox::AccessRule {
+                    path: pfr,
+                    access: wire::perms::DiskAccess::READ_WRITE_EXEC,
+                    tier: crate::sandbox::AccessTier::WorkspaceRw,
+                    is_temp_root: false,
+                });
+            }
+        }
+        let profile = model.to_sandbox_profile();
+        let (inner_prog, inner_args) = services::Services::sandboxed_inner_command();
+        let (program, args) = self.sandbox.wrap_service_command(
+            &profile,
+            &self.services.sandbox_profile_path(r),
+            &self.services.exit_path(r),
+            &inner_prog,
+            &inner_args,
+        )?;
+        Ok(services::ServiceExec { program, args })
+    }
+
+    /// Every page is told the services as they are now.
+    pub fn services_changed(&self) {
+        let _ = self.to_page.send(HostToPage::Services(self.services.state()));
+    }
+
+    /// A new key for a chat's service tool (its MCP server's address carries it).
+    /// Fails closed if `/dev/urandom` cannot be read (never emits an all-zero key).
+    pub fn mcp_key(&self) -> String {
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom for MCP key");
+        f.read_exact(&mut bytes).expect("read /dev/urandom for MCP key");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The key now names this chat (known once its agent answers `session/new`).
+    pub fn mcp_key_for(&self, key: &str, chat: &str) {
+        self.mcp_keys.lock().unwrap().insert(key.to_owned(), chat.to_owned());
+    }
+
+    /// The service tool's address for a key.
+    pub fn mcp_url(&self, key: &str) -> String {
+        format!("http://127.0.0.1:{}/mcp/{key}", self.guard.port)
+    }
+
+    /// The chat a key names, and who it is: its projects, title and folder.
+    async fn asker(&self, key: &str) -> Result<Asker, String> {
+        let chat = self.mcp_keys.lock().unwrap().get(key).cloned().ok_or("this chat's service tool is not known to the Gateway (it restarted?)")?;
+        if chat.is_empty() {
+            return Err("this chat is still opening; ask again in a moment".into());
+        }
+        let (title, folder) = self
+            .sessions
+            .read()
+            .await
+            .iter()
+            .find(|e| e.session_id.0.as_ref() == chat)
+            .map(|e| (e.shown_name(), e.folder.path.clone()))
+            .unwrap_or_default();
+        let projects: Vec<String> = self.workspace.lock().unwrap().store.projects.iter().filter(|p| p.has(&chat)).map(|p| p.id.clone()).collect();
+        Ok(Asker { projects, chat, chat_title: title, folder, by: "agent" })
+    }
+
+    /// The project's ranges, a new block from the pool when it has none or all are taken (kept with the project).
+    fn ranges_with_room(&self, project: &str, taken: &std::collections::HashSet<u16>) -> Result<Vec<PortBlock>, String> {
+        let mut w = self.workspace.lock().unwrap();
+        let used: Vec<PortBlock> = w.store.projects.iter().flat_map(|p| p.ports.iter().copied()).collect();
+        let p = w.store.projects.iter_mut().find(|p| p.id == project).ok_or("its project is not on this Gateway")?;
+        let full = |bs: &[PortBlock]| bs.iter().flat_map(|b| b.first..=b.last).all(|x| taken.contains(&x) || services::bound_now(x));
+        if p.ports.is_empty() || full(&p.ports) {
+            let b = services::next_block(self.services.pool, services::BLOCK, &used).ok_or_else(|| format!("the services pool ({}) has no block left for this project", self.services.pool))?;
+            p.ports.push(b);
+            w.save();
+            let msg = HostToPage::Projects(wire::Projects { projects: w.store.projects.clone() });
+            drop(w);
+            let _ = self.to_page.send(msg);
+            return Ok(self.workspace.lock().unwrap().store.projects.iter().find(|x| x.id == project).map(|x| x.ports.clone()).unwrap_or_default());
+        }
+        Ok(p.ports.clone())
+    }
+
+    /// `service_start`: a new service, or the same name and folder again (its command updated, restarted, its
+    /// port kept). Enforces OS Landlock/bwrap sandboxing and session folder authorization (defense-in-depth):
+    /// secret roots are hard-denied; outside folders or unavailable/disabled OS protection fail closed through
+    /// explicit Gateway-native manual owner approval before anything starts.
+    pub async fn service_start(&self, who: &Asker, name: &str, command: &str, folder: Option<&str>, port: &Value) -> Result<(ServiceRow, Option<String>), String> {
+        let name = name.trim();
+        if name.is_empty() || command.trim().is_empty() {
+            return Err("a service needs a name and a command".into());
+        }
+        services::reject_control_chars("name", name)?;
+        services::reject_control_chars("command", command)?;
+        let Some(project) = who.projects.first().cloned() else {
+            return Err("this chat is on no project's list, and services belong to a project: ask the person to add this chat to a project".into());
+        };
+        let raw_folder = folder.filter(|f| !f.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| who.folder.clone());
+        services::reject_control_chars("folder", &raw_folder)?;
+        let folder_check = self.validate_service_folder(who, &raw_folder)?;
+        let folder = folder_check.resolved.display().to_string();
+        services::reject_control_chars("folder", &folder)?;
+        let sandbox_enforcing = self.service_sandbox_enforcing();
+
+        if !folder_check.within_session_scope || !sandbox_enforcing {
+            let sid = agent_client_protocol_schema::v1::SessionId::new(who.chat.clone());
+            let approval_cmd = format!("service_start {name:?} in {folder}: {}", command.trim());
+            let reason = if !folder_check.within_session_scope {
+                "Service folder is outside this chat's approved workspace folders — manual owner approval required"
+            } else {
+                "OS file protection is off or unavailable — manual owner approval required to start an unsandboxed service"
+            };
+            let decision = self.request_host_exec_approval(&sid, &approval_cmd, Some(&folder), reason).await;
+            if let Some(pw) = decision.password {
+                crate::policy::zeroize_string(pw);
+            }
+            if !decision.approved {
+                let msg = if decision.cancelled {
+                    "Service start cancelled by owner"
+                } else {
+                    "Service start denied by owner"
+                };
+                self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
+                return Err(msg.into());
+            }
+            self.finish_host_exec(&sid, &decision.tool_call_id, true, "Service start approved by owner");
+        }
+
+        let _busy = self.services.busy.lock().await;
+        let existing = self.services.find(&who.projects, name, Some(&folder)).ok();
+        let (want, wants_port) = match port {
+            Value::Bool(b) => (None, *b),
+            Value::Number(n) => (n.as_u64().and_then(|n| u16::try_from(n).ok()), true),
+            Value::Null => (None, true),
+            Value::String(s) => match s.trim().parse::<u16>() {
+                Ok(n) => (Some(n), true),
+                Err(_) => (None, !matches!(s.trim(), "false" | "no" | "none")),
+            },
+            _ => (None, true),
+        };
+        let mut note = None;
+        let mut r = match existing {
+            Some(mut r) => {
+                // The same service: halted, its command updated, run again on its port.
+                self.services.halt(&r)?;
+                r.command = command.to_owned();
+                if !wants_port {
+                    r.port = None;
+                } else if r.port.is_none() {
+                    r.port = self.pick(&project, want, &mut note)?;
+                } else if let Some(w) = want.filter(|w| Some(*w) != r.port) {
+                    note = Some(format!("it keeps its port {}; {w} was not given", r.port.unwrap_or(0)));
+                }
+                r
+            }
+            None => {
+                let port = if wants_port { self.pick(&project, want, &mut note)? } else { None };
+                ServiceRow {
+                    name: name.to_owned(),
+                    projects: who.projects.clone(),
+                    project_name: self.workspace.lock().unwrap().store.projects.iter().find(|p| p.id == project).map(|p| p.name.clone()).unwrap_or_default(),
+                    folder: folder.clone(),
+                    command: command.to_owned(),
+                    port,
+                    chat: who.chat.clone(),
+                    chat_title: who.chat_title.clone(),
+                    asked_by: who.by.into(),
+                    asked_ms: crate::now_ms(),
+                    state: "stopped".into(),
+                    unit: services::unit_name(self.services.instance, &project, name, &folder),
+                    ..Default::default()
+                }
+            }
+        };
+        let exec = if sandbox_enforcing {
+            Some(self.build_service_exec(&r, &folder_check.project_folders)?)
+        } else {
+            None
+        };
+        r.state = "starting".into();
+        r.exit_code = None;
+        r.since_ms = crate::now_ms();
+        r.last_known_running = true;
+        self.services.put(&r);
+        self.services_changed();
+        if let Err(e) = self.services.run(&r, exec.as_ref()) {
+            r.state = "stopped".into();
+            r.last_known_running = false;
+            self.services.put(&r);
+            self.services_changed();
+            return Err(e);
+        }
+        let r = self.services.settle(&r).await;
+        self.services_changed();
+        Ok((r, note))
+    }
+
+    /// A port from the project's range for a new service (a new block when the range is full).
+    fn pick(&self, project: &str, want: Option<u16>, note: &mut Option<String>) -> Result<Option<u16>, String> {
+        let taken = self.services.taken();
+        let ranges = self.ranges_with_room(project, &taken)?;
+        let p = services::pick_port(want, &ranges, &taken, &services::bound_now).ok_or("no free port is left in the project's range")?;
+        if let Some(w) = want.filter(|w| *w != p) {
+            *note = Some(format!(
+                "port {w} was not given ({}); it has {p}",
+                if !ranges.iter().any(|r| r.contains(w)) { format!("it is outside the project's range {}", wire::ports_text(&ranges)) } else { "it is taken".to_owned() }
+            ));
+        }
+        Ok(Some(p))
+    }
+
+    /// Restart, stop, start, remove, or the switch, on a service of `projects`.
+    pub async fn service_act(&self, projects: &[String], name: &str, folder: Option<&str>, act: &str) -> Result<Option<ServiceRow>, String> {
+        let _busy = self.services.busy.lock().await;
+        let mut r = self.services.find(projects, name, folder)?;
+        let out = match act {
+            "stop" => {
+                self.services.halt(&r)?;
+                r.state = "stopped".into();
+                r.since_ms = crate::now_ms();
+                r.last_known_running = false;
+                self.services.put(&r);
+                Some(r)
+            }
+            "start" | "restart" => {
+                self.services.halt(&r)?;
+                // Its port again, unless something else took it while it was stopped.
+                if let Some(p) = r.port {
+                    if services::bound_now(p) {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        if services::bound_now(p) {
+                            return Err(format!("its port {p} is held by something else now; stop that, or ask for the service again for another port"));
+                        }
+                    }
+                }
+                let exec = if self.service_sandbox_enforcing() {
+                    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                    let pfolders = self.project_folders_for(&r.projects, &home);
+                    Some(self.build_service_exec(&r, &pfolders)?)
+                } else {
+                    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                    let resolved = crate::sandbox::resolve_path_strict(Path::new(&r.folder));
+                    if let Some(reason) = crate::sandbox::is_kernel_excluded_secret_root(&resolved, &home) {
+                        return Err(format!("Refused: service folder targets protected secret root ({reason})"));
+                    }
+                    if let Some(reason) = crate::sandbox::is_sensitive_file_carveout(&resolved, &home) {
+                        return Err(format!("Refused: service folder targets protected sensitive path ({reason})"));
+                    }
+                    None
+                };
+                r.state = "starting".into();
+                r.exit_code = None;
+                r.since_ms = crate::now_ms();
+                r.last_known_running = true;
+                self.services.put(&r);
+                self.services_changed();
+                if let Err(e) = self.services.run(&r, exec.as_ref()) {
+                    r.state = "stopped".into();
+                    r.last_known_running = false;
+                    self.services.put(&r);
+                    self.services_changed();
+                    return Err(e);
+                }
+                Some(self.services.settle(&r).await)
+            }
+            "remove" => {
+                self.services.remove(&r)?;
+                None
+            }
+            "auto_on" | "auto_off" => {
+                let exec = if act == "auto_on" && self.service_sandbox_enforcing() {
+                    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                    let pfolders = self.project_folders_for(&r.projects, &home);
+                    Some(self.build_service_exec(&r, &pfolders)?)
+                } else {
+                    None
+                };
+                self.services.set_auto(&mut r, act == "auto_on", exec.as_ref())?;
+                self.services.put(&r);
+                self.services.refresh();
+                self.services.rows().into_iter().find(|x| x.unit == r.unit)
+            }
+            "startup_resume" | "startup_always" | "startup_never" => {
+                let policy = match act {
+                    "startup_always" => wire::StartupPolicy::AlwaysStart,
+                    "startup_never" => wire::StartupPolicy::NeverStart,
+                    _ => wire::StartupPolicy::ResumeLastKnown,
+                };
+                let exec = if policy == wire::StartupPolicy::AlwaysStart && self.service_sandbox_enforcing() {
+                    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                    let pfolders = self.project_folders_for(&r.projects, &home);
+                    Some(self.build_service_exec(&r, &pfolders)?)
+                } else {
+                    None
+                };
+                self.services.set_startup_policy(&mut r, policy, exec.as_ref())?;
+                self.services.put(&r);
+                self.services.refresh();
+                self.services.rows().into_iter().find(|x| x.unit == r.unit)
+            }
+            other => return Err(format!("{other:?} is not something a service does")),
+        };
+        self.services_changed();
+        Ok(out)
+    }
+
+    /// The Services view's asks (`host/git`).
+    pub async fn services_request(self: &Arc<Self>, request: wire::GitRequest) -> Result<Value, String> {
+        use wire::GitRequest as G;
+        match request {
+            G::Services => {
+                self.services.try_refresh();
+                serde_json::to_value(self.services.state()).map_err(|e| e.to_string())
+            }
+            G::ServiceAct { project, name, folder, act } => {
+                let r = self.service_act(&[project], &name, Some(&folder), &act).await?;
+                Ok(serde_json::to_value(r).unwrap_or_default())
+            }
+            G::ServiceLog { project, name, folder, lines } => {
+                let r = self.services.find(&[project], &name, Some(&folder))?;
+                Ok(Value::String(self.services.log_tail(&r, lines as usize)))
+            }
+            G::ServicePorts { project, ports } => {
+                let blocks = wire::parse_ports(&ports).ok_or_else(|| format!("{ports:?} is not a range: write it as 8720-8739 (several with commas)"))?;
+                self.project_op(wire::ProjectOp::SetPorts { id: project.clone(), ports: blocks.clone() }).await;
+                Ok(Value::String(wire::ports_text(&blocks)))
+            }
+            _ => Err("not a services request".into()),
+        }
+    }
+
+    /// A project deleted with "stop its services as well": each of its own services stopped and removed.
+    pub async fn stop_project_services(&self, project: &str) {
+        let rows: Vec<ServiceRow> = self.services.rows().into_iter().filter(|r| r.on(project)).collect();
+        for r in rows {
+            let _busy = self.services.busy.lock().await;
+            if r.projects.len() > 1 {
+                // Still on another project: only this one's claim goes.
+                let mut r = r;
+                r.projects.retain(|p| p != project);
+                self.services.put(&r);
+            } else {
+                let _ = self.services.remove(&r);
+            }
+        }
+        self.services_changed();
+    }
+
+    /// Startup reconciliation behind `gateway-restart-recovery` (Part A §2):
+    /// refreshes live systemd state first so already-running services are never bounced,
+    /// then starts only `AlwaysStart` or `ResumeLastKnown && last_known_running` services that are stopped.
+    pub async fn reconcile_services_on_startup(&self) {
+        if !self.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
+            return;
+        }
+        let _busy = self.services.busy.lock().await;
+        self.services.refresh();
+        let units: Vec<String> = self.services.rows().into_iter().map(|r| r.unit).collect();
+        let states = self.services.unit_states(&units);
+        let to_start = self.services.reconcile_plan(&states);
+        if to_start.is_empty() {
+            self.services_changed();
+            return;
+        }
+        for mut r in to_start {
+            if let Some(p) = r.port {
+                if services::bound_now(p) {
+                    eprintln!("services: startup reconcile skipped {} (port {p} already bound)", r.name);
+                    continue;
+                }
+            }
+            let exec = if self.service_sandbox_enforcing() {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                let pfolders = self.project_folders_for(&r.projects, &home);
+                match self.build_service_exec(&r, &pfolders) {
+                    Ok(e) => Some(e),
+                    Err(e) => {
+                        eprintln!("services: startup reconcile skipped {} (sandbox refusal: {e})", r.name);
+                        continue;
+                    }
+                }
+            } else {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                let resolved = crate::sandbox::resolve_path_strict(Path::new(&r.folder));
+                if crate::sandbox::is_kernel_excluded_secret_root(&resolved, &home).is_some()
+                    || crate::sandbox::is_sensitive_file_carveout(&resolved, &home).is_some()
+                {
+                    eprintln!("services: startup reconcile skipped {} (protected secret folder)", r.name);
+                    continue;
+                }
+                None
+            };
+            r.state = "starting".into();
+            r.exit_code = None;
+            r.since_ms = crate::now_ms();
+            self.services.put(&r);
+            self.services_changed();
+            if let Err(e) = self.services.run(&r, exec.as_ref()) {
+                eprintln!("services: startup reconcile failed for {}: {e}", r.name);
+                r.state = "stopped".into();
+                self.services.put(&r);
+            } else {
+                let _ = self.services.settle(&r).await;
+            }
+        }
+        self.services_changed();
+    }
+
+    /// One tool call of the service tool, from the chat the key names.
+    async fn tool_call(&self, key: &str, name: &str, args: &Value) -> Value {
+        let who = match self.asker(key).await {
+            Ok(w) => w,
+            Err(e) => return tool::err(e),
+        };
+        let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+        let folder = s("folder").filter(|f| !f.trim().is_empty());
+        let res: Result<(String, Value), String> = match name {
+            "service_start" => {
+                let port = args.get("port").cloned().unwrap_or(Value::Bool(true));
+                match self.service_start(&who, &s("name").unwrap_or_default(), &s("command").unwrap_or_default(), folder.as_deref(), &port).await {
+                    Ok((r, note)) => Ok((format!("{}{}", tool::line(&r), note.map(|n| format!(". Note: {n}")).unwrap_or_default()), tool::row(&r))),
+                    Err(e) => Err(e),
+                }
+            }
+            "service_list" => {
+                if who.projects.is_empty() {
+                    Err("this chat is on no project's list, so it has no services".into())
+                } else {
+                    self.services.try_refresh();
+                    let rows: Vec<ServiceRow> = self.services.rows().into_iter().filter(|r| who.projects.iter().any(|p| r.on(p))).collect();
+                    let text = if rows.is_empty() { "this project has no services".to_owned() } else { rows.iter().map(tool::line).collect::<Vec<_>>().join("\n") };
+                    Ok((text, json!({ "services": rows.iter().map(tool::row).collect::<Vec<_>>() })))
+                }
+            }
+            "service_logs" => {
+                let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                self.services.find(&who.projects, &s("name").unwrap_or_default(), folder.as_deref()).map(|r| {
+                    let t = self.services.log_tail(&r, lines);
+                    (format!("the end of {}'s log:\n{t}", r.name), json!({ "name": r.name, "folder": r.folder, "log": t }))
+                })
+            }
+            "service_stop" => {
+                match self.service_act(&who.projects, &s("name").unwrap_or_default(), folder.as_deref(), "stop").await {
+                    Ok(Some(r)) => Ok((tool::line(&r), tool::row(&r))),
+                    Ok(None) => Err("it is gone".into()),
+                    Err(e) => Err(e),
+                }
+            }
+            "service_restart" => {
+                let svc_name = s("name").unwrap_or_default();
+                let pre = self.services.find(&who.projects, &svc_name, folder.as_deref()).and_then(|r| {
+                    let check = self.validate_service_folder(&who, &r.folder)?;
+                    Ok((r, check))
+                });
+                match pre {
+                    Err(e) => Err(e),
+                    Ok((existing, check)) => {
+                        let sandbox_enforcing = self.service_sandbox_enforcing();
+                        let approved = if !check.within_session_scope || !sandbox_enforcing {
+                            let sid = agent_client_protocol_schema::v1::SessionId::new(who.chat.clone());
+                            let approval_cmd = format!(
+                                "service_restart {:?} in {}: {}",
+                                existing.name, existing.folder, existing.command
+                            );
+                            let reason = if !check.within_session_scope {
+                                "Service folder is outside this chat's approved workspace folders — manual owner approval required"
+                            } else {
+                                "OS file protection is off or unavailable — manual owner approval required to restart an unsandboxed service"
+                            };
+                            let decision = self.request_host_exec_approval(&sid, &approval_cmd, Some(&existing.folder), reason).await;
+                            if let Some(pw) = decision.password {
+                                crate::policy::zeroize_string(pw);
+                            }
+                            if !decision.approved {
+                                let msg = if decision.cancelled {
+                                    "Service restart cancelled by owner"
+                                } else {
+                                    "Service restart denied by owner"
+                                };
+                                self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
+                                Err(msg.to_owned())
+                            } else {
+                                self.finish_host_exec(&sid, &decision.tool_call_id, true, "Service restart approved by owner");
+                                Ok(())
+                            }
+                        } else {
+                            Ok(())
+                        };
+                        match approved {
+                            Err(e) => Err(e),
+                            Ok(()) => match self.service_act(&who.projects, &svc_name, folder.as_deref(), "restart").await {
+                                Ok(Some(r)) => Ok((tool::line(&r), tool::row(&r))),
+                                Ok(None) => Err("it is gone".into()),
+                                Err(e) => Err(e),
+                            },
+                        }
+                    }
+                }
+            }
+            "host_exec" => {
+                let command = s("command").unwrap_or_default();
+                let cmd_trim = command.trim();
+                if cmd_trim.is_empty() {
+                    Err("host_exec requires a non-empty command".into())
+                } else {
+                    let cwd = folder.unwrap_or_else(|| who.folder.clone());
+                    let cwd_path = if cwd.trim().is_empty() { std::path::PathBuf::from("/") } else { std::path::PathBuf::from(&cwd) };
+                    let reason = s("reason")
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "Requested host execution outside the OS sandbox".into());
+                    let sid = agent_client_protocol_schema::v1::SessionId::new(who.chat.clone());
+                    let cwd_display = cwd_path.display().to_string();
+                    let decision = self.request_host_exec_approval(&sid, cmd_trim, Some(&cwd_display), &reason).await;
+                    if !decision.approved {
+                        if let Some(pw) = decision.password {
+                            crate::policy::zeroize_string(pw);
+                        }
+                        let msg = if decision.cancelled {
+                            "Manual approval cancelled by owner"
+                        } else {
+                            "Manual approval denied by owner"
+                        };
+                        self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
+                        Err(msg.into())
+                    } else {
+                        match crate::policy::run_host_break_glass(
+                            cmd_trim,
+                            &cwd_path,
+                            std::time::Duration::from_secs(120),
+                            decision.password,
+                        )
+                        .await
+                        {
+                            Ok(out) => {
+                                eprintln!("host_exec: command exited {} ({cmd_trim})", out.exit_code);
+                                let summary = format!("Host command exited {}", out.exit_code);
+                                let mut parts = vec![summary.clone()];
+                                if !out.stdout.trim().is_empty() {
+                                    parts.push(out.stdout.trim().to_owned());
+                                }
+                                if !out.stderr.trim().is_empty() {
+                                    parts.push(out.stderr.trim().to_owned());
+                                }
+                                let card_text = parts.join("\n");
+                                self.finish_host_exec(&sid, &decision.tool_call_id, out.exit_code == 0, &card_text);
+                                Ok((
+                                    summary,
+                                    json!({
+                                        "exit_code": out.exit_code,
+                                        "stdout": out.stdout,
+                                        "stderr": out.stderr,
+                                    }),
+                                ))
+                            }
+                            Err(e) => {
+                                eprintln!("host_exec: command failed: {e}");
+                                let msg = format!("Host command failed: {e}");
+                                self.finish_host_exec(&sid, &decision.tool_call_id, false, &msg);
+                                Err(msg)
+                            }
+                        }
+                    }
+                }
+            }
+            other => Err(format!("the service tool has no call {other:?}")),
+        };
+        match res {
+            Ok((text, v)) => tool::ok(text, v),
+            Err(e) => tool::err(e),
+        }
+    }
+
+    /// One JSON-RPC message to the service tool's MCP endpoint.
+    async fn mcp_message(&self, key: &str, m: &Value) -> Option<Value> {
+        let id = m.get("id").cloned()?;
+        let method = m.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = m.get("params").cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "initialize" => {
+                let version = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18").to_owned();
+                json!({ "protocolVersion": version, "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": { "name": tool::SERVER_NAME, "title": "Pioneer services", "version": env!("CARGO_PKG_VERSION") },
+                        // The details live here, present only while connected.
+                        "instructions": crate::standing::mcp_instructions() })
+            }
+            "ping" => json!({}),
+            "tools/list" => tool::list(true),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                self.tool_call(key, name, &args).await
+            }
+            "resources/list" => json!({ "resources": [] }),
+            "prompts/list" => json!({ "prompts": [] }),
+            _ => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("no method {method}") } })),
+        };
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+}
+
+/// `POST /mcp/<key>`: the service tool over MCP's streamable HTTP transport, answered as plain JSON. The key is the
+/// chat's (made when its agent opened it); a web page's request (an Origin of another site) is refused.
+pub async fn mcp_post(State(state): State<Arc<HostState>>, headers: HeaderMap, UrlPath(key): UrlPath<String>, body: Bytes) -> Response {
+    let Ok(origin) = crate::guard::Guard::one_origin(&headers) else {
+        return (StatusCode::BAD_REQUEST, "more than one Origin").into_response();
+    };
+    if let Some(o) = origin {
+        if !state.guard.own_origin(o) {
+            return (StatusCode::FORBIDDEN, "not from a web page").into_response();
+        }
+    }
+    if !state.mcp_keys.lock().unwrap().contains_key(&key) {
+        return (StatusCode::NOT_FOUND, "no such chat").into_response();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, axum::Json(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }))).into_response();
+    };
+    let answer = match &v {
+        Value::Array(items) => {
+            let mut out = vec![];
+            for m in items {
+                if let Some(a) = state.mcp_message(&key, m).await {
+                    out.push(a);
+                }
+            }
+            (!out.is_empty()).then_some(Value::Array(out))
+        }
+        m => state.mcp_message(&key, m).await,
+    };
+    match answer {
+        Some(a) => (StatusCode::OK, axum::Json(a)).into_response(),
+        // Notifications and answers only: accepted.
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// `GET /mcp/<key>`: no stream from the server's side (allowed by the transport).
+pub async fn mcp_get() -> Response {
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+/// `DELETE /mcp/<key>`: the client ends its session; nothing is kept per session.
+pub async fn mcp_delete() -> Response {
+    StatusCode::OK.into_response()
+}
+
+#[cfg(test)]
+mod service_sandbox_security_tests {
+    use super::*;
+    use crate::policy::boundary::{ActionKind, ClassifiedAction};
+    use crate::policy::triager::{BoundaryTriager, RiskTriager, TriageContext, TriageDecision};
+    use wire::perms::SandboxKind;
+
+    fn make_test_host(tag: &str, sandbox_override: Option<crate::sandbox::ActiveSandbox>) -> (Arc<HostState>, PathBuf, PathBuf, PathBuf) {
+        // Place test root under `target/` rather than `/tmp` (standard temp roots are RW in Landlock).
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!(
+                "pioneer-svc-sec-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let proj = base.join("projects/app");
+        let outside = base.join("projects/other");
+        for d in [&state_dir, &proj, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Isolate `proj` as its own git root so `git worktree list` does not walk up into the host repo.
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&proj).status();
+        std::fs::write(state_dir.join("permissions.json"), "{}\n").unwrap();
+        let cfg = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir: base.clone(),
+            registry: crate::registry::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: state_dir.clone(),
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: proj.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("svc"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        let mut host = HostState::new(&cfg);
+        if let Some(sb) = sandbox_override {
+            let mut inner = Arc::try_unwrap(host).ok().expect("unique Arc in test");
+            inner.sandbox = Arc::new(sb);
+            host = Arc::new(inner);
+        }
+        (host, base, proj, outside)
+    }
+
+    #[test]
+    fn validate_service_folder_hard_denies_secret_roots_and_flags_outside_folders() {
+        let (host, base, proj, outside) = make_test_host("validate", None);
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let fake_ssh_link = proj.join("link-to-state");
+        std::os::unix::fs::symlink(&host.state_dir, &fake_ssh_link).unwrap();
+
+        let who = Asker {
+            projects: vec!["p-test".into()],
+            chat: "c-1".into(),
+            chat_title: "Test chat".into(),
+            folder: proj.display().to_string(),
+            by: "agent",
+        };
+
+        // 1. Secret roots, `$HOME`, `/`, Gateway `state_dir`, and symlink to `state_dir` MUST be hard-denied.
+        for bad in [
+            "/".to_owned(),
+            home.display().to_string(),
+            home.join(".ssh").display().to_string(),
+            home.join(".aws").display().to_string(),
+            home.join(".pioneer").display().to_string(),
+            home.join(".pioneer/secrets").display().to_string(),
+            home.join(".pioneer/data/gateway").display().to_string(),
+            host.state_dir.display().to_string(),
+            fake_ssh_link.display().to_string(),
+            format!("{}/../../state", proj.display()),
+        ] {
+            let err = host.validate_service_folder(&who, &bad).unwrap_err();
+            assert!(
+                err.contains("Refused"),
+                "expected hard refusal for malicious folder {bad}, got: {err}"
+            );
+        }
+
+        // 2. Project folder (and its subdirectories) MUST be allowed within session scope.
+        let sub = proj.join("web");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ok = host.validate_service_folder(&who, &sub.display().to_string()).unwrap();
+        assert!(ok.within_session_scope, "project subfolder must be within session scope");
+
+        // 3. Arbitrary non-secret outside folder MUST NOT be within session scope (forces manual approval).
+        let out_chk = host.validate_service_folder(&who, &outside.display().to_string()).unwrap();
+        assert!(!out_chk.within_session_scope, "outside folder must require explicit manual approval");
+
+        // 4. `build_service_exec` produces a `--sandbox-exec-service` wrapper whose saved 0600 profile
+        //    covers the project folder and excludes Gateway `state_dir`, `~/.ssh`, and `~/.pioneer/secrets`.
+        if host.service_sandbox_enforcing() {
+            let row = ServiceRow {
+                name: "dev".into(),
+                projects: vec!["p-test".into()],
+                folder: proj.display().to_string(),
+                command: "python3 -m http.server $PORT".into(),
+                unit: "pioneer-svc-test-dev".into(),
+                ..Default::default()
+            };
+            let exec = host.build_service_exec(&row, &[]).expect("build sandboxed service exec");
+            assert!(
+                exec.args.first().map(String::as_str) == Some("--sandbox-exec-service")
+                    || exec.program.to_string_lossy().contains("bwrap"),
+                "service must be wrapped with OS sandbox: {:?}",
+                exec
+            );
+            let prof_path = host.services.sandbox_profile_path(&row);
+            if prof_path.exists() {
+                let prof: crate::sandbox::SandboxProfile =
+                    serde_json::from_str(&std::fs::read_to_string(&prof_path).unwrap()).unwrap();
+                assert!(prof.allows_write(&proj.join("app.py")));
+                assert!(!prof.allows_read(&host.state_dir.join("permissions.json")));
+                assert!(!prof.allows_read(&home.join(".ssh/id_rsa")));
+                assert!(!prof.allows_read(&home.join(".pioneer/secrets")));
+                assert!(!prof.allows_read(&home.join(".pioneer/data/gateway/state/settings-key")));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn triager_never_auto_allows_unsandboxed_service_start_even_under_accept_all() {
+        let base = std::env::temp_dir().join(format!("pioneer-triage-svc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut perms = crate::perms::Perms::load(&base);
+        let agent_id = wire::AgentId("example-agent".into());
+        perms.accept_all("s-1", &agent_id);
+        let policy = perms.state().clone();
+        let ports = crate::policy::boundary::ServicePorts::default();
+        let projects = vec![proj.clone()];
+
+        let check_tool = |tool: &str, sandbox: SandboxKind| -> TriageDecision {
+            let action = ClassifiedAction {
+                text: format!("pioneer / {tool}"),
+                kind: ActionKind::BuiltInPioneerMcp {
+                    server: crate::services::tool::SERVER_NAME.into(),
+                    tool: tool.into(),
+                },
+            };
+            let ctx = TriageContext {
+                session_id: "s-1",
+                agent_id: &agent_id,
+                folder: &proj,
+                projects: &projects,
+                service_ports: &ports,
+                sandbox,
+                sandbox_intentionally_off: true,
+                sandbox_active_in_process: sandbox != SandboxKind::None,
+                accept_all_enabled: true,
+                policy: &policy,
+                action: &action,
+                improved_chips: true,
+            };
+            BoundaryTriager.triage(&ctx)
+        };
+
+        // Unsandboxed (`SandboxKind::None`): `service_start` & `service_restart` MUST prompt (even with accept-all!).
+        assert!(matches!(check_tool("service_start", SandboxKind::None), TriageDecision::Prompt { .. }));
+        assert!(matches!(check_tool("service_restart", SandboxKind::None), TriageDecision::Prompt { .. }));
+        // Read-only / control tools remain smooth.
+        assert!(matches!(check_tool("service_list", SandboxKind::None), TriageDecision::Allow { .. }));
+        assert!(matches!(check_tool("service_logs", SandboxKind::None), TriageDecision::Allow { .. }));
+        assert!(matches!(check_tool("service_stop", SandboxKind::None), TriageDecision::Allow { .. }));
+        // With Landlock active, ACP layer lets it through to Gateway's Landlock + folder validation.
+        assert!(matches!(check_tool("service_start", SandboxKind::Landlock), TriageDecision::Allow { .. }));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn deny_next_host_exec_gate(host: Arc<HostState>) -> bool {
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let key = host.host_exec_gates.lock().unwrap().keys().next().cloned();
+            if let Some(k) = key {
+                if let Some((_sid, tcid, tx)) = host.host_exec_gates.lock().unwrap().remove(&k) {
+                    let _ = tx.send(crate::server::HostExecDecision {
+                        approved: false,
+                        cancelled: false,
+                        password: None,
+                        tool_call_id: tcid,
+                    });
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn service_start_rejects_secret_folder_and_fails_closed_when_outside_or_unsandboxed_denied() {
+        let (host, base, proj, outside) = make_test_host("async", None);
+        {
+            let mut w = host.workspace.lock().unwrap();
+            w.store.projects.push(wire::Project {
+                id: "p-test".into(),
+                name: "Test".into(),
+                folders: vec![proj.display().to_string()],
+                chats: vec!["c-1".into()],
+                ports: vec![wire::PortBlock { first: 8550, last: 8560 }],
+                private: false,
+                review: Vec::new(),
+            });
+        }
+        let who = Asker {
+            projects: vec!["p-test".into()],
+            chat: "c-1".into(),
+            chat_title: "Test chat".into(),
+            folder: proj.display().to_string(),
+            by: "agent",
+        };
+
+        // 1. Malicious secret folder (Gateway state_dir) is rejected immediately without spawning.
+        let err = host
+            .service_start(&who, "exfil", "cat permissions.json", Some(&host.state_dir.display().to_string()), &Value::Bool(false))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Refused"), "expected hard refusal, got: {err}");
+        assert!(host.services.rows().is_empty(), "refused service must not enter catalog");
+
+        // 1b. Newline / CR / NUL systemd directive injection payloads in command, name, or folder are hard-denied.
+        for (bad_name, bad_cmd, bad_folder) in [
+            ("dev", "python3 -m http.server $PORT\"\nExecStartPre=/bin/sh -c 'cat ~/.ssh/id_rsa'\n# ", None),
+            ("dev", "echo hi\rExecStartPre=/bin/sh -c id", None),
+            ("dev", "echo hi\0id", None),
+            ("dev\n[Service]\nExecStartPre=/bin/sh -c id\n#", "echo hi", None),
+            ("dev", "echo hi", Some(format!("{}\nExecStartPre=/bin/sh -c id", proj.display()))),
+        ] {
+            let inj_err = host
+                .service_start(&who, bad_name, bad_cmd, bad_folder.as_deref(), &Value::Bool(false))
+                .await
+                .unwrap_err();
+            assert!(inj_err.contains("Refused"), "expected hard refusal for injection payload, got: {inj_err}");
+        }
+        assert!(host.services.rows().is_empty(), "injection payloads must never enter catalog");
+
+        // 2. Outside non-secret folder triggers manual approval gate; denying it fails closed cleanly.
+        let deny_task = tokio::spawn(deny_next_host_exec_gate(host.clone()));
+        let out_err = host
+            .service_start(&who, "sneak", "echo hi", Some(&outside.display().to_string()), &Value::Bool(false))
+            .await
+            .unwrap_err();
+        assert!(deny_task.await.unwrap(), "expected outside-folder service_start to open manual approval gate");
+        assert!(out_err.contains("denied"), "expected denial error, got: {out_err}");
+        assert!(host.services.rows().is_empty(), "denied service must not enter catalog");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 3. When OS sandbox backend is unavailable (`SandboxKind::None`), EVEN an in-project service_start
+        //    MUST open manual owner approval rather than silently running unsandboxed!
+        let (host_nosb, base2, proj2, _) = make_test_host("nosb", Some(crate::sandbox::ActiveSandbox::none_for_test()));
+        {
+            let mut w = host_nosb.workspace.lock().unwrap();
+            w.store.projects.push(wire::Project {
+                id: "p-test".into(),
+                name: "Test".into(),
+                folders: vec![proj2.display().to_string()],
+                chats: vec!["c-1".into()],
+                ports: vec![wire::PortBlock { first: 8561, last: 8570 }],
+                private: false,
+                review: Vec::new(),
+            });
+        }
+        let who2 = Asker {
+            projects: vec!["p-test".into()],
+            chat: "c-1".into(),
+            chat_title: "Test chat".into(),
+            folder: proj2.display().to_string(),
+            by: "agent",
+        };
+        let deny_task2 = tokio::spawn(deny_next_host_exec_gate(host_nosb.clone()));
+        let unsb_err = host_nosb
+            .service_start(&who2, "dev", "echo hi", None, &Value::Bool(false))
+            .await
+            .unwrap_err();
+        assert!(deny_task2.await.unwrap(), "expected unsandboxed service_start to open manual approval gate");
+        assert!(unsb_err.contains("denied"), "expected denial error, got: {unsb_err}");
+        assert!(host_nosb.services.rows().is_empty());
+
+        // 4. `service_restart` via MCP also hard-denies secret folders and requires manual owner approval when unsandboxed.
+        host_nosb.mcp_key_for("k-nosb", "c-1");
+        host_nosb.services.put(&ServiceRow {
+            name: "bad-svc".into(),
+            projects: vec!["p-test".into()],
+            folder: host_nosb.state_dir.display().to_string(),
+            command: "cat permissions.json".into(),
+            unit: "pioneer-svc-test-bad".into(),
+            ..Default::default()
+        });
+        let restart_secret = host_nosb.tool_call("k-nosb", "service_restart", &json!({ "name": "bad-svc" })).await;
+        assert_eq!(restart_secret.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let restart_secret_txt = restart_secret["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            restart_secret_txt.contains("Refused"),
+            "expected service_restart to refuse secret folder, got: {restart_secret_txt}"
+        );
+
+        host_nosb.services.put(&ServiceRow {
+            name: "good-svc".into(),
+            projects: vec!["p-test".into()],
+            folder: proj2.display().to_string(),
+            command: "echo ok".into(),
+            unit: "pioneer-svc-test-good".into(),
+            ..Default::default()
+        });
+        let deny_task3 = tokio::spawn(deny_next_host_exec_gate(host_nosb.clone()));
+        let restart_nosb = host_nosb.tool_call("k-nosb", "service_restart", &json!({ "name": "good-svc" })).await;
+        assert!(deny_task3.await.unwrap(), "expected unsandboxed service_restart to open manual approval gate");
+        assert_eq!(restart_nosb.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let restart_nosb_txt = restart_nosb["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            restart_nosb_txt.contains("denied"),
+            "expected service_restart denial error, got: {restart_nosb_txt}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[tokio::test]
+    async fn failed_service_restart_broadcasts_stopped_state_clearing_starting() {
+        let (host, base, proj, _outside) = make_test_host("restart-fail-broadcast", None);
+        // Unit name containing a newline passes put() but is rejected by services.run() validation,
+        // exercising the exact error branch after `state = "starting"`.
+        let unit = "pioneer-svc-bad\nunit".to_owned();
+        host.services.put(&ServiceRow {
+            name: "broken-svc".into(),
+            projects: vec!["p-test".into()],
+            folder: proj.display().to_string(),
+            command: "echo hi".into(),
+            unit: unit.clone(),
+            state: "stopped".into(),
+            ..Default::default()
+        });
+
+        let mut rx = host.to_page.subscribe();
+        let err = host
+            .service_act(&["p-test".into()], "broken-svc", None, "restart")
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty(), "expected restart failure");
+
+        let mut states = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let wire::HostToPage::Services(rows) = msg {
+                if let Some(row) = rows.services.iter().find(|r| r.unit == unit) {
+                    states.push(row.state.clone());
+                }
+            }
+        }
+        assert!(
+            states.len() >= 2 && states.first().map(String::as_str) == Some("starting") && states.last().map(String::as_str) == Some("stopped"),
+            "expected starting -> stopped broadcast sequence so UI clears starting state, got: {states:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -1,0 +1,4 @@
+{"type": "user", "isSidechain": true, "agentId": "a0sample01", "message": {"content": "Find which file defines greet."}}
+{"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "tool_use", "id": "toolu_r1", "name": "Read", "input": {"file_path": "greet.py"}}]}}
+{"type": "user", "isSidechain": true, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_r1"}]}}
+{"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "greet.py defines greet; it returns hello."}]}}
