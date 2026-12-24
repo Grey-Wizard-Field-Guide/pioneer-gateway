@@ -2,6 +2,8 @@
 
 The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.0`. Run multiple AI coding agents side by side in separate project folders, watch every file edit and command in real time, and keep sessions alive after you close the browser.
 
+![The Pioneer Engine workspace: a chat with a coding agent beside the project's files and a formatted README](https://pioneer-engine.com/manual/images/04-split.png)
+
 [Website](https://pioneer-engine.com) · [Manual](https://pioneer-engine.com/manual/) · [Latest Release](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/releases/latest) · [Install via pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine)
 
 ## How It Works
