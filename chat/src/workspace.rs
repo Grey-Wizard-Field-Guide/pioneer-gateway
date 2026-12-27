@@ -123,22 +123,66 @@ pub fn merge_projects(before: &[wire::Project], incoming: &[wire::Project], now:
     out
 }
 
+/// Explicit scope selector for cross-project panels (Services and Recent).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PanelScope {
+    #[default]
+    CurrentProject,
+    AllProjects,
+}
+
+impl PanelScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            PanelScope::CurrentProject => "Current project",
+            PanelScope::AllProjects => "All projects",
+        }
+    }
+
+    pub fn is_all(self) -> bool {
+        matches!(self, PanelScope::AllProjects)
+    }
+}
+
 /// A workspace with its Everything tab, whatever the host sent (missing or old).
-pub fn normalised(mut w: Workspace) -> Workspace {
-    if !w.tabs.iter().any(|t| t.project.is_none()) {
-        let pane = new_id("pane");
-        w.tabs.insert(0, WorkspaceTab { id: EVERYTHING.into(), project: None, layout: Layout::Pane { id: pane.clone(), session: None, widget: None, locked: false }, focused: pane, floats: vec![] });
-    }
-    // Everything is always first.
-    if let Some(i) = w.tabs.iter().position(|t| t.project.is_none()) {
-        let t = w.tabs.remove(i);
-        w.tabs.insert(0, t);
-    }
-    // Tabs of projects that no longer exist go.
+pub fn normalised(w: Workspace) -> Workspace {
+    normalised_for(w, false)
+}
+
+/// Normalize a workspace for either legacy mode (`project_first == false`, ensuring an Everything
+/// tab exists at index 0) or project-first mode (`project_first == true`, omitting `project: None`
+/// tabs and allowing zero tabs when no projects are open).
+pub fn normalised_for(mut w: Workspace, project_first: bool) -> Workspace {
     let ids: Vec<String> = w.projects.iter().map(|p| p.id.clone()).collect();
-    w.tabs.retain(|t| t.project.as_ref().is_none_or(|p| ids.contains(p)));
-    if !w.tabs.iter().any(|t| t.id == w.active) {
-        w.active = w.tabs[0].id.clone();
+    if project_first {
+        w.tabs.retain(|t| t.project.as_ref().is_some_and(|p| ids.contains(p)));
+        if !w.tabs.iter().any(|t| t.id == w.active) {
+            w.active = w.tabs.first().map(|t| t.id.clone()).unwrap_or_default();
+        }
+    } else {
+        if !w.tabs.iter().any(|t| t.project.is_none()) {
+            let pane = new_id("pane");
+            w.tabs.insert(
+                0,
+                WorkspaceTab {
+                    id: EVERYTHING.into(),
+                    project: None,
+                    layout: Layout::Pane { id: pane.clone(), session: None, widget: None, locked: false },
+                    focused: pane,
+                    floats: vec![],
+                },
+            );
+        }
+        // Everything is always first.
+        if let Some(i) = w.tabs.iter().position(|t| t.project.is_none()) {
+            let t = w.tabs.remove(i);
+            w.tabs.insert(0, t);
+        }
+        // Tabs of projects that no longer exist go.
+        w.tabs.retain(|t| t.project.as_ref().is_none_or(|p| ids.contains(p)));
+        if !w.tabs.iter().any(|t| t.id == w.active) {
+            w.active = w.tabs[0].id.clone();
+        }
     }
     for t in w.tabs.iter_mut() {
         if find(&*t, &t.focused).is_none() {
@@ -146,6 +190,129 @@ pub fn normalised(mut w: Workspace) -> Workspace {
         }
     }
     w
+}
+
+/// Cross-project chat jump for `Ctrl+K` under `project-first-workspaces`:
+/// If `session_id` belongs to a different visible project than `current_tab_id`, switches to (or
+/// opens) that project's tab without modifying the previous tab, then focuses an existing pane
+/// showing `session_id`, fills an unlocked empty pane, or splits beside the target tab's focused
+/// pane so existing splits on both the previous and target tabs are preserved.
+/// Returns `true` when handled as a cross-project jump.
+pub fn open_chat_in_owning_project(
+    w: &mut Workspace,
+    session_id: &str,
+    current_tab_id: Option<&str>,
+    dir: Option<SplitDir>,
+    project_absent: fn(Option<&str>) -> bool,
+) -> bool {
+    let current_project = current_tab_id
+        .and_then(|tid| w.tabs.iter().find(|t| t.id == tid))
+        .and_then(|t| t.project.as_deref());
+    if let Some(cp) = current_project {
+        if w.projects.iter().any(|p| p.id == cp && p.has(session_id)) {
+            return false;
+        }
+    }
+    let Some(target_pid) = w
+        .projects
+        .iter()
+        .find(|p| !project_absent(Some(p.id.as_str())) && p.has(session_id))
+        .map(|p| p.id.clone())
+    else {
+        return false;
+    };
+
+    if let Some(ti) = w.tabs.iter().position(|t| t.project.as_deref() == Some(target_pid.as_str())) {
+        let tab_id = w.tabs[ti].id.clone();
+        w.active = tab_id;
+        let tab = &mut w.tabs[ti];
+        if dir.is_none() {
+            if let Some(existing) = pane_of(tab, session_id) {
+                tab.focused = existing.clone();
+                to_front(tab, &existing);
+                return true;
+            }
+            let empty_unlocked = panes(tab)
+                .into_iter()
+                .find(|(p, s)| s.is_none() && widget_of(tab, p).flatten().is_none() && !locked(tab, p))
+                .map(|(p, _)| p);
+            if let Some(ep) = empty_unlocked {
+                set_session(tab, &ep, Some(session_id.to_owned()));
+                tab.focused = ep;
+                return true;
+            }
+        }
+        let anchor = if find(tab, &tab.focused).is_some() {
+            tab.focused.clone()
+        } else {
+            panes(&tab.layout).first().map(|(p, _)| p.clone()).unwrap_or_default()
+        };
+        if !anchor.is_empty() {
+            let split_dir = dir.unwrap_or(SplitDir::Row);
+            if let Some(new_pane) = split(tab, &anchor, split_dir, Some(session_id.to_owned()), false) {
+                tab.focused = new_pane;
+            }
+        }
+        return true;
+    }
+
+    let pane = new_id("pane");
+    let tab_id = new_id("tab");
+    w.tabs.push(WorkspaceTab {
+        id: tab_id.clone(),
+        project: Some(target_pid),
+        layout: Layout::Pane {
+            id: pane.clone(),
+            session: Some(session_id.to_owned()),
+            widget: None,
+            locked: false,
+        },
+        focused: pane,
+        floats: vec![],
+    });
+    w.active = tab_id;
+    true
+}
+
+/// Place a freshly rolled session into `tab`:
+/// 1. If `old_sid` is open in one or more panes (even locked, including floats), swap those panes
+///    in place to `new_sid`, preserving their lock state, and focus the swapped pane.
+/// 2. Otherwise, if `new_sid` is already open in a pane, focus it.
+/// 3. Otherwise, if the focused pane is unlocked (or empty), place `new_sid` in it.
+/// 4. Otherwise (focused pane is locked on a different chat/widget), split beside it so the new
+///    rolled session always opens cleanly without disturbing the locked pane.
+pub fn open_rolled_session(tab: &mut WorkspaceTab, old_sid: Option<&str>, new_sid: &str) {
+    if let Some(old) = old_sid {
+        let matching: Vec<String> = panes(tab)
+            .into_iter()
+            .filter_map(|(pid, sess)| (sess.as_deref() == Some(old)).then_some(pid))
+            .collect();
+        if !matching.is_empty() {
+            for pid in &matching {
+                set_session(tab, pid, Some(new_sid.to_owned()));
+            }
+            let focus_pane = if matching.iter().any(|p| p == &tab.focused) {
+                tab.focused.clone()
+            } else {
+                matching[0].clone()
+            };
+            tab.focused = focus_pane.clone();
+            to_front(tab, &focus_pane);
+            return;
+        }
+    }
+    if let Some(existing) = pane_of(tab, new_sid) {
+        tab.focused = existing.clone();
+        to_front(tab, &existing);
+        return;
+    }
+    let f = tab.focused.clone();
+    let f_empty = find(tab, &f).flatten().is_none() && widget_of(tab, &f).flatten().is_none();
+    if !locked(tab, &f) || f_empty {
+        set_session(tab, &f, Some(new_sid.to_owned()));
+    } else if let Some(n) = split(tab, &f, SplitDir::Row, Some(new_sid.to_owned()), false) {
+        tab.focused = n;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -411,7 +578,7 @@ pub fn set_locked(t: &mut impl TreesMut, pane: &str, on: bool) {
     each_pane(t, pane, |_, _, locked| *locked = on);
 }
 
-/// Give a pane a widget (turn 35): a Git or Code widget replaces its chat; `None` makes it a chat
+/// Give a pane a widget: a Git or Code widget replaces its chat; `None` makes it a chat
 /// pane again (empty).
 pub fn set_widget(t: &mut impl TreesMut, pane: &str, w: Option<PaneWidget>) {
     each_pane(t, pane, |session, widget, _| {
@@ -536,7 +703,7 @@ fn set_contents(t: &mut impl TreesMut, pane: &str, c: Contents) {
     });
 }
 
-/// Move a pane (turn 42): beside `target` on a side (`dir`, and whether it goes first), or with no
+/// Move a pane: beside `target` on a side (`dir`, and whether it goes first), or with no
 /// side, swap the two panes' contents. Returns the pane it now is.
 pub fn move_pane(t: &mut impl TreesMut, src: &str, target: &str, side: Option<(SplitDir, bool)>) -> Option<String> {
     if src == target {
@@ -987,7 +1154,8 @@ pub fn tabs_that_fit_min(tabs: &[WorkspaceTab], active: &str, width: f64, tab_w:
     const MORE_W: f64 = 52.0;
     let projects: Vec<usize> = all.iter().copied().filter(|&i| tabs[i].project.is_some()).collect();
     let firsts: Vec<usize> = all.iter().copied().filter(|&i| tabs[i].project.is_none()).collect();
-    let room = width - EVERYTHING_W - PLUS_W;
+    let reserved_first = if firsts.is_empty() { 0.0 } else { EVERYTHING_W };
+    let room = width - reserved_first - PLUS_W;
     if (projects.len() as f64) * tab_w <= room {
         return (all, vec![]);
     }
@@ -1600,5 +1768,148 @@ mod tests {
 
         // Combined across project chats: working + done + waiting all roll up cleanly.
         assert_eq!(summary(Some(&proj), &[s_sub, s_down, s_wait, s_done]), (true, true, 1));
+    }
+
+    #[test]
+    fn tabs_that_fit_min_reserves_zero_when_firsts_is_empty() {
+        let mk = |id: &str, pid: Option<&str>| WorkspaceTab {
+            id: id.into(),
+            project: pid.map(str::to_owned),
+            layout: one("p", None),
+            focused: "p".into(),
+            floats: vec![],
+        };
+        // Width = 334px: PLUS_W = 34px -> room = 300px without Everything, or 196px with Everything.
+        // Three 100px project tabs (300px total) ALL fit when `firsts.is_empty()`!
+        let only_projects = vec![mk("t1", Some("p1")), mk("t2", Some("p2")), mk("t3", Some("p3"))];
+        let (shown, hidden) = tabs_that_fit_min(&only_projects, "t1", 334.0, 100.0);
+        assert_eq!(shown, vec![0, 1, 2]);
+        assert!(hidden.is_empty());
+
+        // With Everything present at the exact same width, only 1 project tab fits before overflow.
+        let with_everything = vec![mk("everything", None), mk("t1", Some("p1")), mk("t2", Some("p2")), mk("t3", Some("p3"))];
+        let (shown_ev, hidden_ev) = tabs_that_fit_min(&with_everything, "everything", 334.0, 100.0);
+        assert_eq!(shown_ev, vec![0, 1]);
+        assert_eq!(hidden_ev, vec![2, 3]);
+    }
+
+    #[test]
+    fn normalised_for_project_first_omits_everything_and_handles_empty_tabs() {
+        let w = normalised_for(
+            Workspace {
+                projects: vec![],
+                tabs: vec![WorkspaceTab { id: EVERYTHING.into(), project: None, layout: one("x", None), focused: "x".into(), floats: vec![] }],
+                active: EVERYTHING.into(),
+                safe_share: false,
+            },
+            true,
+        );
+        assert!(w.tabs.is_empty());
+        assert!(w.active.is_empty());
+    }
+
+    #[test]
+    fn panel_scope_defaults_and_labels() {
+        assert_eq!(PanelScope::default(), PanelScope::CurrentProject);
+        assert!(!PanelScope::CurrentProject.is_all());
+        assert!(PanelScope::AllProjects.is_all());
+        assert_eq!(PanelScope::CurrentProject.label(), "Current project");
+        assert_eq!(PanelScope::AllProjects.label(), "All projects");
+    }
+
+    #[test]
+    fn open_chat_in_owning_project_switches_tabs_without_clobbering_splits() {
+        let mut w = Workspace {
+            projects: vec![
+                Project { id: "pa".into(), name: "Alpha".into(), chats: vec!["ca1".into(), "ca2".into()], ..Default::default() },
+                Project { id: "pb".into(), name: "Beta".into(), chats: vec!["cb1".into(), "cb2".into(), "cb3".into()], ..Default::default() },
+                Project { id: "pc".into(), name: "Gamma".into(), chats: vec!["cc1".into()], ..Default::default() },
+            ],
+            tabs: vec![
+                WorkspaceTab {
+                    id: "ta".into(),
+                    project: Some("pa".into()),
+                    layout: sp(SplitDir::Row, chat("pa1", "ca1", true), chat("pa2", "ca2", false)),
+                    focused: "pa1".into(),
+                    floats: vec![],
+                },
+                WorkspaceTab {
+                    id: "tb".into(),
+                    project: Some("pb".into()),
+                    layout: sp(SplitDir::Row, chat("pb1", "cb1", false), chat("pb2", "cb2", false)),
+                    focused: "pb1".into(),
+                    floats: vec![],
+                },
+            ],
+            active: "ta".into(),
+            safe_share: false,
+        };
+
+        // 1. Jumping to cb2 (already open in tb): switches to tb, focuses pb2, preserves splits on BOTH ta and tb!
+        assert!(open_chat_in_owning_project(&mut w, "cb2", Some("ta"), None, |_| false));
+        assert_eq!(w.active, "tb");
+        assert_eq!(w.tabs[1].focused, "pb2");
+        assert_eq!(panes(&w.tabs[0]).len(), 2);
+        assert_eq!(panes(&w.tabs[1]).len(), 2);
+
+        // 2. Back to ta, jump to cb3 (owned by pb, NOT currently open in tb): splits beside tb's focused pane without clobbering cb1/cb2!
+        w.active = "ta".into();
+        assert!(open_chat_in_owning_project(&mut w, "cb3", Some("ta"), None, |_| false));
+        assert_eq!(w.active, "tb");
+        let tb_sessions: Vec<Option<String>> = panes(&w.tabs[1]).into_iter().map(|(_, s)| s).collect();
+        assert!(tb_sessions.contains(&Some("cb1".into())));
+        assert!(tb_sessions.contains(&Some("cb2".into())));
+        assert!(tb_sessions.contains(&Some("cb3".into())));
+        assert_eq!(panes(&w.tabs[0]).len(), 2);
+
+        // 3. Jump to cc1 (owned by closed project pc): opens a new tab for pc without touching ta or tb!
+        assert!(open_chat_in_owning_project(&mut w, "cc1", Some("tb"), None, |_| false));
+        assert_eq!(w.tabs.len(), 3);
+        assert_eq!(w.tabs[2].project.as_deref(), Some("pc"));
+        assert_eq!(w.active, w.tabs[2].id);
+        assert_eq!(panes(&w.tabs[2])[0].1.as_deref(), Some("cc1"));
+
+        // 4. Same-project chat returns false (handled locally).
+        assert!(!open_chat_in_owning_project(&mut w, "ca1", Some("ta"), None, |_| false));
+    }
+
+    #[test]
+    fn open_rolled_session_swaps_locked_pane_in_place_and_splits_when_locked_on_other() {
+        // 1. Focused pane is locked on the rolled-from session -> swaps in place, keeps lock ON, stays focused.
+        let mut t = WorkspaceTab {
+            id: "t1".into(),
+            project: None,
+            layout: Layout::Split {
+                dir: SplitDir::Row,
+                ratio: 0.5,
+                a: Box::new(Layout::Pane {
+                    id: "pa".into(),
+                    session: Some("old-chat".into()),
+                    widget: None,
+                    locked: true,
+                }),
+                b: Box::new(Layout::Pane {
+                    id: "pb".into(),
+                    session: Some("other-chat".into()),
+                    widget: None,
+                    locked: false,
+                }),
+            },
+            focused: "pa".into(),
+            floats: vec![],
+        };
+        open_rolled_session(&mut t, Some("old-chat"), "new-chat");
+        assert_eq!(find(&t, "pa").flatten().as_deref(), Some("new-chat"));
+        assert!(locked(&t, "pa"), "pane lock must stay ON after in-place roll swap");
+        assert_eq!(t.focused, "pa");
+        assert_eq!(panes(&t).len(), 2, "must swap in place without adding a split");
+
+        // 2. Focused pane is locked on a DIFFERENT chat (e.g. rolled from Agent Roster where old_sid isn't open)
+        //    -> splits beside it without replacing the locked pane.
+        open_rolled_session(&mut t, Some("unopened-old"), "roster-new");
+        assert_eq!(find(&t, "pa").flatten().as_deref(), Some("new-chat"), "locked pane untouched");
+        assert!(locked(&t, "pa"));
+        assert_eq!(panes(&t).len(), 3, "must split beside locked pane showing a different chat");
+        assert_eq!(find(&t, &t.focused).flatten().as_deref(), Some("roster-new"));
     }
 }

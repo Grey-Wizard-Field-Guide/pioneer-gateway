@@ -344,3 +344,69 @@ type = "text"
 nullable = true
 readers = "the Gateway Service"
 about = "The person's own OpenCode CLI the Gateway Service starts (null: `opencode` on the login shell's PATH); read at its start"
+
+[[setting]]
+key = "prototype.<flag>"
+type = "bool"
+default = false
+readers = "the Gateway Service, the Editor"
+about = "Opt-in prototype toggle managed from Settings › Prototypes (always off by default)"
+
+[[setting]]
+key = "governance.preset"
+type = "choice"
+choices = ["quiet", "balanced", "fast"]
+default = "balanced"
+readers = "the Gateway Service, the Editor"
+about = "Agent resource limit preset (quiet, balanced, or fast)"
+
+[[setting]]
+key = "governance.ram_hard_pct"
+type = "integer"
+min = 50
+max = 85
+nullable = true
+readers = "the Gateway Service, the Editor"
+about = "Shared RAM hard cap percentage for spawned agents (null: preset default)"
+
+[[setting]]
+key = "governance.swap_gb"
+type = "integer"
+min = 2
+max = 8
+nullable = true
+readers = "the Gateway Service, the Editor"
+about = "Shared swap spill cap in GB for spawned agents (null: preset default)"
+
+[[setting]]
+key = "governance.build_slots"
+type = "integer"
+min = 1
+max = 4
+nullable = true
+readers = "the Gateway Service, the Editor"
+about = "Maximum concurrent Rust builds queued by the Gateway (null: preset default)"
+
+[[setting]]
+key = "governance.jobs_per_build"
+type = "integer"
+min = 1
+max = 16
+nullable = true
+readers = "the Gateway Service, the Editor"
+about = "Compiler jobs granted per active Rust build slot (null: automatic preset limit)"
+
+[[setting]]
+key = "governance.rust_debug"
+type = "choice"
+choices = ["lean", "project"]
+default = "lean"
+readers = "the Gateway Service, the Editor"
+about = "Debug info level for agent Rust dev/test builds (lean line-tables-only or project default)"
+
+[[setting]]
+key = "governance.use_mold"
+type = "bool"
+default = false
+readers = "the Gateway Service, the Editor"
+about = "Use the mold linker for agent Rust builds when mold is installed on PATH"

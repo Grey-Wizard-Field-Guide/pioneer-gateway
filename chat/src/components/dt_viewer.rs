@@ -178,7 +178,7 @@ fn record_title(rec: &Value) -> String {
 fn chat_in_tab(ctx: &PaneCtx, me: &str, last: Option<String>) -> Option<String> {
     let w = ctx.ws.read();
     // Its own tab's (a viewer in a hidden tab keeps following its tab's chat).
-    let tab = pane_tab(&w, me);
+    let tab = pane_tab(&w, me)?;
     let focused = tab.focused.clone();
     if focused != me {
         if let Some(Some(sid)) = wsp::find(&tab, &focused) {
@@ -251,7 +251,7 @@ pub fn DtViewerBody(props: WidgetProps) -> Element {
     let ctx = use_context::<PaneCtx>();
     let call = use_context::<MemoryCall>();
     let pane = props.pane.clone();
-    let locked = wsp::locked(pane_tab(&ctx.ws.read(), &pane), &pane);
+    let locked = pane_tab(&ctx.ws.read(), &pane).is_some_and(|t| wsp::locked(t, &pane));
     let kept: Option<String> = props.widget.as_ref().and_then(|w| w.open.first().cloned()).filter(|_| locked);
 
     // Safe-Share: a private project's chat is absent from the viewer of a window that is on.
@@ -534,8 +534,9 @@ pub fn DtViewerBody(props: WidgetProps) -> Element {
             if want != open {
                 let mut ws = ws;
                 let mut w = ws.write();
-                let tab = pane_tab_mut(&mut w, &pane);
-                wsp::set_widget(tab, &pane, Some(PaneWidget { kind: wire::WidgetKind::new("dt"), folder: folder.clone(), open: want.clone(), at: None }));
+                if let Some(tab) = pane_tab_mut(&mut w, &pane) {
+                    wsp::set_widget(tab, &pane, Some(PaneWidget { kind: wire::WidgetKind::new("dt"), folder: folder.clone(), open: want.clone(), at: None }));
+                }
             }
         }));
     }
@@ -650,7 +651,7 @@ fn ForkLine(pane: String, fork: Signal<Option<Fork>>) -> Element {
                 };
                 let mut ws = ws;
                 let mut w = ws.write();
-                let tab = pane_tab_mut(&mut w, &pane);
+                let Some(tab) = pane_tab_mut(&mut w, &pane) else { return };
                 let folder = wsp::widget_of(tab, &pane).flatten().map(|w| w.folder).unwrap_or_default();
                 wsp::set_widget(tab, &pane, Some(PaneWidget { kind: wire::WidgetKind::new("dt"), folder, open: vec![mem], at: None }));
                 wsp::set_locked(tab, &pane, true);

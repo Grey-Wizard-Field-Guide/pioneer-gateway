@@ -1,4 +1,4 @@
-//! Images and files in the composer and the thread (turn 47).
+//! Images and files in the composer and the thread.
 //!
 //! - **The tray** sits directly above the composer's text: each pasted, dropped or picked image as a
 //!   thumbnail with its token's name and a ×, then each file as a chip (name and size; marked when
@@ -33,7 +33,7 @@ pub fn Tray(
     #[props(default)] no_images: Option<String>,
     on_remove_image: EventHandler<u32>,
     on_remove_file: EventHandler<usize>,
-    /// The agent (its kind and name) and what it takes, for Attach (turn 48).
+    /// The agent (its kind and name) and what it takes, for Attach.
     #[props(default)] agent: Option<(AgentKind, String)>,
     #[props(default)] caps: Option<PromptCapabilities>,
     /// The chat's folder's name, shown before the Copy path.

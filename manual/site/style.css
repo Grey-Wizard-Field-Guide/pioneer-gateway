@@ -69,6 +69,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; text-decoratio
 .home.on, .ch.on { background: rgba(122, 162, 247, .1); color: var(--fg-strong); box-shadow: inset 2px 0 0 var(--blue); }
 .chapters { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; }
 .ch .n { font: 500 12px/1.45 var(--mono); color: var(--faint); min-width: 16px; text-align: right; }
+.ch .n.guide { font-size: 10.5px; color: var(--blue); text-align: left; }
 .ch.on .n { color: var(--blue); }
 .side-foot { margin: 16px 10px 0; font-size: 12px; color: var(--faint); }
 
@@ -193,7 +194,7 @@ td:first-child { color: var(--fg); }
 .contents h2 { border: 0; text-align: center; margin-top: 56px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
 .card {
-  display: grid; grid-template-columns: 34px 1fr; column-gap: 12px; row-gap: 4px; align-content: start;
+  display: grid; grid-template-columns: auto 1fr; column-gap: 12px; row-gap: 4px; align-content: start;
   padding: 18px 20px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line2);
   transition: border-color .15s, background .15s, transform .15s;
 }
@@ -202,6 +203,7 @@ td:first-child { color: var(--fg); }
   grid-row: span 2; width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
   font: 600 14px/1 var(--mono); color: var(--blue); background: rgba(122, 162, 247, .1); border: 1px solid rgba(122, 162, 247, .25);
 }
+.card-n.guide { width: auto; min-width: 34px; padding: 0 8px; font-size: 11px; letter-spacing: .02em; white-space: nowrap; }
 .card-t { color: var(--fg-strong); font-weight: 600; font-size: 16px; }
 .card-d { color: var(--muted); font-size: 14px; line-height: 1.55; }
 .card-d code { font-size: .85em; }

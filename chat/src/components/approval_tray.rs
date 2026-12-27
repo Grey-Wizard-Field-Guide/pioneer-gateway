@@ -49,12 +49,62 @@ pub struct ScrolledUpPanesCtx(pub Signal<HashSet<String>>);
 #[derive(Clone, Copy)]
 pub struct WaitingPopoverOpenCtx(pub Signal<bool>);
 
+/// Shared live 1-second wall clock (ms) provided by `ChatPage` while any approval gate is pending,
+/// keeping `ApprovalTray` and `WaitingPopover` countdowns ticking in lock-step regardless of mount
+/// order and stopping cleanly when the gate list empties.
+#[derive(Clone, Copy)]
+pub struct ApprovalClockCtx(pub ReadSignal<u64>);
+
+/// Provide a single shared [`ApprovalClockCtx`] that ticks every 1000 ms only while `TrayGatesCtx`
+/// holds at least one pending gate, and stops immediately when empty or dropped.
+pub fn use_provide_approval_clock() {
+    let mut clock_now = use_signal(|| now_ms().max(0.0) as u64);
+    let mut tick_gen = use_hook(|| CopyValue::new(0u64));
+    let mut running = use_hook(|| CopyValue::new(false));
+    let gates_sig = try_use_context::<TrayGatesCtx>().map(|c| c.0);
+
+    use_effect(move || {
+        let count = gates_sig.map(|g| g.read().len()).unwrap_or(0);
+        if count == 0 {
+            if *running.peek() {
+                running.set(false);
+                let next = tick_gen.peek().wrapping_add(1);
+                tick_gen.set(next);
+            }
+            return;
+        }
+        // Snap immediately when gates arrive or change so newly added cards start with zero phase lag.
+        clock_now.set(now_ms().max(0.0) as u64);
+        if !*running.peek() {
+            running.set(true);
+            let gen_id = tick_gen.peek().wrapping_add(1);
+            tick_gen.set(gen_id);
+            spawn(async move {
+                loop {
+                    crate::clock::sleep_ms(500).await;
+                    if !*running.peek() || *tick_gen.peek() != gen_id {
+                        break;
+                    }
+                    clock_now.set(now_ms().max(0.0) as u64);
+                }
+            });
+        }
+    });
+    use_drop(move || {
+        running.set(false);
+        let next = tick_gen.peek().wrapping_add(1);
+        tick_gen.set(next);
+    });
+    use_context_provider(|| ApprovalClockCtx(clock_now.into()));
+}
+
 /// Classification of how a pending approval card renders and routes actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayGateKind {
-    /// Privileged `host_exec` gate outside the OS sandbox (subject to 3-minute MCP timeout).
+    /// Privileged `host_exec` gate outside the OS sandbox.
     HostExec {
         needs_sudo: bool,
+        mcp_bounded: bool,
         allow_option: Option<String>,
         deny_option: Option<String>,
     },
@@ -92,6 +142,8 @@ pub struct TrayCardItem {
     pub tool_badge: String,
     pub full_command: String,
     pub pioneer: bool,
+    pub deadline_ms: Option<u64>,
+    pub timeout_secs: Option<u64>,
     pub kind: TrayGateKind,
 }
 
@@ -142,7 +194,8 @@ pub fn actively_viewed_session_in_focused_pane(
     area: (f64, f64),
     scrolled_up_panes: &HashSet<String>,
 ) -> Option<String> {
-    let tab = ws.tabs.iter().find(|t| t.id == ws.active).or_else(|| ws.tabs.first())?;
+    let tab = super::workspace_view::shown_active(ws, crate::safeshare::project_absent)
+        .map(|i| &ws.tabs[i])?;
     let focused_pane: String = if wsp::squeezed(&tab.layout, area) {
         let layout_panes = wsp::panes(&tab.layout);
         if layout_panes.iter().any(|(p, _)| *p == tab.focused)
@@ -162,14 +215,32 @@ pub fn actively_viewed_session_in_focused_pane(
 }
 
 /// Human location chip for a pending approval: distinguishes the focused pane (scrolled up or
-/// active), another pane on the active tab, a named background tab, or a background chat not open.
+/// active), another pane on the active tab, a named background tab/project, or a background chat.
 pub fn location_label_for_session(
     ws: &Workspace,
     session_id: &str,
     scrolled_up_panes: &HashSet<String>,
 ) -> String {
-    if let Some(active_tab) = ws.tabs.iter().find(|t| t.id == ws.active).or_else(|| ws.tabs.first()) {
-        if !crate::safeshare::project_absent(active_tab.project.as_deref()) {
+    location_label_for_session_for(
+        ws,
+        session_id,
+        scrolled_up_panes,
+        crate::agents::on(wire::devflags::PROJECT_FIRST_WORKSPACES),
+        crate::safeshare::project_absent,
+    )
+}
+
+/// Pure testable core of [`location_label_for_session`].
+pub fn location_label_for_session_for(
+    ws: &Workspace,
+    session_id: &str,
+    scrolled_up_panes: &HashSet<String>,
+    project_first: bool,
+    project_absent: fn(Option<&str>) -> bool,
+) -> String {
+    let active_tab = super::workspace_view::shown_active(ws, project_absent).map(|i| &ws.tabs[i]);
+    if let Some(active_tab) = active_tab {
+        if !project_absent(active_tab.project.as_deref()) {
             if wsp::find(active_tab, &active_tab.focused).flatten().as_deref() == Some(session_id) {
                 return if scrolled_up_panes.contains(&active_tab.focused) {
                     "Scrolled up".to_owned()
@@ -182,23 +253,59 @@ pub fn location_label_for_session(
             }
         }
     }
-    tab_label_for_session(ws, session_id)
+    let active_project = active_tab.and_then(|t| t.project.as_deref());
+    tab_label_for_session_for(ws, session_id, active_project, project_first, project_absent)
 }
 
 /// Human label of the workspace tab holding `session_id` (if any), else `"Background"`.
 pub fn tab_label_for_session(ws: &Workspace, session_id: &str) -> String {
+    let project_first = crate::agents::on(wire::devflags::PROJECT_FIRST_WORKSPACES);
+    let active_project = super::workspace_view::shown_active(ws, crate::safeshare::project_absent)
+        .and_then(|i| ws.tabs[i].project.as_deref());
+    tab_label_for_session_for(ws, session_id, active_project, project_first, crate::safeshare::project_absent)
+}
+
+fn tab_label_for_session_for(
+    ws: &Workspace,
+    session_id: &str,
+    active_project: Option<&str>,
+    project_first: bool,
+    project_absent: fn(Option<&str>) -> bool,
+) -> String {
     for tab in &ws.tabs {
-        if crate::safeshare::project_absent(tab.project.as_deref()) {
+        if project_absent(tab.project.as_deref()) {
             continue;
         }
         if wsp::pane_of(tab, session_id).is_some() {
+            if project_first {
+                if let Some(name) = tab
+                    .project
+                    .as_deref()
+                    .and_then(|pid| ws.projects.iter().find(|p| p.id == pid))
+                    .map(|p| p.name.clone())
+                {
+                    return format!("Other project · {name}");
+                }
+                return "Background".to_owned();
+            }
             let name = tab
                 .project
                 .as_deref()
                 .and_then(|pid| ws.projects.iter().find(|p| p.id == pid))
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| "Everything".to_owned());
+                .unwrap_or_else(|| "All projects".to_owned());
             return format!("Tab: {name}");
+        }
+    }
+    if project_first {
+        if let Some(p) = ws
+            .projects
+            .iter()
+            .find(|p| !project_absent(Some(p.id.as_str())) && p.has(session_id))
+        {
+            if active_project != Some(p.id.as_str()) {
+                return format!("Other project · {}", p.name);
+            }
         }
     }
     "Background".to_owned()
@@ -323,6 +430,7 @@ pub fn classify_gate(
             let needs_sudo = command_needs_sudo(full_cmd);
             return Some(TrayGateKind::HostExec {
                 needs_sudo,
+                mcp_bounded,
                 allow_option,
                 deny_option,
             });
@@ -381,12 +489,70 @@ pub fn classify_gate(
     })
 }
 
+/// Returns `true` iff Privacy mode is active AND at least one live non-`HardBlock` gate
+/// (permission, folder grant, or `host_exec` / MCP-bounded gate) is hidden from this window
+/// (`absent_entry` is true, OR the gate's session is missing from `sessions` — fail-closed).
+pub fn has_hidden_pending_approval(gates: &[TrayGate], sessions: &Sessions) -> bool {
+    has_hidden_pending_approval_with(
+        gates,
+        sessions,
+        crate::safeshare::on(),
+        crate::safeshare::absent_entry,
+    )
+}
+
+/// Pure testable core of [`has_hidden_pending_approval`].
+pub fn has_hidden_pending_approval_with(
+    gates: &[TrayGate],
+    sessions: &Sessions,
+    safe_share_on: bool,
+    is_absent: impl Fn(&wire::SessionEntry) -> bool,
+) -> bool {
+    if !safe_share_on || gates.is_empty() {
+        return false;
+    }
+    gates.iter().any(|g| {
+        let is_hard_block = wire::perms::BreakGlassInfo::from_meta(g.request.meta.as_ref())
+            .is_some_and(|b| b.hard_block);
+        if is_hard_block {
+            return false;
+        }
+        match sessions.sessions.iter().find(|e| e.session_id == g.session_id) {
+            Some(entry) => is_absent(entry),
+            None => true,
+        }
+    })
+}
+
 fn build_items_filtered(
     gates: &[TrayGate],
     ws: &Workspace,
     sessions: &Sessions,
     scrolled_up_panes: &HashSet<String>,
     suppress_session: Option<&str>,
+    is_mcp_bounded: impl Fn(&str) -> bool,
+) -> Vec<TrayCardItem> {
+    build_items_filtered_with(
+        gates,
+        ws,
+        sessions,
+        scrolled_up_panes,
+        suppress_session,
+        crate::safeshare::on(),
+        crate::safeshare::absent_entry,
+        is_mcp_bounded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_items_filtered_with(
+    gates: &[TrayGate],
+    ws: &Workspace,
+    sessions: &Sessions,
+    scrolled_up_panes: &HashSet<String>,
+    suppress_session: Option<&str>,
+    safe_share_on: bool,
+    is_absent: impl Fn(&wire::SessionEntry) -> bool,
     is_mcp_bounded: impl Fn(&str) -> bool,
 ) -> Vec<TrayCardItem> {
     let mut items = Vec::new();
@@ -396,10 +562,12 @@ fn build_items_filtered(
             continue;
         }
         let entry = sessions.sessions.iter().find(|e| e.session_id == g.session_id);
-        // Safe-Share: completely hide private/absent sessions from global surfaces.
-        if let Some(e) = entry {
-            if crate::safeshare::absent_entry(e) {
-                continue;
+        // Privacy mode: fail closed — hide private/absent sessions and any session missing from `sessions`.
+        if safe_share_on {
+            match entry {
+                Some(e) if is_absent(e) => continue,
+                None => continue,
+                _ => {}
             }
         }
         let agent_id = entry.map(|e| e.agent.0.as_str()).unwrap_or("");
@@ -420,6 +588,8 @@ fn build_items_filtered(
             .and_then(|m| m.get(wire::perms::CARD_META))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let deadline_ms = wire::perms::effective_deadline_ms(g.request.meta.as_ref());
+        let timeout_secs = wire::perms::timeout_secs(g.request.meta.as_ref());
         items.push(TrayCardItem {
             gate: g.clone(),
             chat_name,
@@ -427,6 +597,8 @@ fn build_items_filtered(
             tool_badge,
             full_command,
             pioneer,
+            deadline_ms,
+            timeout_secs,
             kind,
         });
     }
@@ -580,7 +752,9 @@ pub fn jump_to_session_in_workspace(ws: &mut Workspace, session_id: &str) -> Str
         }
     }
     // 2. Open in active tab without ever replacing a locked pane.
-    let active_idx = ws.tabs.iter().position(|t| t.id == ws.active).unwrap_or(0);
+    let Some(active_idx) = super::workspace_view::shown_active(ws, crate::safeshare::project_absent_now) else {
+        return String::new();
+    };
     let tab = &mut ws.tabs[active_idx];
     let focused = tab.focused.clone();
     if wsp::locked(tab, &focused) {
@@ -612,68 +786,157 @@ pub fn jump_to_session_in_workspace(ws: &mut Workspace, session_id: &str) -> Str
     focused
 }
 
-/// Format elapsed seconds (`M:SS`).
-fn fmt_mmss(secs: u64) -> String {
+/// Format elapsed or remaining seconds (`M:SS`).
+pub fn fmt_mmss(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Timer display metadata for one tray card.
-struct TimerBadge {
-    text: String,
-    tone_cls: &'static str,
-    progress_pct: Option<u8>,
-    progress_color: &'static str,
+/// Shared timer display metadata used by `ApprovalTray`, `WaitingPopover`, and in-chat `PermissionGate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateTimerState {
+    pub text: String,
+    pub tone_cls: &'static str,
+    pub progress_pct: Option<u8>,
+    pub progress_color: &'static str,
+    /// True when an authoritative server deadline was stamped and remaining time has reached 0:00.
+    pub expired: bool,
+    /// True when an authoritative server deadline was stamped on `_meta`.
+    pub server_timed: bool,
 }
 
-fn timer_for(item: &TrayCardItem, now: u64) -> TimerBadge {
-    let elapsed_secs = now.saturating_sub(item.gate.requested_at_ms) / 1000;
+/// Compute honest countdown / count-up / expiry state for any approval gate.
+///
+/// - When an authoritative server deadline is stamped (`deadline_ms` or `timeout_secs` on `_meta`),
+///   renders `M:SS left` with a progress bar and transitions to `"Expired"` (`expired = true`) at `0:00`.
+/// - When no server deadline is stamped and `mcp_bounded` is true (e.g. Antigravity), renders an
+///   advisory `Waiting M:SS · ~M:SS left` estimate without falsely hard-expiring.
+/// - Otherwise (including ACP shell-fallback `host_exec` on non-MCP-bounded agents), renders an
+///   honest count-up `Waiting M:SS` with no fabricated countdown.
+pub fn gate_timer_state(
+    requested_at_ms: u64,
+    deadline_ms: Option<u64>,
+    timeout_secs: Option<u64>,
+    mcp_bounded: bool,
+    now: u64,
+) -> GateTimerState {
+    if let Some(dl) = deadline_ms {
+        let total_secs = timeout_secs
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| dl.saturating_sub(requested_at_ms).div_ceil(1000).max(1));
+        let rem_ms = dl.saturating_sub(now);
+        if rem_ms == 0 {
+            return GateTimerState {
+                text: "Expired".to_owned(),
+                tone_cls: "bg-red/25 text-red",
+                progress_pct: Some(0),
+                progress_color: "bg-red",
+                expired: true,
+                server_timed: true,
+            };
+        }
+        let rem_secs = rem_ms.div_ceil(1000);
+        let pct = ((rem_secs.min(total_secs) * 100) / total_secs.max(1)) as u8;
+        let (tone_cls, progress_color) = if rem_secs <= 45 {
+            ("bg-red/20 text-red", "bg-red")
+        } else {
+            ("bg-yellow/15 text-yellow", "bg-yellow")
+        };
+        return GateTimerState {
+            text: format!("{} left", fmt_mmss(rem_secs)),
+            tone_cls,
+            progress_pct: Some(pct),
+            progress_color,
+            expired: false,
+            server_timed: true,
+        };
+    }
+
+    let elapsed_secs = now.saturating_sub(requested_at_ms) / 1000;
+    if mcp_bounded {
+        let rem = MCP_TIMEOUT_SECS.saturating_sub(elapsed_secs);
+        let pct = ((rem.min(MCP_TIMEOUT_SECS) * 100) / MCP_TIMEOUT_SECS) as u8;
+        let (tone_cls, progress_color) = if rem <= 45 {
+            ("bg-red/20 text-red", "bg-red")
+        } else {
+            ("bg-yellow/15 text-yellow", "bg-yellow")
+        };
+        return GateTimerState {
+            text: format!("Waiting {} · ~{} left", fmt_mmss(elapsed_secs), fmt_mmss(rem)),
+            tone_cls,
+            progress_pct: Some(pct),
+            progress_color,
+            expired: false,
+            server_timed: false,
+        };
+    }
+
+    let tone_cls = if elapsed_secs >= 60 {
+        "bg-yellow/15 text-yellow"
+    } else {
+        "bg-raised text-fg-dim"
+    };
+    GateTimerState {
+        text: format!("Waiting {}", fmt_mmss(elapsed_secs)),
+        tone_cls,
+        progress_pct: None,
+        progress_color: "",
+        expired: false,
+        server_timed: false,
+    }
+}
+
+fn item_mcp_bounded(kind: &TrayGateKind) -> bool {
+    match kind {
+        TrayGateKind::HostExec { mcp_bounded, .. }
+        | TrayGateKind::BreakGlass { mcp_bounded, .. }
+        | TrayGateKind::Standard { mcp_bounded, .. } => *mcp_bounded,
+        TrayGateKind::FolderGrant { .. } => false,
+    }
+}
+
+pub fn timer_for(item: &TrayCardItem, now: u64) -> GateTimerState {
+    gate_timer_state(
+        item.gate.requested_at_ms,
+        item.deadline_ms,
+        item.timeout_secs,
+        item_mcp_bounded(&item.kind),
+        now,
+    )
+}
+
+pub fn subtitle_for(item: &TrayCardItem, folder_grant_direct: bool) -> Option<String> {
     match &item.kind {
-        TrayGateKind::HostExec { .. } => {
-            let rem = MCP_TIMEOUT_SECS.saturating_sub(elapsed_secs);
-            let pct = ((rem.min(MCP_TIMEOUT_SECS) * 100) / MCP_TIMEOUT_SECS) as u8;
-            let (tone_cls, progress_color) = if rem <= 45 {
-                ("bg-red/20 text-red", "bg-red")
-            } else if rem <= 90 {
-                ("bg-yellow/15 text-yellow", "bg-yellow")
+        TrayGateKind::HostExec { needs_sudo: true, .. } => {
+            Some("Password entry stays inside chat card (never in global toast)".to_owned())
+        }
+        TrayGateKind::HostExec { needs_sudo: false, mcp_bounded, .. } => {
+            if item.deadline_ms.is_some() {
+                let window = match item.timeout_secs {
+                    Some(180) => "3-min approval timeout".to_owned(),
+                    Some(s) if s > 0 && s % 60 == 0 => format!("{}-min approval timeout", s / 60),
+                    Some(s) if s > 0 => format!("{} approval timeout", fmt_mmss(s)),
+                    _ => "server approval timeout".to_owned(),
+                };
+                Some(format!("Runs once outside OS sandbox · {window}"))
+            } else if *mcp_bounded {
+                Some("Runs once outside OS sandbox · ~3-min MCP timeout".to_owned())
             } else {
-                ("bg-yellow/15 text-yellow", "bg-yellow")
-            };
-            TimerBadge {
-                text: format!("{} left", fmt_mmss(rem)),
-                tone_cls,
-                progress_pct: Some(pct),
-                progress_color,
+                Some("Runs once outside OS sandbox · manual owner approval".to_owned())
             }
         }
-        TrayGateKind::Standard { mcp_bounded: true, .. }
-        | TrayGateKind::BreakGlass { mcp_bounded: true, .. } => {
-            let rem = MCP_TIMEOUT_SECS.saturating_sub(elapsed_secs);
-            let pct = ((rem.min(MCP_TIMEOUT_SECS) * 100) / MCP_TIMEOUT_SECS) as u8;
-            let (tone_cls, progress_color) = if rem <= 45 {
-                ("bg-red/20 text-red", "bg-red")
-            } else {
-                ("bg-yellow/15 text-yellow", "bg-yellow")
-            };
-            TimerBadge {
-                text: format!("Waiting {} · ~{} left", fmt_mmss(elapsed_secs), fmt_mmss(rem)),
-                tone_cls,
-                progress_pct: Some(pct),
-                progress_color,
-            }
+        TrayGateKind::BreakGlass { .. } => {
+            Some("Manual owner approval required · runs once".to_owned())
         }
-        _ => {
-            let tone_cls = if elapsed_secs >= 60 {
-                "bg-yellow/15 text-yellow"
-            } else {
-                "bg-raised text-fg-dim"
-            };
-            TimerBadge {
-                text: format!("Waiting {}", fmt_mmss(elapsed_secs)),
-                tone_cls,
-                progress_pct: None,
-                progress_color: "",
-            }
+        TrayGateKind::FolderGrant { sandbox_active_in_process: true, .. } if folder_grant_direct => {
+            Some("Saves project folder exception and restarts chat under updated sandbox".to_owned())
         }
+        TrayGateKind::FolderGrant { sandbox_active_in_process: false, .. } if folder_grant_direct => {
+            Some("Saves project folder exception and allows immediately".to_owned())
+        }
+        TrayGateKind::FolderGrant { .. } => {
+            Some("Review folder path and scope inside the chat card".to_owned())
+        }
+        TrayGateKind::Standard { .. } => None,
     }
 }
 
@@ -780,27 +1043,8 @@ pub fn ApprovalActionCard(
         TrayGateKind::FolderGrant { .. } if folder_grant_direct.is_none() => Some("Review & grant ↗"),
         _ => None,
     };
-    let subtitle = match &item.kind {
-        TrayGateKind::HostExec { needs_sudo: true, .. } => {
-            Some("Password entry stays inside chat card (never in global toast)")
-        }
-        TrayGateKind::HostExec { needs_sudo: false, .. } => {
-            Some("Runs once outside OS sandbox · 3-min MCP timeout")
-        }
-        TrayGateKind::BreakGlass { .. } => {
-            Some("Manual owner approval required · runs once")
-        }
-        TrayGateKind::FolderGrant { sandbox_active_in_process: true, .. } if folder_grant_direct.is_some() => {
-            Some("Saves project folder exception and restarts chat under updated sandbox")
-        }
-        TrayGateKind::FolderGrant { sandbox_active_in_process: false, .. } if folder_grant_direct.is_some() => {
-            Some("Saves project folder exception and allows immediately")
-        }
-        TrayGateKind::FolderGrant { .. } => {
-            Some("Review folder path and scope inside the chat card")
-        }
-        TrayGateKind::Standard { .. } => None,
-    };
+    let subtitle = subtitle_for(&item, folder_grant_direct.is_some());
+    let expired = timer.expired;
 
     let scrolled_ctx = try_use_context::<ScrolledUpPanesCtx>();
     let mut do_jump = {
@@ -859,9 +1103,14 @@ pub fn ApprovalActionCard(
             "data-session": "{item.gate.session_id.0}",
             "data-tool-call": "{item.gate.tool_call_id}",
             "data-kind": "{kind_attr}",
+            "data-expired": if expired { "yes" } else { "no" },
             div { class: "flex items-center gap-1.5 text-[12px]",
                 span { class: "text-[10px] font-bold tracking-[.04em] uppercase px-1.5 py-0.5 rounded-[5px] {badge_cls}", "{badge_text}" }
-                span { class: "tray-timer ml-auto font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-[5px] {timer.tone_cls}", "{timer.text}" }
+                span {
+                    class: "tray-timer ml-auto font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-[5px] {timer.tone_cls}",
+                    "data-expired": if expired { "yes" } else { "no" },
+                    "{timer.text}"
+                }
                 if show_minimize {
                     if let Some(cb) = on_minimize {
                         button {
@@ -923,10 +1172,15 @@ pub fn ApprovalActionCard(
             div { class: "flex items-center gap-1.5 mt-0.5",
                 if let Some((suggested_path, _, sandbox_active, opt_id, project_folder)) = folder_grant_direct {
                     button {
-                        class: "tray-allow h-[27px] px-2.5 rounded-[7px] border border-blue bg-blue/20 text-fg-strong text-[12px] font-semibold cursor-pointer hover:bg-blue/30",
+                        class: if expired {
+                            "tray-allow h-[27px] px-2.5 rounded-[7px] border border-blue/40 bg-blue/10 text-fg-dim text-[12px] font-semibold opacity-45 cursor-not-allowed"
+                        } else {
+                            "tray-allow h-[27px] px-2.5 rounded-[7px] border border-blue bg-blue/20 text-fg-strong text-[12px] font-semibold cursor-pointer hover:bg-blue/30"
+                        },
                         r#type: "button",
+                        disabled: expired,
                         onclick: move |e| {
-                            if !is_trusted_click(&e) {
+                            if expired || !is_trusted_click(&e) {
                                 return;
                             }
                             let access = if *fg_rw.peek() {
@@ -961,7 +1215,9 @@ pub fn ApprovalActionCard(
                     }
                 } else if let Some(opt_id) = allow_opt {
                     {
-                        let allow_cls = if is_urgent_red {
+                        let allow_cls = if expired {
+                            "tray-allow h-[27px] px-2.5 rounded-[7px] border border-line2 bg-panel text-faint text-[12px] font-semibold opacity-45 cursor-not-allowed"
+                        } else if is_urgent_red {
                             "tray-allow h-[27px] px-2.5 rounded-[7px] border border-red bg-red/20 text-fg-strong text-[12px] font-semibold cursor-pointer hover:bg-red/30"
                         } else {
                             "tray-allow h-[27px] px-2.5 rounded-[7px] border border-blue bg-blue/20 text-fg-strong text-[12px] font-semibold cursor-pointer hover:bg-blue/30"
@@ -970,8 +1226,9 @@ pub fn ApprovalActionCard(
                             button {
                                 class: "{allow_cls}",
                                 r#type: "button",
+                                disabled: expired,
                                 onclick: move |e| {
-                                    if !is_trusted_click(&e) {
+                                    if expired || !is_trusted_click(&e) {
                                         return;
                                     }
                                     if pioneer {
@@ -1061,8 +1318,16 @@ pub fn ApprovalTray(
 ) -> Element {
     let mut minimized = use_signal(|| false);
     let mut show_all = use_signal(|| false);
-    let mut clock_now = use_signal(|| now_ms().max(0.0) as u64);
-    let mut tick_active = use_signal(|| false);
+    // Keep `flag_on` in a reactive signal so `use_effect` always observes `host/registry` arriving
+    // after initial mount instead of capturing a stale `false` bool by value.
+    let mut live_flag_on = use_signal(|| flag_on);
+    if *live_flag_on.peek() != flag_on {
+        live_flag_on.set(flag_on);
+    }
+    let shared_clock = try_use_context::<ApprovalClockCtx>().map(|c| c.0);
+    let mut local_clock_now = use_signal(|| now_ms().max(0.0) as u64);
+    let mut tick_gen = use_hook(|| CopyValue::new(0u64));
+    let mut tick_active = use_hook(|| CopyValue::new(false));
 
     let gates_sig = try_use_context::<TrayGatesCtx>().map(|c| c.0);
     let scrolled_sig = try_use_context::<ScrolledUpPanesCtx>().map(|c| c.0);
@@ -1080,9 +1345,10 @@ pub fn ApprovalTray(
     };
 
     let total = items.len();
-    // Auto-reset collapse/expand toggles when tray empties, and run the 1s timer ONLY while non-empty.
+    // Auto-reset collapse/expand toggles when tray empties; fall back to a local reactive 1s timer
+    // only when mounted outside `ChatPage` (without shared `ApprovalClockCtx`).
     use_effect(move || {
-        let non_empty = flag_on
+        let non_empty = live_flag_on()
             && gates_sig.is_some_and(|g| !g.read().is_empty());
         if !non_empty {
             if *minimized.peek() {
@@ -1093,22 +1359,31 @@ pub fn ApprovalTray(
             }
             if *tick_active.peek() {
                 tick_active.set(false);
+                let next = tick_gen.peek().wrapping_add(1);
+                tick_gen.set(next);
             }
             return;
         }
-        if !*tick_active.peek() {
+        if shared_clock.is_none() && !*tick_active.peek() {
             tick_active.set(true);
-            clock_now.set(now_ms().max(0.0) as u64);
+            let gen_id = tick_gen.peek().wrapping_add(1);
+            tick_gen.set(gen_id);
+            local_clock_now.set(now_ms().max(0.0) as u64);
             spawn(async move {
                 loop {
-                    crate::clock::sleep_ms(1000).await;
-                    if !*tick_active.peek() {
+                    crate::clock::sleep_ms(500).await;
+                    if !*tick_active.peek() || *tick_gen.peek() != gen_id {
                         break;
                     }
-                    clock_now.set(now_ms().max(0.0) as u64);
+                    local_clock_now.set(now_ms().max(0.0) as u64);
                 }
             });
         }
+    });
+    use_drop(move || {
+        tick_active.set(false);
+        let next = tick_gen.peek().wrapping_add(1);
+        tick_gen.set(next);
     });
 
     let popover_open = try_use_context::<WaitingPopoverOpenCtx>().is_some_and(|c| (c.0)());
@@ -1116,7 +1391,7 @@ pub fn ApprovalTray(
         return rsx! {};
     }
 
-    let now = clock_now();
+    let now = shared_clock.map(|c| c()).unwrap_or_else(|| local_clock_now());
     let has_urgent = items.iter().any(|it| matches!(it.kind, TrayGateKind::HostExec { .. } | TrayGateKind::BreakGlass { .. }));
 
     if minimized() {
@@ -1501,5 +1776,146 @@ mod tests {
         assert!(wsp::locked(&ws2.tabs[0], "p1"));
         assert_eq!(wsp::find(&ws2.tabs[0], &new_p).flatten().as_deref(), Some("s-not-in-any-pane"));
         assert_eq!(ws2.tabs[0].focused, new_p);
+    }
+
+    #[test]
+    fn has_hidden_pending_approval_and_tray_filter_fail_closed_in_privacy_mode() {
+        let ws = ws_two_tabs();
+        let sessions = Sessions {
+            sessions: vec![
+                make_entry("s-pub", "Public", "codex", "/proj/pub"),
+                make_entry("s-priv", "Private", "codex", "/proj/secret"),
+            ],
+        };
+        let is_priv = |e: &SessionEntry| e.folder.path.contains("secret");
+        let g_pub = make_gate("s-pub", "tc-pub", "ls", 100, false, false, false);
+        let g_priv = make_gate("s-priv", "tc-priv", "cargo test", 200, false, false, false);
+        let g_unknown = make_gate("s-missing", "tc-unk", "echo hi", 300, false, false, false);
+        let g_hard = make_gate("s-priv", "tc-hard", "cat ~/.ssh/id_ed25519", 400, false, true, false);
+        let g_host = make_gate("s-priv", "tc-he", "systemctl status foo", 500, true, false, false);
+        let g_fg = make_gate("s-priv", "tc-fg", "read /srv/x", 600, false, false, true);
+
+        // Privacy mode OFF -> always false.
+        assert!(!has_hidden_pending_approval_with(&[g_priv.clone(), g_unknown.clone()], &sessions, false, is_priv));
+        // Privacy mode ON, only visible gate -> false.
+        assert!(!has_hidden_pending_approval_with(&[g_pub.clone()], &sessions, true, is_priv));
+        // Privacy mode ON, HardBlock only -> false (HardBlock never surfaces).
+        assert!(!has_hidden_pending_approval_with(&[g_hard.clone()], &sessions, true, is_priv));
+        // Privacy mode ON, hidden standard / host_exec / folder_grant -> true.
+        assert!(has_hidden_pending_approval_with(&[g_priv.clone()], &sessions, true, is_priv));
+        assert!(has_hidden_pending_approval_with(&[g_host], &sessions, true, is_priv));
+        assert!(has_hidden_pending_approval_with(&[g_fg], &sessions, true, is_priv));
+        // Privacy mode ON, session missing from `sessions` -> fail-closed true!
+        assert!(has_hidden_pending_approval_with(&[g_unknown.clone()], &sessions, true, is_priv));
+
+        // Visible tray filter ALSO fails closed on both private AND unknown/missing sessions!
+        let empty = HashSet::new();
+        let visible = build_items_filtered_with(
+            &[g_pub, g_priv, g_unknown],
+            &ws,
+            &sessions,
+            &empty,
+            None,
+            true,
+            is_priv,
+            |_| false,
+        );
+        let vis_ids: Vec<&str> = visible.iter().map(|i| i.gate.session_id.0.as_ref()).collect();
+        assert_eq!(vis_ids, vec!["s-pub"]);
+    }
+
+    #[test]
+    fn project_first_badges_cross_project_prompts_without_everything_fallback() {
+        let mut ws = ws_two_tabs();
+        ws.tabs[0].project = Some("proj-alpha".into());
+        ws.projects.push(Project {
+            id: "proj-alpha".into(),
+            name: "Alpha".into(),
+            folders: vec!["/proj/a".into()],
+            chats: vec!["s-active".into()],
+            ..Default::default()
+        });
+        ws.projects[0].chats.push("s-bg-closed".into());
+        let empty = HashSet::new();
+        // Open tab of another project -> "Other project · Pioneer".
+        assert_eq!(
+            location_label_for_session_for(&ws, "s-bg-tab", &empty, true, |_| false),
+            "Other project · Pioneer"
+        );
+        // Closed/background chat owned by another project -> "Other project · Pioneer".
+        assert_eq!(
+            location_label_for_session_for(&ws, "s-bg-closed", &empty, true, |_| false),
+            "Other project · Pioneer"
+        );
+        // Zero visible tabs (empty workspace) does not panic and never emits "Everything".
+        let empty_ws = Workspace { tabs: vec![], active: String::new(), projects: vec![], safe_share: false };
+        assert_eq!(location_label_for_session_for(&empty_ws, "s-any", &empty, true, |_| false), "Background");
+        assert_eq!(actively_viewed_session_in_focused_pane(&empty_ws, (1440.0, 900.0), &empty), None);
+    }
+
+    #[test]
+    fn timer_and_subtitle_distinguish_server_deadline_vs_acp_shell_fallback_and_expire_at_zero() {
+        let ws = ws_two_tabs();
+        let sessions = Sessions {
+            sessions: vec![
+                make_entry("s-mcp-he", "Gateway HostExec", "claude", "/proj/a"),
+                make_entry("s-acp-he", "ACP Shell Fallback", "claude", "/proj/a"),
+                make_entry("s-ag-he", "Antigravity ACP", "antigravity", "/proj/a"),
+            ],
+        };
+        let t0: u64 = 1_700_000_000_000;
+        let mut g_server = make_gate("s-mcp-he", "tc-srv", "deploy/promote test r1", t0, true, false, false);
+        g_server.request.meta.as_mut().unwrap().insert(wire::perms::TIMEOUT_SECS_META.into(), serde_json::Value::from(180u64));
+        g_server.request.meta.as_mut().unwrap().insert(wire::perms::DEADLINE_MS_META.into(), serde_json::Value::from(t0 + 180_000));
+
+        // ACP shell-fallback host_exec on claude (no server deadline stamped, not mcp_bounded).
+        let g_acp = make_gate("s-acp-he", "tc-acp", "systemctl restart foo", t0, true, false, false);
+        // ACP host_exec on antigravity (no server deadline stamped, but mcp_bounded).
+        let g_ag = make_gate("s-ag-he", "tc-ag", "systemctl restart bar", t0, true, false, false);
+
+        let items = build_tray_items_with(
+            &[g_server, g_acp, g_ag],
+            &ws,
+            &sessions,
+            (1440.0, 900.0),
+            true,
+            |id| id == "antigravity",
+        );
+        let find_item = |sid: &str| items.iter().find(|i| i.gate.session_id.0.as_ref() == sid).unwrap();
+
+        // 1. Server-timed Gateway host_exec: exact countdown and hard "Expired" at deadline.
+        let srv = find_item("s-mcp-he");
+        assert_eq!(srv.timeout_secs, Some(180));
+        assert_eq!(srv.deadline_ms, Some(t0 + 180_000));
+        let ts_start = timer_for(srv, t0);
+        assert_eq!(ts_start.text, "3:00 left");
+        assert!(!ts_start.expired && ts_start.server_timed);
+        let ts_last_ms = timer_for(srv, t0 + 179_500);
+        assert_eq!(ts_last_ms.text, "0:01 left");
+        assert!(!ts_last_ms.expired);
+        let ts_exp = timer_for(srv, t0 + 180_000);
+        assert_eq!(ts_exp.text, "Expired");
+        assert!(ts_exp.expired && ts_exp.server_timed);
+        assert_eq!(ts_exp.progress_pct, Some(0));
+        assert_eq!(
+            subtitle_for(srv, false).as_deref(),
+            Some("Runs once outside OS sandbox · 3-min approval timeout")
+        );
+
+        // 2. ACP shell-fallback host_exec (non-mcp_bounded, no server deadline): honest count-up, NO fake 3-min timeout!
+        let acp = find_item("s-acp-he");
+        assert!(acp.deadline_ms.is_none());
+        let ts_acp = timer_for(acp, t0 + 42_000);
+        assert_eq!(ts_acp.text, "Waiting 0:42");
+        assert!(!ts_acp.expired && !ts_acp.server_timed && ts_acp.progress_pct.is_none());
+        let sub_acp = subtitle_for(acp, false).unwrap();
+        assert_eq!(sub_acp, "Runs once outside OS sandbox · manual owner approval");
+        assert!(!sub_acp.contains("3-min MCP timeout"));
+
+        // 3. Antigravity (mcp_bounded, no server deadline): advisory countdown, never hard-expired.
+        let ag = find_item("s-ag-he");
+        let ts_ag = timer_for(ag, t0 + 10_000);
+        assert_eq!(ts_ag.text, "Waiting 0:10 · ~2:50 left");
+        assert!(!ts_ag.expired && !ts_ag.server_timed);
     }
 }

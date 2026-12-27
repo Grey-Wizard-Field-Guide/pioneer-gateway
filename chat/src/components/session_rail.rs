@@ -50,15 +50,18 @@ pub fn SessionRail(
     #[props(default)] scope_name: Option<String>,
     #[props(default)] scope_key: Option<String>,
     /// Every folder's settings (its place on the Folders list), and the machine's conversations in
-    /// the listed folders (turn 37).
+    /// the listed folders.
     #[props(default)] folder_settings: Option<ReadSignal<wire::Folders>>,
     #[props(default)] folder_rows: Option<ReadSignal<Option<wire::RecentPage>>>,
-    /// The open tab's project (turn 41): its folders' clean-from times and the chats brought in.
+    /// The open tab's project: its folders' clean-from times and the chats brought in.
     #[props(default)] project: Option<wire::Project>,
-    /// "Get recent" on a folder (turn 41): Recent opens narrowed to it; `None` when not narrowed.
+    /// "Get recent" on a folder: Recent opens narrowed to it; `None` when not narrowed.
     #[props(default)] recent_folder: Option<Signal<Option<String>>>,
-    /// Its width in pixels (turn 48: the person drags its edge); 276 when not given.
+    /// Its width in pixels; 276 when not given.
     #[props(default)] width: Option<f64>,
+    /// True under `project-first-workspaces` when zero visible project tabs exist (zero projects
+    /// or all projects hidden in Privacy mode): disables new-chat triggers and shows an empty Folders list.
+    #[props(default)] no_project: bool,
     on_intent: EventHandler<ChatIntent>,
 ) -> Element {
     // Every repository's copies the page knows of: a copy's chats belong to its repository,
@@ -78,7 +81,7 @@ pub fn SessionRail(
     });
     let _ = tick();
     let mut tab = use_signal(|| Tab::Folders);
-    // Get recent (turn 41) opens Recent on that folder.
+    // Get recent opens Recent on that folder.
     let narrowed: Option<String> = recent_folder.and_then(|r| r());
     use_effect(use_reactive!(|narrowed| {
         if narrowed.is_some() {
@@ -96,13 +99,24 @@ pub fn SessionRail(
     let machine_menu = use_signal(|| None::<String>);
     // In a project tab Recent shows the project's folders, unless widened to the whole machine for
     // this tab (remembered by this window). Everything is always the whole machine.
+    let project_first = registry.read().dev_flags.on(wire::devflags::PROJECT_FIRST_WORKSPACES);
     let mut wide_tick = use_signal(|| 0u32);
     let _ = wide_tick();
-    let wide_key = scope_key.as_ref().map(|k| format!("agent-chat.recent.wide.{k}"));
+    let wide_key = scope_key
+        .as_ref()
+        .map(|k| format!("agent-chat.recent.wide.{k}"))
+        .or_else(|| project_first.then(|| "agent-chat.recent.wide.none".to_owned()));
     let wide = wide_key.as_deref().is_some_and(window_flag);
+    let archived_wide_key = scope_key
+        .as_ref()
+        .map(|k| format!("agent-chat.archived.wide.{k}"))
+        .or_else(|| project_first.then(|| "agent-chat.archived.wide.none".to_owned()));
+    let archived_wide = project_first
+        && (no_project || archived_wide_key.as_deref().is_some_and(window_flag));
     let req_folders: Option<Vec<String>> = match &narrowed {
         Some(f) => Some(vec![f.clone()]),
         None if wide => None,
+        None if no_project => Some(vec![]),
         None => scope.clone(),
     };
     // Recent comes from the host, filtered there (folders, agent, search) so its
@@ -157,10 +171,12 @@ pub fn SessionRail(
                 }
             }
         } else {
+            let show_all_archived = view == Tab::Archived && archived_wide;
             for s in list
                 .sessions
                 .iter()
-                .filter(|s| crate::workspace::chat_in_view(project.as_ref(), s))
+                .filter(|_| !no_project || show_all_archived)
+                .filter(|s| show_all_archived || crate::workspace::chat_in_view(project.as_ref(), s))
                 .filter(|s| !crate::safeshare::absent_entry(s))
                 .filter(|s| (view == Tab::Archived) == s.archived_at.is_some())
                 .filter(|s| {
@@ -176,12 +192,16 @@ pub fn SessionRail(
             }
         }
     }
+    let show_all_archived = view == Tab::Archived && archived_wide;
     let mut shown: Vec<SessionEntry> = list
         .sessions
         .iter()
         .filter(|s| kind_matches(s.kind))
-        // A project's Folders and Archived show its list, and only its list (P1, P8).
-        .filter(|s| crate::workspace::chat_in_view(project.as_ref(), s))
+        // When no visible project is open under `project-first-workspaces`, Folders stays empty;
+        // Archived remains reachable when scoped to All projects.
+        .filter(|_| !no_project || show_all_archived)
+        // A project's Folders and project-scoped Archived show its list; All projects shows all non-absent archived chats.
+        .filter(|s| show_all_archived || crate::workspace::chat_in_view(project.as_ref(), s))
         // Safe-Share: a private project's chats are absent from a window that is on.
         .filter(|s| !crate::safeshare::absent_entry(s))
         .filter(|s| (view == Tab::Archived) == s.archived_at.is_some())
@@ -207,10 +227,10 @@ pub fn SessionRail(
             }
         }
     }
-    // The Folders list (turn 37): a project tab shows every folder of its project, chats or not;
+    // The Folders list: a project tab shows every folder of its project, chats or not;
     // Everything shows the folders with chats and the ones added, minus the ones taken off.
     let settings: Vec<wire::FolderSettings> = folder_settings.map(|f| f.read().folders.clone()).unwrap_or_default();
-    if view == Tab::Folders {
+    if view == Tab::Folders && !no_project {
         let folder_of = |path: &str| {
             let display = settings.iter().find(|f| f.path == path).map(|f| f.display.clone()).unwrap_or_default();
             wire::Folder { path: path.to_owned(), name: path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_owned(), display, branch: None }
@@ -323,7 +343,7 @@ pub fn SessionRail(
             on_intent.call(ChatIntent::LoadFolderRows { folders: want });
         }));
     }
-    // Found conversations, as the view holds them (turn 41): only in folders that joined before
+    // Found conversations, as the view holds them: only in folders that joined before
     // A clean folder's wait in Get recent.
     let all_found: Vec<wire::RecentRow> = folder_rows
         .and_then(|r| r.read().clone())
@@ -383,6 +403,8 @@ pub fn SessionRail(
             }
         }
     }
+    let two_strip = registry.read().dev_flags.on(wire::devflags::TOPBAR_TWO_STRIP);
+    let roll_on = registry.read().dev_flags.on(wire::devflags::ROLL_AGENT_PREVIEW);
     let narrow_rail = dropdown_on && width.unwrap_or(276.0) < 240.0;
     let seg = |on: bool| {
         let pad = if narrow_rail { "px-1.5" } else { "px-2" };
@@ -420,7 +442,7 @@ pub fn SessionRail(
                             "aria-haspopup": "menu",
                             "aria-expanded": if agent_menu().is_some() { "true" } else { "false" },
                             "data-count": "{selected_kinds.len()}",
-                            title: if filter_btn_active { "Filter chats by agent (active)" } else { "Filter chats by agent" },
+                            title: if filter_btn_active { "Filter chats by harness (active)" } else { "Filter chats by harness" },
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 if agent_menu.peek().is_some() {
@@ -457,7 +479,7 @@ pub fn SessionRail(
                                     span { class: "rail-agent-filter-badge px-1 rounded bg-blue text-bg text-[10px] font-bold leading-4", "{selected_kinds.len()}" }
                                 }
                             } else {
-                                span { class: "truncate", "Agents" }
+                                span { class: "truncate", "Harnesses" }
                                 if selected_kinds.len() >= 2 {
                                     span { class: "rail-agent-filter-badge px-1 rounded bg-blue text-bg text-[10px] font-bold leading-4", "{selected_kinds.len()}" }
                                 }
@@ -479,6 +501,40 @@ pub fn SessionRail(
                                 AgentIcon { kind: k }
                             }
                         }
+                    }
+                }
+            }
+            if two_strip {
+                div { class: "rail-actions flex items-center gap-1.5 pt-1 pb-1.5 min-w-0",
+                    button {
+                        class: if no_project {
+                            "new-chat-btn flex-1 min-w-0 h-7 inline-flex items-center justify-center gap-1 px-2.5 rounded-[7px] bg-blue/40 text-accent-ink/70 font-semibold text-[12px] cursor-not-allowed whitespace-nowrap"
+                        } else {
+                            "new-chat-btn flex-1 min-w-0 h-7 inline-flex items-center justify-center gap-1 px-2.5 rounded-[7px] bg-blue text-accent-ink font-semibold text-[12px] cursor-pointer hover:brightness-110 whitespace-nowrap"
+                        },
+                        disabled: no_project,
+                        title: if no_project { "Create a Project first" } else { "New chat (Ctrl N)" },
+                        onclick: move |_| {
+                            if !no_project {
+                                on_intent.call(ChatIntent::OpenPicker);
+                            }
+                        },
+                        "+ New chat"
+                    }
+                    button {
+                        class: if no_project {
+                            "rail-add-folder shrink-0 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[7px] border border-dashed border-line2 text-muted/60 text-[12px] cursor-not-allowed whitespace-nowrap"
+                        } else {
+                            "rail-add-folder shrink-0 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[7px] border border-dashed border-line2 text-blue text-[12px] cursor-pointer hover:border-blue whitespace-nowrap"
+                        },
+                        disabled: no_project,
+                        title: if no_project { "Create a Project first" } else if in_project { "Add a folder to this project (no chat is started)" } else { "Add a folder to the list (no chat is started)" },
+                        onclick: move |_| {
+                            if !no_project {
+                                on_intent.call(ChatIntent::AddFolder { project: None });
+                            }
+                        },
+                        FolderIcon {} "Add folder"
                     }
                 }
             }
@@ -520,7 +576,7 @@ pub fn SessionRail(
                             }
                         },
                         div { class: "px-2 pt-1 pb-1 text-faint text-[10.5px] font-bold tracking-[.1em] uppercase flex items-center justify-between",
-                            span { "Filter by agent" }
+                            span { "Filter by harness" }
                             if !selected_kinds.is_empty() {
                                 button {
                                     class: "agent-filter-menu-clear normal-case tracking-normal font-semibold text-blue cursor-pointer hover:underline",
@@ -540,7 +596,7 @@ pub fn SessionRail(
                             "aria-checked": if selected_kinds.is_empty() { "true" } else { "false" },
                             onclick: move |_| { filter_kinds.set(Vec::new()); agent_menu.set(None); },
                             span { class: "w-3.5 text-center text-blue text-[12px]", if selected_kinds.is_empty() { "✓" } else { "" } }
-                            span { class: "flex-1 truncate", "All agents" }
+                            span { class: "flex-1 truncate", "All harnesses" }
                             span { class: "text-faint text-[11px] tabular-nums", "{total_for_view}" }
                         }
                         div { class: "my-1 border-t border-line" }
@@ -599,6 +655,32 @@ pub fn SessionRail(
                                         "Show all"
                                     }
                                 }
+                            } else if project_first {
+                                if let Some(key) = wide_key.clone() {
+                                    div { class: "recent-scope flex items-center gap-1.5 px-1 text-[11.5px]",
+                                        "data-wide": if wide { "yes" } else { "no" },
+                                        div { class: "recent-scope-toggle-group inline-flex flex-1 border border-line2 rounded-[6px] overflow-hidden",
+                                            button {
+                                                r#type: "button",
+                                                class: if !wide { "recent-scope-current flex-1 h-6 px-2 text-[11.5px] bg-raised text-fg-strong font-semibold cursor-pointer truncate" } else { "recent-scope-current flex-1 h-6 px-2 text-[11.5px] text-muted cursor-pointer hover:text-fg truncate" },
+                                                "data-scope": "current",
+                                                disabled: no_project,
+                                                onclick: {
+                                                    let key = key.clone();
+                                                    move |_| { set_window_flag(&key, false); wide_tick += 1; }
+                                                },
+                                                "Current project"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: if wide { "recent-scope-all flex-1 h-6 px-2 text-[11.5px] bg-raised text-fg-strong font-semibold cursor-pointer truncate" } else { "recent-scope-all flex-1 h-6 px-2 text-[11.5px] text-muted cursor-pointer hover:text-fg truncate" },
+                                                "data-scope": "all",
+                                                onclick: move |_| { set_window_flag(&key, true); wide_tick += 1; },
+                                                "All projects"
+                                            }
+                                        }
+                                    }
+                                }
                             } else if let (Some(name), Some(key)) = (scope_name.clone(), wide_key.clone()) {
                                 div { class: "recent-scope flex items-center gap-1.5 px-1 text-[11.5px] text-faint whitespace-nowrap overflow-hidden",
                                     "data-wide": if wide { "yes" } else { "no" },
@@ -635,7 +717,34 @@ pub fn SessionRail(
                 }
             }
             if view == Tab::Archived {
-                div { class: "px-0.5 pt-1.5 pb-1",
+                div { class: "px-0.5 pt-1.5 pb-1 flex flex-col gap-1.5",
+                    if project_first {
+                        if let Some(key) = archived_wide_key.clone() {
+                            div { class: "archived-scope flex items-center gap-1.5 px-1 text-[11.5px]",
+                                "data-wide": if archived_wide { "yes" } else { "no" },
+                                div { class: "archived-scope-toggle-group inline-flex flex-1 border border-line2 rounded-[6px] overflow-hidden",
+                                    button {
+                                        r#type: "button",
+                                        class: if !archived_wide { "archived-scope-current flex-1 h-6 px-2 text-[11.5px] bg-raised text-fg-strong font-semibold cursor-pointer truncate" } else { "archived-scope-current flex-1 h-6 px-2 text-[11.5px] text-muted cursor-pointer hover:text-fg truncate disabled:opacity-45 disabled:cursor-not-allowed" },
+                                        "data-scope": "current",
+                                        disabled: no_project,
+                                        onclick: {
+                                            let key = key.clone();
+                                            move |_| { set_window_flag(&key, false); wide_tick += 1; }
+                                        },
+                                        "Current project"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if archived_wide { "archived-scope-all flex-1 h-6 px-2 text-[11.5px] bg-raised text-fg-strong font-semibold cursor-pointer truncate" } else { "archived-scope-all flex-1 h-6 px-2 text-[11.5px] text-muted cursor-pointer hover:text-fg truncate" },
+                                        "data-scope": "all",
+                                        onclick: move |_| { set_window_flag(&key, true); wide_tick += 1; },
+                                        "All projects"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     div { class: "flex items-center gap-2 h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-muted focus-within:border-blue",
                         svg { width: "13", height: "13", view_box: "0 0 16 16", fill: "none", stroke: "currentColor", stroke_width: "1.5", circle { cx: "7", cy: "7", r: "4.5" } path { d: "M10.5 10.5 14 14" } }
                         input { class: "archive-search flex-1 min-w-0 bg-transparent outline-none text-fg text-[12.5px] placeholder:text-muted",
@@ -696,7 +805,7 @@ pub fn SessionRail(
                     for r in rows {
                         match r.entry.clone() {
                             Some(e) => {
-                                // A chat out of this project's view can be brought in (turn 41).
+                                // A chat out of this project's view can be brought in.
                                 let add = (!crate::workspace::chat_in_view(project.as_ref(), &e)).then_some(add_label);
                                 rsx! {
                                     SessionRow { key: "{r.id}", session: e.clone(), on: selected.as_ref() == Some(&e.session_id),
@@ -714,7 +823,7 @@ pub fn SessionRail(
                     div { class: "recent-more px-2.5 py-2 text-faint text-[11.5px]", "more as you scroll" }
                 }
             } else {
-            if view == Tab::Folders {
+            if !two_strip && view == Tab::Folders && !no_project {
                 div { class: "flex items-center gap-2 px-1 pt-1.5 pb-1",
                     button { class: "rail-add-folder inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[7px] border border-dashed border-line2 text-blue text-[12px] cursor-pointer hover:border-blue",
                         title: if in_project { "Add a folder to this project (no chat is started)" } else { "Add a folder to the list (no chat is started)" },
@@ -813,20 +922,25 @@ pub fn SessionRail(
                             SessionRow { key: "{s.session_id.0}", session: s.clone(), on: selected.as_ref() == Some(&s.session_id),
                                 name_folder: view == Tab::Recent, archived_view: view == Tab::Archived, now, menu, renaming, project: project.clone(), on_intent }
                         }
-                        // Conversations already in the folder from every agent, ready to Start (turn 37).
+                        // Conversations already in the folder from every agent, ready to Start.
                         for r in mine {
                             MachineRow { key: "{r.source}:{r.id}", row: r.clone(), now, menu: machine_menu, on_intent }
                         }
-                        // An empty folder (turn 41): start new, or mine its earlier conversations.
+                        // An empty folder: start new, or mine its earlier conversations.
                         if empty {
                             div { class: "folder-empty pl-9 pr-1 py-1 flex flex-col gap-1.5", "data-folder": "{folder.path}", "data-hidden": "{hidden}",
                                 div { class: "text-faint text-[11.5px]",
                                     if hidden > 0 { "Clean: its earlier conversations are archived here" } else { "No conversations yet" }
                                 }
                                 div { class: "flex items-center gap-1.5",
-                                    button { class: "folder-start-new inline-flex items-center gap-1 h-6 px-2 rounded-md border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue",
-                                        title: "A new chat in this folder",
-                                        onclick: move |_| on_intent.call(ChatIntent::NewChatIn { folder: fp1.clone() }),
+                                    button { class: if no_project { "folder-start-new inline-flex items-center gap-1 h-6 px-2 rounded-md border border-line2 bg-card text-muted/60 text-[11.5px] cursor-not-allowed" } else { "folder-start-new inline-flex items-center gap-1 h-6 px-2 rounded-md border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue" },
+                                        disabled: no_project,
+                                        title: if no_project { "Create a Project first" } else { "A new chat in this folder" },
+                                        onclick: move |_| {
+                                            if !no_project {
+                                                on_intent.call(ChatIntent::NewChatIn { folder: fp1.clone() });
+                                            }
+                                        },
                                         Glyph { name: "plus" } "Start new"
                                     }
                                     button { class: "folder-get-recent inline-flex items-center gap-1 h-6 px-2 rounded-md border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue",
@@ -843,8 +957,22 @@ pub fn SessionRail(
             }
             }
             }
-            // What an agent needs before it can be used, above the agent list.
-            div { class: "mt-auto", super::agent_guidance::RailNotice { on_intent } }
+            // What an agent needs before it can be used, above the harness list.
+            div { class: "mt-auto flex flex-col gap-1",
+                if roll_on {
+                    div { class: "px-1 pt-1.5",
+                        button {
+                            r#type: "button",
+                            class: "rail-agent-roster-btn w-full h-7 px-2.5 inline-flex items-center gap-2 rounded-[7px] border border-line2 bg-card text-fg text-[12px] font-medium cursor-pointer hover:border-blue/60 hover:bg-raised",
+                            title: "Open Agent Roster workspace pane",
+                            onclick: move |_| on_intent.call(ChatIntent::Act(crate::model::PageAction::OpenAgentRoster)),
+                            span { class: "text-blue flex", Glyph { name: "users" } }
+                            span { class: "truncate", "Agent Roster" }
+                        }
+                    }
+                }
+                super::agent_guidance::RailNotice { on_intent }
+            }
             div { class: "border-t border-line px-2.5 pt-2.5 pb-0.5 flex flex-col gap-1.5 text-faint text-[11.5px]",
                 for a in registry.read().agents.iter() {
                     div { key: "{a.id.0}", class: "flex items-center gap-2", "data-agent-strip": "{a.id.0}",
@@ -875,7 +1003,7 @@ fn MachineRow(
     row: wire::RecentRow,
     now: i64,
     menu: Signal<Option<String>>,
-    /// "Add to this project" (or "Add to the list"), shown on the row (turn 41).
+    /// "Add to this project" (or "Add to the list"), shown on the row.
     #[props(default)] add: Option<&'static str>,
     /// The open tab's project (its ⋯ menu offers Remove from this project).
     #[props(default)] project: Option<wire::Project>,
@@ -960,7 +1088,7 @@ fn MachineRow(
                             super::chat_actions::CloseX { on_close: move |_| menu.set(None) }
                         }
                         "{row.note.clone().unwrap_or_default()}"
-                        // Live elsewhere, it can still be brought in, to follow it here (turn 43).
+                        // Live elsewhere, it can still be brought in, to follow it here.
                         if let Some(label) = add.filter(|_| row.open_elsewhere) {
                             div { class: "pt-1.5",
                                 AddButton { label, on_click: move |_| { menu.set(None); on_intent.call(bring2.clone()) } }
@@ -988,7 +1116,7 @@ fn SessionRow(
     now: i64,
     menu: Signal<Option<RowMenu>>,
     renaming: Signal<Option<(SessionId, bool)>>,
-    /// "Add to this project", for a chat out of the tab's view (Recent, turn 41).
+    /// "Add to this project", for a chat out of the tab's view (Recent).
     #[props(default)] add: Option<&'static str>,
     /// The open tab's project (its ⋯ menu offers Remove from this project).
     #[props(default)] project: Option<wire::Project>,
@@ -1005,7 +1133,7 @@ fn SessionRow(
     let who = if name_folder { short_folder(&s.folder) } else { agent };
     let down = s.state == SessionState::Closed;
     // Its agents working, its own reply or not; and those that finished while no window
-    // showed it (turn 77), gone by itself once it is shown.
+    // showed it, gone by itself once it is shown.
     let agents = s.agents_working();
     // Its background commands, its sub-agents' included, counted with them.
     let commands = s.commands_working();
@@ -1038,7 +1166,7 @@ fn SessionRow(
     let open_menu = menu().as_ref().map(|m| match m {
         RowMenu::Actions(x) if *x == id => Some({
             let mut v = chat_items(&s, project.as_ref());
-            // The list's own action, in its own group (turn 37).
+            // The list's own action, in its own group.
             v.push(super::chat_actions::MenuItem { label: "Add folder…", key: "", icon: "restore",
                 intent: super::chat_actions::MenuAction::Intent(ChatIntent::AddFolder { project: None }) });
             v
@@ -1171,7 +1299,7 @@ fn RailSubagents(session: wire::SessionEntry, now: i64, on_intent: EventHandler<
     let mut expanded = use_signal(|| false);
     let mut filter = use_signal(String::new);
     let visible: Vec<wire::SubagentEntry> = session.subagents.iter().filter(|c| !c.dismissed).cloned().collect();
-    // Working ones on their own rows; every finished one goes into the fold by itself (turn 77: nothing is
+    // Working ones on their own rows; every finished one goes into the fold by itself (nothing is
     // left for the person to clear; one that finished out of view is counted on the chat's row instead).
     let running: Vec<wire::SubagentEntry> = visible.iter().filter(|c| c.state == "running").cloned().collect();
     let finished: Vec<wire::SubagentEntry> = visible.iter().filter(|c| c.state != "running").cloned().collect();
@@ -1297,7 +1425,7 @@ fn TaskRow(task: wire::TaskEntry, parent: SessionId, now: i64, on_intent: EventH
 }
 
 #[component]
-/// `colour` is the sub-agent's own (turn 33); the dot pulses while it works.
+/// `colour` is the sub-agent's own; the dot pulses while it works.
 fn SubRow(sub: wire::SubagentEntry, parent: SessionId, colour: &'static str, now: i64, on_intent: EventHandler<ChatIntent>) -> Element {
     let running = sub.state == "running";
     let age = crate::clock::parse_rfc3339(&sub.started_at).map(|t| crate::clock::ago(t, now)).unwrap_or_default();
@@ -1335,7 +1463,7 @@ fn SubRow(sub: wire::SubagentEntry, parent: SessionId, colour: &'static str, now
     }
 }
 
-/// "Add to this project" on a row in Recent (turn 41): it brings the conversation into the tab's
+/// "Add to this project" on a row in Recent: it brings the conversation into the tab's
 /// view, shut down, starting nothing.
 #[component]
 fn AddButton(label: &'static str, on_click: EventHandler<()>) -> Element {

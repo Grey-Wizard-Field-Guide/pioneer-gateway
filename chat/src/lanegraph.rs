@@ -1,4 +1,4 @@
-//! One lane graph for the thread's who-did-what and the Git widget's history (turn 36).
+//! One lane graph for the thread's who-did-what and the Git widget's history.
 //!
 //! Nodes come in order, top to bottom; each names the nodes it continues into below it (`parents`,
 //! as git does for a commit). A node's first parent continues its lane; any other parent forks a

@@ -30,7 +30,7 @@
 //!   has never kept, so the site is asked. Only a reload is marked; a new address loads as it is. The bar,
 //!   ← →, Open in a browser tab and the layout keep the address as it was. Our own routes are fetched anew
 //!   by any new frame (they send `no-store`).
-//! - **A sound or a video** (an address whose path ends in one's extension; turn 105) plays in the Editor's
+//! - **A sound or a video** (an address whose path ends in one's extension) plays in the Editor's
 //!   own player in place of a frame (`video::BrowserMedia`), a web address through the Gateway Service's
 //!   `/web-media`, which answers ranges, so it seeks and scrubs even from a server that doesn't.
 //! - **Pane lock**: [`place`] passes a locked Browser pane over (the `usable` it gives
@@ -56,7 +56,7 @@ const KEEP: usize = 50;
 
 /// Bumped when the host answers about a site, so the panes draw again.
 static ANSWERS: GlobalSignal<u32> = Signal::global(|| 0);
-/// Each Browser pane's reloads (turn 84): the page reloaded (its address without the fragment) and how
+/// Each Browser pane's reloads: the page reloaded (its address without the fragment) and how
 /// many times, so the frame is drawn anew with a new mark while the pane shows that page.
 static RELOADS: GlobalSignal<HashMap<String, (String, u32)>> = Signal::global(HashMap::new);
 /// The query parameter that marks one load of a page the browser may keep (see the module).
@@ -208,7 +208,7 @@ fn place(mut ws: Signal<Workspace>, url: String, folder: String, from: Option<St
     let tab = match from.as_deref() {
         Some(p) => pane_tab_mut(&mut w, p),
         None => active_mut(&mut w),
-    };
+    }?;
     let at = from.filter(|p| wsp::find(&tab, p).is_some()).unwrap_or_else(|| tab.focused.clone());
     // Pane lock: a locked Browser pane is never used; the rule goes on past it (the one beside,
     // else a new one to the origin's right).
@@ -219,7 +219,7 @@ fn place(mut ws: Signal<Workspace>, url: String, folder: String, from: Option<St
     match found {
         Some((pid, mut x)) => {
             let cur = x.at.map(|a| a as usize).unwrap_or(x.open.len().saturating_sub(1));
-            // The page it shows, opened again: a reload (turn 84).
+            // The page it shows, opened again: a reload.
             let again = x.open.get(cur).is_some_and(|c| page_of(c) == page_of(&url));
             x.open.truncate((cur + 1).min(x.open.len()));
             if x.open.last() != Some(&url) {
@@ -266,7 +266,7 @@ pub fn open(ws: Signal<Workspace>, call: GitCall, own_tab: Vec<String>, url: Str
         open_tab(&url);
         return;
     }
-    // A sound or a video plays in the Editor's player (turn 105), never in a frame: no frame check.
+    // A sound or a video plays in the Editor's player, never in a frame: no frame check.
     if super::video::browser_media_src(&url).is_some() {
         place(ws, url, String::new(), from);
         return;
@@ -301,7 +301,7 @@ pub fn open(ws: Signal<Workspace>, call: GitCall, own_tab: Vec<String>, url: Str
 /// ← and →: the pane's place in what it opened.
 pub fn step(mut ws: Signal<Workspace>, pane: &str, to: u32) {
     let mut w = ws.write();
-    let tab = pane_tab_mut(&mut w, pane);
+    let Some(tab) = pane_tab_mut(&mut w, pane) else { return };
     if let Some(Some(mut x)) = wsp::widget_of(&tab, pane) {
         if (to as usize) < x.open.len() {
             x.at = Some(to);
@@ -414,7 +414,7 @@ pub fn BrowserBody(props: WidgetProps) -> Element {
                 }
             }
             match cur.clone() {
-                // A sound or a video (turn 105): the Editor's player, which seeks (see `video::browser_media_src`).
+                // A sound or a video: the Editor's player, which seeks (see `video::browser_media_src`).
                 Some(u) if super::video::browser_media_src(&u).is_some() => {
                     let k = format!("{at}-{reloads}-{u}");
                     let src = super::video::browser_media_src(&u).unwrap_or_default();
@@ -430,7 +430,7 @@ pub fn BrowserBody(props: WidgetProps) -> Element {
                     let k = format!("{at}-{reloads}-{u}");
                     // Never strip iframe `sandbox` for remote URLs (even if the remote claims `application/pdf`).
                     let sandbox = if own { None } else { Some(SANDBOX) };
-                    // Reloaded: a web page's own address for this reload, so the site is asked (turn 84).
+                    // Reloaded: a web page's own address for this reload, so the site is asked.
                     let marked = !own && reloads > 0 && reloaded == page_of(&u) && wire::web_domain(&u).is_some();
                     let src = if marked { fresh(&u, &format!("{}{reloads}", STARTED.with(|s| *s))) } else { u.clone() };
                     // Safe-Share: an own file's address carries this window's id, and the Gateway masks

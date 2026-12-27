@@ -124,7 +124,7 @@ pub fn project_absent(id: Option<&str>) -> bool {
 }
 
 /// [`project_absent`] as it is now, read without subscribing: for code that changes the workspace (a write
-/// is never re-run because the window was turned on or off; item 72).
+/// is never re-run because the window was turned on or off).
 pub fn project_absent_now(id: Option<&str>) -> bool {
     if !live() || !*ON.peek() {
         return false;

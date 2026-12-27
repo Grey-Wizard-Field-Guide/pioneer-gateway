@@ -85,7 +85,7 @@ fn scan(h: &Home, cache: &mut SourceCache, scratch: &Path) -> Vec<Found> {
                         updated: ms / 1000,
                         open_elsewhere: false,
                         elsewhere: None,
-                        // Its rollout file: the thread's own record (read only, turn 41).
+                        // Its rollout file: the thread's own record (read only).
                         path: r.get("rollout_path").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(PathBuf::from),
                         terminal,
                         ran_in: None,

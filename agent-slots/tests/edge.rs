@@ -6,6 +6,10 @@
 #[test]
 fn no_agent_crate_depends_on_another_or_on_wire() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../checks/agent_crates.py");
+    if !script.is_file() {
+        // Public exports omit the repo-internal `checks/` directory; skip cleanly there.
+        return;
+    }
     let out = std::process::Command::new("python3").arg(&script).output().expect("python3 runs checks/agent_crates.py");
     let report = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "checks/agent_crates.py:\n{report}{}", String::from_utf8_lossy(&out.stderr));

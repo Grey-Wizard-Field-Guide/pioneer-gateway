@@ -103,7 +103,7 @@ on the chat:
 | Running and idle | Goes in at once, as a new message. |
 | In the middle of a turn | Goes into the running turn as new information, the way **Tell it now** sends a queued message ([Chats](03-chats.md#tell-it-now)). Messages that arrive within half a second go in together. An agent that takes nothing mid-turn gets it when the turn ends. |
 | Shut down, and its project is open in an Editor window | The chat is started, then the message goes in. Several waiting messages go in together. |
-| Shut down, and its project is not open in any Editor window | Waits ("project not open") until you open the project's tab. A chat in no project counts as open while the Everything tab is open. |
+| Shut down, and its project is not open in any Editor window | Waits ("project not open") until you open the project's tab. |
 | Archived | Waits until you restore the chat. |
 | Open in another program (the same conversation running in a terminal or another editor, say) | Waits. The Gateway never opens a conversation another program holds. |
 | Shut down, and it fails to start | Waits ("could not start: …", with the reason). The Gateway tries again later, waiting longer after each failure, from 2 seconds up to 5 minutes. If the agent says the conversation no longer exists, it stops trying; start the chat yourself. |
@@ -162,7 +162,7 @@ mailboxes in `README.md`.
 
 ## Who can mail whom
 
-In Pioneer 0.1.0 every agent with a mailbox can mail every other agent that holds a mailbox: there is no separate
+In Pioneer 0.1.1 every agent with a mailbox can mail every other agent that holds a mailbox: there is no separate
 permission check between chats or projects.
 
 Mail only reaches a chat that the Gateway runs and that holds the target mailbox. A message addressed to a name no

@@ -18,8 +18,6 @@ home folder and runs as your own user, with no administrator rights.
 - If you choose to enable local models for the memory store, the OpenMP runtime library (`libgomp`, provided by
   `libgomp1` on Debian/Ubuntu, `libgomp` on Fedora, or `gcc-libs` on Arch) if your system does not already include it.
 
-macOS is not supported yet.
-
 ## Install Pioneer
 
 Run the release installer in a terminal:
@@ -44,7 +42,7 @@ From then on, these commands are available:
 
 ```
  Pioneer
- 0.1.0 · nothing on this machine yet
+ 0.1.1 · nothing on this machine yet
 
  ▸ Install   Editor, Memory store, Memory builder, or all
    Settings  ports, model services, keys, colours
@@ -132,9 +130,9 @@ To install only the Gateway, without the menu, download its archive for your mac
 file from the release's files. You also need `zstd`. In the folder you saved them to:
 
 ```sh
-sha256sum -c gateway-0.1.0-x86_64.tar.zst.sha256
+sha256sum -c gateway-0.1.1-x86_64.tar.zst.sha256
 mkdir -p ~/.pioneer/bin ~/.config/systemd/user
-tar -I zstd -xf gateway-0.1.0-x86_64.tar.zst -C ~/.pioneer/bin
+tar -I zstd -xf gateway-0.1.1-x86_64.tar.zst -C ~/.pioneer/bin
 cp ~/.pioneer/bin/gateway/systemd/pioneer-gateway.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now pioneer-gateway
@@ -187,7 +185,7 @@ The foot of the list shows each agent and whether it is signed in:
 ![Signed-in agents at the foot of the list](https://pioneer-engine.com/manual/images/02-agents-signed-in.png)
 
 An agent that is not signed in, not installed or too old says so there, in **New chat** and in
-**Settings › Agents**, and can't be picked for a new chat. Hover "not signed in" to see the command to run. See
+**Settings › Harnesses**, and can't be picked for a new chat. Hover "not signed in" to see the command to run. See
 [Troubleshooting](13-troubleshooting.md) for the rest.
 
 ## Open the Editor
@@ -208,16 +206,15 @@ ssh -L 8799:127.0.0.1:8700 <your-server>
 Then open `http://localhost:8700/` (or `http://localhost:8799/`) in your browser. Pioneer checks `Host`, exact
 same-origin `Origin`, `Sec-Fetch-Site`, and strict CSP headers so external websites cannot connect to your Gateway.
 
-> **Security note for Pioneer 0.1.0:** 0.1.0 has no login yet (share only over a private network you trust, like
+> **Security note for Pioneer 0.1.1:** Pioneer has no login (share only over a private network you trust, like
 > Tailscale); OS file protection guards against stray file writes outside your project, not hostile local processes.
-> Unified login and cross-component auth lands in 0.1.1.
 
 The System Health dot in the top bar is green while the Editor is connected to the Gateway. When the Gateway restarts,
 the dot turns red and the page connects again by itself.
 
 ## Your first chat
 
-1. Click **+ New chat** in the top bar, or press `Ctrl N`.
+1. Click **+ New chat** in the left sidebar, or press `Ctrl N`.
 2. Pick a folder. The first time, choose **Browse for a folder…** and find one of your projects.
 3. Pick an agent: **Claude Code**, **Codex**, **Antigravity**, or **OpenCode** (or a custom agent you added).
 
@@ -225,4 +222,4 @@ the dot turns red and the page connects again by itself.
 
 4. Write what you want in the message box and press `Enter`.
 
-[Chats](03-chats.md) explains what happens next.
+Continue to [Getting started](getting-started.md) to set up a project workspace and build your first Persistent Agent, or see [Chats](03-chats.md) for everyday chat controls.

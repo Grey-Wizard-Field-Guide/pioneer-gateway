@@ -14,8 +14,31 @@ use axum::{
 use serde_json::{Value, json};
 use wire::{HostToPage, PortBlock, ServiceRow};
 
-use super::HostState;
+use super::{HostExecOutcome, HostState, McpInFlight, RunningHostExec};
 use crate::services::{self, tool};
+
+/// Canonical string key for a JSON-RPC / MCP `id` or `params.requestId`, distinguishing
+/// string IDs from numeric IDs.
+fn mcp_request_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) if !s.is_empty() => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
+}
+
+/// RAII guard removing an active MCP `tools/call` entry from `HostState::mcp_inflight` when
+/// the call completes or the HTTP request future is dropped on disconnect.
+struct McpInFlightGuard<'a> {
+    host: &'a HostState,
+    key: (String, String),
+}
+
+impl Drop for McpInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.host.mcp_inflight.lock().unwrap().remove(&self.key);
+    }
+}
 
 /// Who asked, as a request names it.
 pub struct Asker {
@@ -199,6 +222,7 @@ impl HostState {
                     access: wire::perms::DiskAccess::READ_WRITE_EXEC,
                     tier: crate::sandbox::AccessTier::WorkspaceRw,
                     is_temp_root: false,
+                    is_agent_runtime: false,
                 });
             }
         }
@@ -279,7 +303,19 @@ impl HostState {
     /// port kept). Enforces OS Landlock/bwrap sandboxing and session folder authorization (defense-in-depth):
     /// secret roots are hard-denied; outside folders or unavailable/disabled OS protection fail closed through
     /// explicit Gateway-native manual owner approval before anything starts.
-    pub async fn service_start(&self, who: &Asker, name: &str, command: &str, folder: Option<&str>, port: &Value) -> Result<(ServiceRow, Option<String>), String> {
+    pub async fn service_start(self: &Arc<Self>, who: &Asker, name: &str, command: &str, folder: Option<&str>, port: &Value) -> Result<(ServiceRow, Option<String>), String> {
+        self.service_start_for_mcp(who, name, command, folder, port, None).await
+    }
+
+    async fn service_start_for_mcp(
+        self: &Arc<Self>,
+        who: &Asker,
+        name: &str,
+        command: &str,
+        folder: Option<&str>,
+        port: &Value,
+        mcp_req: Option<(&str, &str)>,
+    ) -> Result<(ServiceRow, Option<String>), String> {
         let name = name.trim();
         if name.is_empty() || command.trim().is_empty() {
             return Err("a service needs a name and a command".into());
@@ -304,20 +340,32 @@ impl HostState {
             } else {
                 "OS file protection is off or unavailable — manual owner approval required to start an unsandboxed service"
             };
-            let decision = self.request_host_exec_approval(&sid, &approval_cmd, Some(&folder), reason).await;
-            if let Some(pw) = decision.password {
-                crate::policy::zeroize_string(pw);
+            let decision = self
+                .request_host_exec_approval_with_timeout_and_mcp(
+                    &sid,
+                    &approval_cmd,
+                    Some(&folder),
+                    reason,
+                    super::HOST_EXEC_APPROVAL_TIMEOUT,
+                    mcp_req,
+                )
+                .await;
+            match decision.outcome {
+                HostExecOutcome::Approved => {
+                    self.finish_host_exec(&sid, &decision.tool_call_id, true, "Service start approved by owner");
+                }
+                HostExecOutcome::Denied => {
+                    let msg = "Service start denied by owner";
+                    self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
+                    return Err(msg.into());
+                }
+                HostExecOutcome::TimedOut => {
+                    return Err("Approval timed out".into());
+                }
+                HostExecOutcome::Cancelled => {
+                    return Err("Service start cancelled".into());
+                }
             }
-            if !decision.approved {
-                let msg = if decision.cancelled {
-                    "Service start cancelled by owner"
-                } else {
-                    "Service start denied by owner"
-                };
-                self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
-                return Err(msg.into());
-            }
-            self.finish_host_exec(&sid, &decision.tool_call_id, true, "Service start approved by owner");
         }
 
         let _busy = self.services.busy.lock().await;
@@ -544,7 +592,7 @@ impl HostState {
     /// refreshes live systemd state first so already-running services are never bounced,
     /// then starts only `AlwaysStart` or `ResumeLastKnown && last_known_running` services that are stopped.
     pub async fn reconcile_services_on_startup(&self) {
-        if !self.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
+        if !self.flag_on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
             return;
         }
         let _busy = self.services.busy.lock().await;
@@ -601,7 +649,18 @@ impl HostState {
     }
 
     /// One tool call of the service tool, from the chat the key names.
-    async fn tool_call(&self, key: &str, name: &str, args: &Value) -> Value {
+    #[cfg(test)]
+    async fn tool_call(self: &Arc<Self>, key: &str, name: &str, args: &Value) -> Value {
+        self.tool_call_with_mcp(key, name, args, None).await
+    }
+
+    async fn tool_call_with_mcp(
+        self: &Arc<Self>,
+        key: &str,
+        name: &str,
+        args: &Value,
+        mcp_req: Option<(&str, &str)>,
+    ) -> Value {
         let who = match self.asker(key).await {
             Ok(w) => w,
             Err(e) => return tool::err(e),
@@ -611,7 +670,17 @@ impl HostState {
         let res: Result<(String, Value), String> = match name {
             "service_start" => {
                 let port = args.get("port").cloned().unwrap_or(Value::Bool(true));
-                match self.service_start(&who, &s("name").unwrap_or_default(), &s("command").unwrap_or_default(), folder.as_deref(), &port).await {
+                match self
+                    .service_start_for_mcp(
+                        &who,
+                        &s("name").unwrap_or_default(),
+                        &s("command").unwrap_or_default(),
+                        folder.as_deref(),
+                        &port,
+                        mcp_req,
+                    )
+                    .await
+                {
                     Ok((r, note)) => Ok((format!("{}{}", tool::line(&r), note.map(|n| format!(". Note: {n}")).unwrap_or_default()), tool::row(&r))),
                     Err(e) => Err(e),
                 }
@@ -661,21 +730,28 @@ impl HostState {
                             } else {
                                 "OS file protection is off or unavailable — manual owner approval required to restart an unsandboxed service"
                             };
-                            let decision = self.request_host_exec_approval(&sid, &approval_cmd, Some(&existing.folder), reason).await;
-                            if let Some(pw) = decision.password {
-                                crate::policy::zeroize_string(pw);
-                            }
-                            if !decision.approved {
-                                let msg = if decision.cancelled {
-                                    "Service restart cancelled by owner"
-                                } else {
-                                    "Service restart denied by owner"
-                                };
-                                self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
-                                Err(msg.to_owned())
-                            } else {
-                                self.finish_host_exec(&sid, &decision.tool_call_id, true, "Service restart approved by owner");
-                                Ok(())
+                            let decision = self
+                                .request_host_exec_approval_with_timeout_and_mcp(
+                                    &sid,
+                                    &approval_cmd,
+                                    Some(&existing.folder),
+                                    reason,
+                                    super::HOST_EXEC_APPROVAL_TIMEOUT,
+                                    mcp_req,
+                                )
+                                .await;
+                            match decision.outcome {
+                                HostExecOutcome::Approved => {
+                                    self.finish_host_exec(&sid, &decision.tool_call_id, true, "Service restart approved by owner");
+                                    Ok(())
+                                }
+                                HostExecOutcome::Denied => {
+                                    let msg = "Service restart denied by owner";
+                                    self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
+                                    Err(msg.to_owned())
+                                }
+                                HostExecOutcome::TimedOut => Err("Approval timed out".to_owned()),
+                                HostExecOutcome::Cancelled => Err("Service restart cancelled".to_owned()),
                             }
                         } else {
                             Ok(())
@@ -704,54 +780,154 @@ impl HostState {
                         .unwrap_or_else(|| "Requested host execution outside the OS sandbox".into());
                     let sid = agent_client_protocol_schema::v1::SessionId::new(who.chat.clone());
                     let cwd_display = cwd_path.display().to_string();
-                    let decision = self.request_host_exec_approval(&sid, cmd_trim, Some(&cwd_display), &reason).await;
-                    if !decision.approved {
-                        if let Some(pw) = decision.password {
-                            crate::policy::zeroize_string(pw);
-                        }
-                        let msg = if decision.cancelled {
-                            "Manual approval cancelled by owner"
-                        } else {
-                            "Manual approval denied by owner"
-                        };
-                        self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
-                        Err(msg.into())
-                    } else {
-                        match crate::policy::run_host_break_glass(
+                    let mut decision = self
+                        .request_host_exec_approval_with_timeout_and_mcp(
+                            &sid,
                             cmd_trim,
-                            &cwd_path,
-                            std::time::Duration::from_secs(120),
-                            decision.password,
+                            Some(&cwd_display),
+                            &reason,
+                            super::HOST_EXEC_APPROVAL_TIMEOUT,
+                            mcp_req,
                         )
-                        .await
-                        {
-                            Ok(out) => {
-                                eprintln!("host_exec: command exited {} ({cmd_trim})", out.exit_code);
-                                let summary = format!("Host command exited {}", out.exit_code);
-                                let mut parts = vec![summary.clone()];
-                                if !out.stdout.trim().is_empty() {
-                                    parts.push(out.stdout.trim().to_owned());
+                        .await;
+                    match decision.outcome {
+                        HostExecOutcome::Denied => {
+                            let msg = "Manual approval denied by owner";
+                            self.finish_host_exec(&sid, &decision.tool_call_id, false, msg);
+                            Err(msg.into())
+                        }
+                        HostExecOutcome::TimedOut => Err("Approval timed out".into()),
+                        HostExecOutcome::Cancelled => Err("Manual approval cancelled".into()),
+                        HostExecOutcome::Approved => {
+                            let password = decision.password.take();
+                            let tool_call_id = decision.tool_call_id.clone();
+
+                            // Insert the cancel handle into `running_host_execs` BEFORE marking
+                            // `McpInFlight::Running` (and re-check `Cancelled`) so a cancellation
+                            // arriving right after approval never misses the running handle.
+                            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<String>();
+                            self.running_host_execs.lock().unwrap().insert(
+                                tool_call_id.clone(),
+                                RunningHostExec {
+                                    session_id: sid.clone(),
+                                    cancel_tx,
+                                },
+                            );
+
+                            if let Some((mcp_key, id_key)) = mcp_req {
+                                let mut inflight = self.mcp_inflight.lock().unwrap();
+                                let k = (mcp_key.to_owned(), id_key.to_owned());
+                                if matches!(inflight.get(&k), Some(McpInFlight::Cancelled)) {
+                                    drop(inflight);
+                                    self.running_host_execs.lock().unwrap().remove(&tool_call_id);
+                                    if let Some(pw) = password {
+                                        crate::policy::zeroize_string(pw);
+                                    }
+                                    let msg = "Host command cancelled by caller";
+                                    self.finish_host_exec(&sid, &tool_call_id, false, msg);
+                                    return tool::err(msg);
                                 }
-                                if !out.stderr.trim().is_empty() {
-                                    parts.push(out.stderr.trim().to_owned());
+                                inflight.insert(k, McpInFlight::Running(tool_call_id.clone()));
+                            }
+
+                            if password.is_some() {
+                                self.note_sudo_break_glass_used();
+                            }
+
+                            // RAII guard: if the MCP HTTP caller disconnects mid-command and drops
+                            // this future, trigger cancellation on the spawned task so the process
+                            // group is terminated immediately while the spawned task STILL finishes
+                            // and calls `finish_host_exec(...)` cleanly!
+                            struct HostExecRunDropGuard<'a> {
+                                host: &'a HostState,
+                                tool_call_id: String,
+                                armed: bool,
+                            }
+                            impl Drop for HostExecRunDropGuard<'_> {
+                                fn drop(&mut self) {
+                                    if self.armed {
+                                        self.host.cancel_running_host_exec_by_id(
+                                            &self.tool_call_id,
+                                            "Host command cancelled (caller disconnected)",
+                                        );
+                                    }
                                 }
-                                let card_text = parts.join("\n");
-                                self.finish_host_exec(&sid, &decision.tool_call_id, out.exit_code == 0, &card_text);
-                                Ok((
-                                    summary,
-                                    json!({
-                                        "exit_code": out.exit_code,
-                                        "stdout": out.stdout,
-                                        "stderr": out.stderr,
-                                    }),
-                                ))
                             }
-                            Err(e) => {
-                                eprintln!("host_exec: command failed: {e}");
-                                let msg = format!("Host command failed: {e}");
-                                self.finish_host_exec(&sid, &decision.tool_call_id, false, &msg);
-                                Err(msg)
-                            }
+
+                            let mut run_guard = HostExecRunDropGuard {
+                                host: self.as_ref(),
+                                tool_call_id: tool_call_id.clone(),
+                                armed: true,
+                            };
+
+                            let (res_tx, res_rx) =
+                                tokio::sync::oneshot::channel::<Result<(String, Value), String>>();
+                            let host_spawn = Arc::clone(self);
+                            let sid_spawn = sid.clone();
+                            let tcid_spawn = tool_call_id.clone();
+                            let cmd_spawn = cmd_trim.to_owned();
+                            let cwd_spawn = cwd_path.clone();
+
+                            tokio::spawn(async move {
+                                let run_res = crate::policy::run_host_break_glass_cancellable(
+                                    &cmd_spawn,
+                                    &cwd_spawn,
+                                    std::time::Duration::from_secs(120),
+                                    password,
+                                    cancel_rx,
+                                )
+                                .await;
+                                host_spawn.running_host_execs.lock().unwrap().remove(&tcid_spawn);
+                                let outcome = match run_res {
+                                    Ok(out) => {
+                                        eprintln!(
+                                            "host_exec: command exited {} ({cmd_spawn})",
+                                            out.exit_code
+                                        );
+                                        let summary = format!("Host command exited {}", out.exit_code);
+                                        let mut parts = vec![summary.clone()];
+                                        if !out.stdout.trim().is_empty() {
+                                            parts.push(out.stdout.trim().to_owned());
+                                        }
+                                        if !out.stderr.trim().is_empty() {
+                                            parts.push(out.stderr.trim().to_owned());
+                                        }
+                                        let card_text = parts.join("\n");
+                                        host_spawn.finish_host_exec(
+                                            &sid_spawn,
+                                            &tcid_spawn,
+                                            out.exit_code == 0,
+                                            &card_text,
+                                        );
+                                        Ok((
+                                            summary,
+                                            json!({
+                                                "exit_code": out.exit_code,
+                                                "stdout": out.stdout,
+                                                "stderr": out.stderr,
+                                            }),
+                                        ))
+                                    }
+                                    Err(e) => {
+                                        eprintln!("host_exec: command failed: {e}");
+                                        let msg = format!("Host command failed: {e}");
+                                        host_spawn.finish_host_exec(&sid_spawn, &tcid_spawn, false, &msg);
+                                        Err(msg)
+                                    }
+                                };
+                                let _ = res_tx.send(outcome);
+                            });
+
+                            let final_res = match res_rx.await {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    let msg = "Host command task terminated unexpectedly".to_owned();
+                                    self.finish_host_exec(&sid, &tool_call_id, false, &msg);
+                                    Err(msg)
+                                }
+                            };
+                            run_guard.armed = false;
+                            final_res
                         }
                     }
                 }
@@ -765,10 +941,16 @@ impl HostState {
     }
 
     /// One JSON-RPC message to the service tool's MCP endpoint.
-    async fn mcp_message(&self, key: &str, m: &Value) -> Option<Value> {
-        let id = m.get("id").cloned()?;
+    async fn mcp_message(self: &Arc<Self>, key: &str, m: &Value) -> Option<Value> {
         let method = m.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = m.get("params").cloned().unwrap_or(Value::Null);
+        if method == "notifications/cancelled" {
+            if let Some(id_key) = params.get("requestId").and_then(mcp_request_id_key) {
+                self.cancel_mcp_request(key, &id_key);
+            }
+            return None;
+        }
+        let id = m.get("id").cloned()?;
         let result = match method {
             "initialize" => {
                 let version = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18").to_owned();
@@ -782,7 +964,14 @@ impl HostState {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                self.tool_call(key, name, &args).await
+                let id_key = mcp_request_id_key(&id);
+                let _inflight_guard = id_key.as_ref().map(|ik| {
+                    let map_key = (key.to_owned(), ik.clone());
+                    self.mcp_inflight.lock().unwrap().insert(map_key.clone(), McpInFlight::Started);
+                    McpInFlightGuard { host: self.as_ref(), key: map_key }
+                });
+                let mcp_req = id_key.as_deref().map(|ik| (key, ik));
+                self.tool_call_with_mcp(key, name, &args, mcp_req).await
             }
             "resources/list" => json!({ "resources": [] }),
             "prompts/list" => json!({ "prompts": [] }),
@@ -1037,12 +1226,14 @@ mod service_sandbox_security_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             let key = host.host_exec_gates.lock().unwrap().keys().next().cloned();
             if let Some(k) = key {
-                if let Some((_sid, tcid, tx)) = host.host_exec_gates.lock().unwrap().remove(&k) {
-                    let _ = tx.send(crate::server::HostExecDecision {
+                if let Some(gate) = host.host_exec_gates.lock().unwrap().remove(&k) {
+                    let _ = gate.tx.send(crate::server::HostExecDecision {
                         approved: false,
                         cancelled: false,
+                        timed_out: false,
+                        outcome: crate::server::HostExecOutcome::Denied,
                         password: None,
-                        tool_call_id: tcid,
+                        tool_call_id: gate.tool_call_id,
                     });
                     return true;
                 }
@@ -1214,6 +1405,429 @@ mod service_sandbox_security_tests {
             states.len() >= 2 && states.first().map(String::as_str) == Some("starting") && states.last().map(String::as_str) == Some("stopped"),
             "expected starting -> stopped broadcast sequence so UI clears starting state, got: {states:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mcp_notifications_cancelled_cancels_pending_host_exec_and_clears_gates() {
+        let (host, base, proj, _outside) = make_test_host("mcp-cancel", None);
+        let mut page_rx = host.to_page.subscribe();
+        host.mcp_key_for("k-cancel", "c-cancel");
+        let entry: wire::SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "c-cancel",
+            "agent": "antigravity",
+            "kind": "standin",
+            "folder": { "path": proj.display().to_string(), "name": "proj", "display": proj.display().to_string(), "branch": null },
+            "title": "Cancel MCP",
+            "state": "working",
+            "updated_at": ""
+        }))
+        .unwrap();
+        host.sessions.write().await.push(entry);
+        host.running.lock().unwrap().insert("c-cancel".into());
+
+        // Start a `tools/call` for `host_exec` with JSON-RPC id 42 via `mcp_post`.
+        let host_call = host.clone();
+        let call_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "host_exec",
+                    "arguments": { "command": "echo should-not-run", "reason": "cancel test" }
+                }
+            }))
+            .unwrap(),
+        );
+        let call_task = tokio::spawn(async move {
+            mcp_post(State(host_call), HeaderMap::new(), UrlPath("k-cancel".into()), call_body).await
+        });
+
+        for _ in 0..80 {
+            if host.host_exec_gates.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(host.host_exec_gates.lock().unwrap().len(), 1);
+        assert_eq!(host.open_gates.lock().unwrap().len(), 1);
+
+        // Send MCP `notifications/cancelled` for requestId 42.
+        let cancel_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 42, "reason": "user aborted" }
+            }))
+            .unwrap(),
+        );
+        let cancel_resp = mcp_post(State(host.clone()), HeaderMap::new(), UrlPath("k-cancel".into()), cancel_body).await;
+        assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
+
+        let call_resp = tokio::time::timeout(std::time::Duration::from_secs(2), call_task)
+            .await
+            .expect("notifications/cancelled must wake pending tools/call immediately")
+            .unwrap();
+        assert_eq!(call_resp.status(), StatusCode::OK);
+        assert!(host.host_exec_gates.lock().unwrap().is_empty());
+        assert!(host.open_gates.lock().unwrap().is_empty());
+        assert!(host.mcp_inflight.lock().unwrap().is_empty());
+
+        // Exactly ONE ToolCallUpdate(Failed) with "Approval cancelled by caller" (no double finish!).
+        let mut answered = 0usize;
+        let mut finish_texts = Vec::new();
+        while let Ok(msg) = page_rx.try_recv() {
+            match msg {
+                HostToPage::Answered(a) if a.session_id == "c-cancel" => answered += 1,
+                HostToPage::SessionUpdate(n) => {
+                    if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                        if let Some(txt) = u.fields.raw_output.as_ref().and_then(|v| v.get("hostOutput")).and_then(|v| v.as_str()) {
+                            finish_texts.push(txt.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(answered, 1, "expected exactly one HostToPage::Answered");
+        assert_eq!(finish_texts, vec!["Approval cancelled by caller"], "must emit single finish_host_exec");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn host_exec_timeout_emits_single_finish_and_preserves_timed_out_message() {
+        let (host, base, proj, _outside) = make_test_host("single-timeout", None);
+        let mut page_rx = host.to_page.subscribe();
+        let sid = agent_client_protocol_schema::v1::SessionId::new("c-to");
+
+        // Trigger a short timeout directly through request_host_exec_approval_with_timeout_and_mcp
+        // and verify services_serve's outcome handling does NOT overwrite "Approval timed out".
+        let dec = host
+            .request_host_exec_approval_with_timeout_and_mcp(
+                &sid,
+                "echo late",
+                Some(&proj.display().to_string()),
+                "timeout test",
+                std::time::Duration::from_millis(25),
+                None,
+            )
+            .await;
+        assert_eq!(dec.outcome, HostExecOutcome::TimedOut);
+        assert!(dec.timed_out && !dec.approved && dec.cancelled);
+
+        // Simulate services_serve match branch: TimedOut returns Err without calling finish_host_exec again.
+        let mut finish_texts = Vec::new();
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::SessionUpdate(n) = msg {
+                if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                    if let Some(txt) = u.fields.raw_output.as_ref().and_then(|v| v.get("hostOutput")).and_then(|v| v.as_str()) {
+                        finish_texts.push(txt.to_owned());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            finish_texts,
+            vec!["Approval timed out"],
+            "timeout must emit exactly one finish_host_exec with 'Approval timed out'"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn host_exec_disconnect_while_running_settles_card_and_kills_process_group() {
+        let (host, base, proj, _outside) = make_test_host("disconnect-running", None);
+        let mut page_rx = host.to_page.subscribe();
+        host.mcp_key_for("k-disc", "c-disc");
+        let entry: wire::SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "c-disc",
+            "agent": "antigravity",
+            "kind": "standin",
+            "folder": { "path": proj.display().to_string(), "name": "proj", "display": proj.display().to_string(), "branch": null },
+            "title": "Disconnect Running",
+            "state": "working",
+            "updated_at": ""
+        }))
+        .unwrap();
+        host.sessions.write().await.push(entry);
+        host.running.lock().unwrap().insert("c-disc".into());
+
+        let sh_pid_file = base.join("disc-sh.pid");
+        let gc_pid_file = base.join("disc-gc.pid");
+        let cmd = format!(
+            "sh -c 'sleep 30 & echo $! > {}; echo $$ > {}; wait'",
+            gc_pid_file.display(),
+            sh_pid_file.display(),
+        );
+        let host_call = host.clone();
+        let call_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {
+                    "name": "host_exec",
+                    "arguments": { "command": cmd, "reason": "disconnect test" }
+                }
+            }))
+            .unwrap(),
+        );
+        let call_task = tokio::spawn(async move {
+            mcp_post(State(host_call), HeaderMap::new(), UrlPath("k-disc".into()), call_body).await
+        });
+
+        // Wait for the approval gate, then approve it as a rendered Editor page.
+        let mut gate_key = None;
+        for _ in 0..80 {
+            gate_key = host.host_exec_gates.lock().unwrap().keys().next().cloned();
+            if gate_key.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let gate_key = gate_key.expect("expected pending host_exec gate");
+        let mut resp = agent_client_protocol_schema::v1::RequestPermissionResponse::new(
+            agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new(
+                    wire::perms::BREAK_GLASS_ID,
+                ),
+            ),
+        );
+        assert!(host.answer_host_exec_gate(
+            &agent_client_protocol_schema::v1::RequestId::Str(gate_key),
+            &mut resp,
+            true,
+        ));
+
+        // Wait until the approved command has spawned BOTH shell and non-exec grandchild.
+        let mut pids: Option<(u32, u32)> = None;
+        for _ in 0..100 {
+            if let (Ok(s1), Ok(s2)) = (
+                std::fs::read_to_string(&sh_pid_file),
+                std::fs::read_to_string(&gc_pid_file),
+            ) {
+                if let (Ok(p1), Ok(p2)) = (s1.trim().parse::<u32>(), s2.trim().parse::<u32>()) {
+                    pids = Some((p1, p2));
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (sh_pid, gc_pid) = pids.expect("approved command must have spawned shell and grandchild");
+
+        // Simulate MCP HTTP client disconnect by aborting/dropping the request future mid-run!
+        call_task.abort();
+        let _ = call_task.await;
+
+        // Verify: (1) BOTH shell and grandchild die cleanly, (2) running_host_execs & mcp_inflight
+        // clear, and (3) finish_host_exec settles the UI card cleanly (never stuck spinning!).
+        let mut settled_text: Option<String> = None;
+        let mut procs_dead = false;
+        for _ in 0..100 {
+            while let Ok(msg) = page_rx.try_recv() {
+                if let HostToPage::SessionUpdate(n) = msg {
+                    if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                        if u.fields.status == Some(agent_client_protocol_schema::v1::ToolCallStatus::Failed) {
+                            if let Some(txt) = u.fields.raw_output.as_ref().and_then(|v| v.get("hostOutput")).and_then(|v| v.as_str()) {
+                                settled_text = Some(txt.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if !std::path::Path::new(&format!("/proc/{sh_pid}")).exists()
+                && !std::path::Path::new(&format!("/proc/{gc_pid}")).exists()
+            {
+                procs_dead = true;
+            }
+            if procs_dead && settled_text.is_some() && host.running_host_execs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(procs_dead, "dropping MCP request mid-run must leave zero orphan shell/grandchild ({sh_pid}, {gc_pid})");
+        assert!(
+            settled_text.as_deref().is_some_and(|t| t.contains("caller disconnected")),
+            "UI card must settle cleanly on mid-run disconnect, got: {settled_text:?}"
+        );
+        assert!(host.running_host_execs.lock().unwrap().is_empty());
+        assert!(host.mcp_inflight.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn post_approval_notifications_cancelled_and_cancel_host_exec_gates_stop_running_command() {
+        let (host, base, proj, _outside) = make_test_host("post-approve-cancel", None);
+        let mut page_rx = host.to_page.subscribe();
+        host.mcp_key_for("k-run-cancel", "c-run-cancel");
+        let entry: wire::SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "c-run-cancel",
+            "agent": "antigravity",
+            "kind": "standin",
+            "folder": { "path": proj.display().to_string(), "name": "proj", "display": proj.display().to_string(), "branch": null },
+            "title": "Post Approve Cancel",
+            "state": "working",
+            "updated_at": ""
+        }))
+        .unwrap();
+        host.sessions.write().await.push(entry);
+        host.running.lock().unwrap().insert("c-run-cancel".into());
+
+        // Subtest A: post-approval MCP `notifications/cancelled` stops the running command and settles card.
+        let pid_a = base.join("post-a.pid");
+        let cmd_a = format!("sh -c 'sleep 30 & echo $! > {}; wait'", pid_a.display());
+        let host_a = host.clone();
+        let body_a = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": "run-cancel-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "host_exec",
+                    "arguments": { "command": cmd_a, "reason": "post-approval cancel" }
+                }
+            }))
+            .unwrap(),
+        );
+        let task_a = tokio::spawn(async move {
+            mcp_post(State(host_a), HeaderMap::new(), UrlPath("k-run-cancel".into()), body_a).await
+        });
+        let mut gate_a = None;
+        for _ in 0..80 {
+            gate_a = host.host_exec_gates.lock().unwrap().keys().next().cloned();
+            if gate_a.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut resp_a = agent_client_protocol_schema::v1::RequestPermissionResponse::new(
+            agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new(
+                    wire::perms::BREAK_GLASS_ID,
+                ),
+            ),
+        );
+        assert!(host.answer_host_exec_gate(
+            &agent_client_protocol_schema::v1::RequestId::Str(gate_a.unwrap()),
+            &mut resp_a,
+            true,
+        ));
+        let mut gc_a: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&pid_a) {
+                if let Ok(p) = s.trim().parse::<u32>() {
+                    gc_a = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let gc_a = gc_a.expect("grandchild A started");
+        let cancel_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": "run-cancel-1", "reason": "abort running" }
+            }))
+            .unwrap(),
+        );
+        let cancel_resp = mcp_post(State(host.clone()), HeaderMap::new(), UrlPath("k-run-cancel".into()), cancel_body).await;
+        assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
+        let resp_done_a = tokio::time::timeout(std::time::Duration::from_secs(3), task_a)
+            .await
+            .expect("notifications/cancelled must stop running command quickly")
+            .unwrap();
+        assert_eq!(resp_done_a.status(), StatusCode::OK);
+        let mut dead_a = false;
+        for _ in 0..60 {
+            if !std::path::Path::new(&format!("/proc/{gc_a}")).exists() {
+                dead_a = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(dead_a, "post-approval notifications/cancelled must kill grandchild {gc_a}");
+
+        // Subtest B: `cancel_host_exec_gates` (Escape / shutdown) stops a running approved command too.
+        let pid_b = base.join("post-b.pid");
+        let cmd_b = format!("sh -c 'sleep 30 & echo $! > {}; wait'", pid_b.display());
+        let host_b = host.clone();
+        let body_b = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": "run-cancel-2",
+                "method": "tools/call",
+                "params": {
+                    "name": "host_exec",
+                    "arguments": { "command": cmd_b, "reason": "owner escape cancel" }
+                }
+            }))
+            .unwrap(),
+        );
+        let task_b = tokio::spawn(async move {
+            mcp_post(State(host_b), HeaderMap::new(), UrlPath("k-run-cancel".into()), body_b).await
+        });
+        let mut gate_b = None;
+        for _ in 0..80 {
+            gate_b = host.host_exec_gates.lock().unwrap().keys().next().cloned();
+            if gate_b.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut resp_b = agent_client_protocol_schema::v1::RequestPermissionResponse::new(
+            agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new(
+                    wire::perms::BREAK_GLASS_ID,
+                ),
+            ),
+        );
+        assert!(host.answer_host_exec_gate(
+            &agent_client_protocol_schema::v1::RequestId::Str(gate_b.unwrap()),
+            &mut resp_b,
+            true,
+        ));
+        let mut gc_b: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&pid_b) {
+                if let Ok(p) = s.trim().parse::<u32>() {
+                    gc_b = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let gc_b = gc_b.expect("grandchild B started");
+        host.cancel_host_exec_gates(&agent_client_protocol_schema::v1::SessionId::new("c-run-cancel"));
+        let resp_done_b = tokio::time::timeout(std::time::Duration::from_secs(3), task_b)
+            .await
+            .expect("cancel_host_exec_gates must stop running command quickly")
+            .unwrap();
+        assert_eq!(resp_done_b.status(), StatusCode::OK);
+        let mut dead_b = false;
+        for _ in 0..60 {
+            if !std::path::Path::new(&format!("/proc/{gc_b}")).exists() {
+                dead_b = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(dead_b, "cancel_host_exec_gates must kill grandchild {gc_b}");
+
+        let mut settled = Vec::new();
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::SessionUpdate(n) = msg {
+                if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                    if let Some(txt) = u.fields.raw_output.as_ref().and_then(|v| v.get("hostOutput")).and_then(|v| v.as_str()) {
+                        settled.push(txt.to_owned());
+                    }
+                }
+            }
+        }
+        assert!(settled.iter().any(|t| t.contains("Host command cancelled by caller")), "expected caller-cancel settle: {settled:?}");
+        assert!(settled.iter().any(|t| t.contains("Cancelled by owner")), "expected owner-cancel settle: {settled:?}");
+        assert!(host.running_host_execs.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

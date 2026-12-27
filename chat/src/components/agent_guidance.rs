@@ -1,12 +1,12 @@
 //! Agent guidance, behind the development flag `agent-guidance`: every part here is
 //! reached only from a place that asks `crate::agents::on(AGENT_GUIDANCE)` first, so with the flag off none of it shows.
 //!
-//! Pioneer does not install or update agents ("offer a link to the agent to download and install
-//! themselves"; "it should make it clear to the user what they need to do. both on the main page and in the settings").
-//! Per agent: on this machine or not (if not, its maker's download link and "install it yourself"), signed in or not (if
-//! not, its own sign-in command), a "Check agent harness" button that finds them again, and its terms. An agent's terms
-//! show in Settings › Agents only, never in New chat ("I don't mind it in the settings, so why are
-//! you injecting it in a new chat? … It's … user friction"): picking an agent in New chat starts it at once.
+//! Pioneer does not install or update agents itself; instead it links users to each maker's
+//! download page and explains clearly what action is needed both on the main page and in Settings.
+//! Per agent: on this machine or not (if not, its maker's download link and install instructions), signed in or not (if
+//! not, its own sign-in command), a "Check harnesses" button that finds them again, and its terms. An agent's terms
+//! show in Settings › Harnesses only, never in New chat, to avoid adding friction when starting a chat:
+//! picking an agent in New chat starts it at once.
 //! Everything is read from the agent's entry (its availability, its sign-in, its agents.toml links in `guide`): no
 //! agent is named here.
 
@@ -66,8 +66,8 @@ fn Out(href: String, label: String, #[props(default)] class: String) -> Element 
     }
 }
 
-/// "Check agent harness": find the agents and their sign-in again. Says "Checking…" until the registry the Gateway
-/// sends back counts one more check, then "Checked" beside it.
+/// "Check harnesses": find the harnesses and their sign-in again. Says "Checking…" until the registry the Gateway
+/// sends back counts one more check, then "checked" beside it.
 #[component]
 pub fn CheckAgentsButton(on_intent: EventHandler<ChatIntent>, #[props(default)] small: bool) -> Element {
     let agents = use_context::<crate::agents::AgentsCtx>();
@@ -82,12 +82,12 @@ pub fn CheckAgentsButton(on_intent: EventHandler<ChatIntent>, #[props(default)] 
                 "data-checking": if checking { "yes" } else { "no" },
                 "data-checked": "{checked}",
                 disabled: checking,
-                title: "Look for each agent on this machine and its sign-in again",
+                title: "Look for each harness on this machine and its sign-in again",
                 onclick: move |_| {
                     asked_at.set(Some(checked));
                     on_intent.call(ChatIntent::CheckAgents);
                 },
-                if checking { "Checking…" } else { "Check agents" }
+                if checking { "Checking…" } else { "Check harnesses" }
             }
             if done {
                 span { class: "check-agents-done text-faint text-[11.5px]", "checked" }
@@ -96,7 +96,7 @@ pub fn CheckAgentsButton(on_intent: EventHandler<ChatIntent>, #[props(default)] 
     }
 }
 
-/// Settings › Agents, under an agent's row: shown only when the agent needs action (install, update, sign-in).
+/// Settings › Harnesses, under a harness's row: shown only when the harness needs action (install, update, sign-in).
 #[component]
 pub fn AgentGuideRow(agent: AgentEntry) -> Element {
     let n = name(&agent);
@@ -114,31 +114,31 @@ pub fn AgentGuideRow(agent: AgentEntry) -> Element {
             "data-agent": "{agent.id.0}", "data-need": "{state}",
             match need {
                 Need::Get { download } => rsx! {
-                    div { class: "agent-guide-what text-yellow",
-                        "Not found on this machine. Pioneer doesn't install agents: get {n} from its maker and install it yourself, then press Check agents."
+                    div { class: "agent-guide-what text-yellow min-w-0 break-words",
+                        "Not found on this machine. Pioneer doesn't install harnesses: get {n} from its maker and install it yourself, then press Check harnesses."
                     }
                     if let Some(d) = download {
-                        div { class: "text-fg-dim", "Get it: " Out { href: d.clone(), label: d } }
+                        div { class: "text-fg-dim min-w-0 break-words", "Get it: " Out { href: d.clone(), label: d } }
                     }
                 },
                 Need::Update { has, needs, download } => rsx! {
-                    div { class: "agent-guide-what text-yellow",
+                    div { class: "agent-guide-what text-yellow min-w-0 break-words",
                         if has.is_empty() { "Found, but its version couldn't be read; " } else { "Found {n} {has}, older than Pioneer supports; " }
-                        "it needs {needs} or newer. Update it yourself, then press Check agents."
+                        "it needs {needs} or newer. Update it yourself, then press Check harnesses."
                     }
                     if let Some(d) = download {
-                        div { class: "text-fg-dim", "From its maker: " Out { href: d.clone(), label: d } }
+                        div { class: "text-fg-dim min-w-0 break-words", "From its maker: " Out { href: d.clone(), label: d } }
                     }
                 },
                 Need::SignIn { how } => rsx! {
-                    div { class: "agent-guide-what text-yellow",
+                    div { class: "agent-guide-what text-yellow min-w-0 break-words",
                         "Sign in once in a terminal: "
-                        code { class: "agent-guide-cmd font-mono text-fg bg-card px-1 rounded select-all", "{how}" }
-                        " then press Check agents."
+                        code { class: "agent-guide-cmd font-mono text-fg bg-card px-1 rounded select-all break-all", "{how}" }
+                        " then press Check harnesses."
                     }
                 },
                 Need::Other { reason } => rsx! {
-                    div { class: "agent-guide-what text-yellow", "{reason}" }
+                    div { class: "agent-guide-what text-yellow min-w-0 break-words", "{reason}" }
                 },
             }
         }
@@ -191,8 +191,8 @@ pub fn RailNotice(on_intent: EventHandler<ChatIntent>) -> Element {
             div { class: "flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 whitespace-nowrap",
                 CheckAgentsButton { on_intent, small: true }
                 button { class: "agent-notice-settings text-blue text-[11.5px] cursor-pointer hover:underline whitespace-nowrap",
-                    onclick: move |_| on_intent.call(ChatIntent::OpenSettings { section: Some(crate::model::Section::Agents), folder: None }),
-                    "Settings › Agents"
+                    onclick: move |_| on_intent.call(ChatIntent::OpenSettings { section: Some(crate::model::Section::Harnesses), folder: None }),
+                    "Settings › Harnesses"
                 }
             }
         }

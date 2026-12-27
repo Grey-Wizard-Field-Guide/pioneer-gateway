@@ -1,4 +1,4 @@
-//! Widgets in panes (turn 35): the Git widget (history graph, status, diffs; read-only) and the
+//! Widgets in panes: the Git widget (history graph, status, diffs; read-only) and the
 //! Code widget (file tree, tabs, the Dioxus team's code editor, find, go to line, save, and the
 //! on-disk prompt; Markdown formatted and pictures fitted). Both are bound to one folder and ask the host through `host/git`.
 
@@ -27,7 +27,7 @@ pub async fn ask<T: DeserializeOwned>(call: &GitCall, r: GitRequest) -> Result<T
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-/// Ask, giving up after `ms` (turn 45): a lost answer ends in a plain error, never a view stuck on
+/// Ask, giving up after `ms`: a lost answer ends in a plain error, never a view stuck on
 /// "reading…".
 pub async fn ask_within<T: DeserializeOwned>(call: &GitCall, r: GitRequest, ms: i32) -> Result<T, String> {
     use futures::future::{Either, select};
@@ -40,7 +40,7 @@ pub async fn ask_within<T: DeserializeOwned>(call: &GitCall, r: GitRequest, ms: 
 }
 
 thread_local! {
-    /// Each folder's last Git status and history (turn 45): a view that is drawn again (a split, a
+    /// Each folder's last Git status and history: a view that is drawn again (a split, a
     /// move) shows them at once while it asks again.
     static GIT_LAST: std::cell::RefCell<std::collections::HashMap<String, (Option<GitStatus>, Option<GitLog>)>> = Default::default();
 }
@@ -242,7 +242,7 @@ pub(crate) fn GitWidget(pane: String, folder: String, #[props(default)] mode: Op
     let commits = lg.as_ref().map(|l| l.commits.clone()).unwrap_or_default();
     let head = lg.as_ref().and_then(|l| l.head.clone());
     let (graph, lanes_n) = git_graph(&commits, head.as_deref());
-    // Folds (turn 36, the lane graph's rule): a run of more than 8 commits alone on one lane, with
+    // Folds (the lane graph's rule): a run of more than 8 commits alone on one lane, with
     // no ref and no merge, keeps its first 3 and folds the rest to one line until opened.
     let folds = git_folds(&commits, &graph, head.as_deref());
     let mode = heat_mode();
@@ -690,14 +690,14 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
     let jump = try_use_context::<CodeJump>();
     let folder = widget.folder.clone();
     let open = widget.open.clone();
-    // The folders it shows (turn 48): its one folder, or every folder of the tab's project, each a
+    // The folders it shows: its one folder, or every folder of the tab's project, each a
     // root of the tree named by its folder's name. Paths in a project view start with that name.
     let multi = folder == wire::PROJECT_FOLDERS;
     let roots_now: Vec<(String, String)> = if multi {
         let pctx = try_use_context::<super::PaneCtx>();
         let folders = pctx.map(|c| {
             let w = c.ws.read();
-            super::workspace_view::project_of(&w, super::workspace_view::pane_tab(&w, &pane)).map(|p| p.folders.clone()).unwrap_or_default()
+            super::workspace_view::pane_tab(&w, &pane).and_then(|t| super::workspace_view::project_of(&w, t)).map(|p| p.folders.clone()).unwrap_or_default()
         }).unwrap_or_default();
         root_keys(&folders)
     } else {
@@ -750,7 +750,7 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
         }
         last_open.set(open.clone());
     }
-    // The tree and the git colours, again every few seconds (each root its own, turn 48); a root
+    // The tree and the git colours, again every few seconds (each root its own); a root
     // added to the project or taken off it shows at the next look.
     {
         let call = call.clone();
@@ -1019,7 +1019,7 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
     };
     let save = {
         let call = call.clone();
-        let folder = folder.clone();
+        let _folder = folder.clone();
         move || {
             let Some(p) = active.peek().clone() else { return };
             let Some(text) = bufs.peek().get(&p).map(|b| b.text.clone()) else { return };
@@ -1046,7 +1046,7 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
     };
     let reload = {
         let call = call.clone();
-        let folder = folder.clone();
+        let _folder = folder.clone();
         move || {
             let Some(p) = active.peek().clone() else { return };
             let call = call.clone();
@@ -1066,7 +1066,7 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
     };
     let keep_mine = {
         let call = call.clone();
-        let folder = folder.clone();
+        let _folder = folder.clone();
         move || {
             let Some(p) = active.peek().clone() else { return };
             let call = call.clone();
@@ -1830,7 +1830,7 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
                                 span { class: "code-caret", "Ln {ln}, Col {col}" }
                                 span { "{language_name(&p)}" }
                                 if ss_on {
-                                    span { class: "code-ss-readonly text-purple", "read only while Safe-Share is on in this window" }
+                                    span { class: "code-ss-readonly text-purple", "read only while Privacy mode is on in this window" }
                                 }
                                 span { class: "ml-auto" }
                                 span { class: "hidden @[700px]:inline whitespace-nowrap", span { class: "kbd", "Ctrl F" } " find" }
@@ -1852,7 +1852,7 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
     }
 }
 
-/// The picture view's zoom limits (turn 67): 5% to 1600%.
+/// The picture view's zoom limits: 5% to 1600%.
 const ZOOM_MIN: f64 = 0.05;
 const ZOOM_MAX: f64 = 16.0;
 
@@ -1889,7 +1889,7 @@ pub(crate) fn ImageView(
     #[props(default)] on_close: Option<EventHandler<()>>,
     #[props(default)] on_code: Option<EventHandler<()>>,
     #[props(default)] code_off: Option<String>,
-    // Over a chat: the chat's shown name, for the bar's "Viewing a picture from …" (turn 97).
+    // Over a chat: the chat's shown name, for the bar's "Viewing a picture from …".
     #[props(default)] chat: String,
     children: Element,
 ) -> Element {
@@ -2258,7 +2258,7 @@ fn level_rows(lv: &HashMap<String, Vec<wire::PathEntry>>, ex: &BTreeSet<String>,
     }
 }
 
-/// A project's folders as the roots of one tree (turn 48): (its name in the tree, its path). A name
+/// A project's folders as the roots of one tree: (its name in the tree, its path). A name
 /// taken by an earlier folder gets " 2", " 3", …
 pub fn root_keys(folders: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -2335,7 +2335,7 @@ mod root_tests {
     }
 }
 
-/// The history as the lane graph (turn 36): commits are nodes, merges hollow. Colours: blue for
+/// The history as the lane graph: commits are nodes, merges hollow. Colours: blue for
 /// HEAD's first-parent line, then violet, teal, pink and ice in the order branches first appear,
 /// kept along each first-parent chain.
 pub fn git_graph(commits: &[wire::GitCommit], head: Option<&str>) -> (Vec<crate::lanegraph::GraphRow>, usize) {

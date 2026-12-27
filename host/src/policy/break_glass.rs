@@ -30,10 +30,48 @@ fn zeroize_bytes(buf: &mut Vec<u8>) {
     buf.clear();
 }
 
+/// Zeroize a mutable `String`'s buffer in place using volatile writes and clear its length.
+pub fn zeroize_string_in_place(s: &mut String) {
+    // SAFETY: `zeroize_bytes` overwrites every byte with 0 and clears the Vec to len 0,
+    // which is always valid UTF-8.
+    let bytes = unsafe { s.as_mut_vec() };
+    zeroize_bytes(bytes);
+}
+
 /// Zeroize an owned secret `String`'s heap buffer in memory using volatile writes before dropping.
-pub fn zeroize_string(s: String) {
-    let mut bytes = s.into_bytes();
-    zeroize_bytes(&mut bytes);
+pub fn zeroize_string(mut s: String) {
+    zeroize_string_in_place(&mut s);
+}
+
+/// RAII wrapper around an optional heap secret `String` that always zeroizes on drop,
+/// ensuring early returns, `continue` branches, and async cancellations never leave plaintext secrets behind.
+#[derive(Default)]
+pub struct ZeroizingSecret(Option<String>);
+
+impl ZeroizingSecret {
+    pub fn new(secret: Option<String>) -> Self {
+        Self(secret)
+    }
+
+    pub fn take(&mut self) -> Option<String> {
+        self.0.take()
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            zeroize_string(s);
+        }
+    }
+}
+
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
 }
 
 /// Move (never clone) any one-time host elevation secret out of a permission response's `_meta`.
@@ -114,6 +152,69 @@ pub fn inject_sudo_stdin_flag(command: &str) -> String {
     out
 }
 
+/// Return `true` when `command` invokes `sudo` as a command (respecting shell quotes and separators).
+pub fn command_invokes_sudo(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut at_cmd_start = true;
+    let (mut sq, mut dq) = (false, false);
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == '\\' && !sq && i + 1 < bytes.len() {
+            i += 2;
+            at_cmd_start = false;
+            continue;
+        }
+        if c == '\'' && !dq {
+            sq = !sq;
+            at_cmd_start = false;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !sq {
+            dq = !dq;
+            at_cmd_start = false;
+            i += 1;
+            continue;
+        }
+        if !sq && !dq {
+            if matches!(c, ';' | '\n' | '|' | '&' | '(' | '`') {
+                at_cmd_start = true;
+                i += 1;
+                continue;
+            }
+            if at_cmd_start && c.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if at_cmd_start {
+                // Scan the current word token (skip leading `VAR=val` env assignments).
+                let start = i;
+                while i < bytes.len() {
+                    let ch = bytes[i] as char;
+                    if ch.is_ascii_whitespace() || matches!(ch, ';' | '\n' | '|' | '&' | ')' | '`' | '\'' | '"') {
+                        break;
+                    }
+                    i += 1;
+                }
+                let tok = &command[start..i];
+                let base = tok.rsplit('/').next().unwrap_or(tok);
+                if base == "sudo" {
+                    return true;
+                }
+                // Keep `at_cmd_start = true` if this token was a leading `KEY=VAL` assignment.
+                let is_env_assign = tok.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+                at_cmd_start = is_env_assign;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Scrub an exact secret string (len >= 4) from command stdout/stderr so a password
 /// accidentally echoed by a command or error message can never leak back to logs or agent output.
 pub fn scrub_secret_from_text(text: &str, secret: &str) -> String {
@@ -123,24 +224,265 @@ pub fn scrub_secret_from_text(text: &str, secret: &str) -> String {
     text.replace(secret, "[REDACTED]")
 }
 
-/// Run a single owner-approved privileged command on the host with a hard timeout.
-/// MUST ONLY be called after an explicit owner click on a `BREAK_GLASS_ID` card from a rendered page.
-///
-/// Security contract:
-/// Best-effort invalidation of any cached `sudo` timestamp so credentials do not linger
-/// after a single approved break-glass command finishes.
-async fn invalidate_sudo_timestamp_with(sudo_bin: &str, cwd: &Path) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(sudo_bin)
-            .arg("-k")
+#[cfg(unix)]
+fn kill_process_group(pgid: u32, sig: i32) -> Result<(), std::io::Error> {
+    let pgid_i32 = i32::try_from(pgid).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pgid overflow"))?;
+    if pgid_i32 <= 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid pgid"));
+    }
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::kill(-pgid_i32, sig) };
+    #[cfg(not(target_os = "linux"))]
+    let rc = {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(-pgid_i32, sig) }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn process_group_exists(pgid: u32) -> bool {
+    match kill_process_group(pgid, 0) {
+        Ok(()) => true,
+        Err(e) => {
+            // ESRCH (errno 3 on POSIX/Linux) means no processes remain in the group.
+            // EPERM means a process in the group (e.g. root-owned under sudo) still exists.
+            #[cfg(target_os = "linux")]
+            let esrch = libc::ESRCH;
+            #[cfg(not(target_os = "linux"))]
+            let esrch = 3;
+            e.raw_os_error() != Some(esrch)
+        }
+    }
+}
+
+#[cfg(unix)]
+const SIGTERM_NUM: i32 = 15;
+#[cfg(unix)]
+const SIGKILL_NUM: i32 = 9;
+
+#[cfg(unix)]
+async fn sudo_kill_process_group_async(sudo_bin: &str, cwd: &Path, pgid: u32, sig_flag: &str) -> bool {
+    let mut cmd = tokio::process::Command::new(sudo_bin);
+    cmd.args(["-n", "kill", sig_flag, "--", &format!("-{pgid}")])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), cmd.status()).await,
+        Ok(Ok(st)) if st.success()
+    )
+}
+
+#[cfg(unix)]
+fn sudo_kill_process_group_sync(sudo_bin: &str, cwd: &Path, pgid: u32, sig_flag: &str) -> bool {
+    matches!(
+        std::process::Command::new(sudo_bin)
+            .args(["-n", "kill", sig_flag, "--", &format!("-{pgid}")])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status(),
+        Ok(st) if st.success()
     )
-    .await;
+}
+
+/// Signal the entire process group (`-pgid`) with `SIGTERM`, wait a brief grace period (~200 ms),
+/// then send `SIGKILL`. Reaps `child` before checking `process_group_exists(pgid)` so a killed
+/// zombie group leader on Linux never falsely looks alive. Runs best-effort `sudo -n kill`
+/// (before `sudo -k`) only when `did_sudo_auth` is true or live processes remain in the group
+/// after unprivileged `SIGKILL` and reap (covering passwordless sudo harmlessly since `-n` never
+/// prompts). Returns `true` when the group is confirmed gone or a sudo kill succeeded.
+async fn terminate_process_group_async(
+    pgid: u32,
+    mut child: Option<&mut tokio::process::Child>,
+    sudo_bin: &str,
+    cwd: &Path,
+    did_sudo_auth: bool,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = kill_process_group(pgid, SIGTERM_NUM);
+        let mut sudo_kill_ok = false;
+        if did_sudo_auth && sudo_kill_process_group_async(sudo_bin, cwd, pgid, "-TERM").await {
+            sudo_kill_ok = true;
+        }
+        // Brief grace period (~200 ms) so well-behaved tools can flush/exit before SIGKILL;
+        // reaping `child` avoids keeping a zombie group leader alive for `kill(-pgid, 0)`.
+        let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        if let Some(c) = child.as_deref_mut() {
+            let _ = tokio::time::timeout_at(grace_deadline, c.wait()).await;
+        }
+        while tokio::time::Instant::now() < grace_deadline {
+            if !process_group_exists(pgid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !process_group_exists(pgid) {
+            return true;
+        }
+
+        let _ = kill_process_group(pgid, SIGKILL_NUM);
+        if let Some(c) = child.as_deref_mut() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), c.wait()).await;
+        }
+        for _ in 0..5 {
+            if !process_group_exists(pgid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // If any live process still remains in the group after unprivileged SIGKILL + reap
+        // (e.g. root-owned grandchild via sudo or passwordless sudo), attempt non-interactive
+        // `sudo -n kill` before giving up.
+        if did_sudo_auth || process_group_exists(pgid) {
+            if !did_sudo_auth && sudo_kill_process_group_async(sudo_bin, cwd, pgid, "-TERM").await {
+                sudo_kill_ok = true;
+            }
+            if sudo_kill_process_group_async(sudo_bin, cwd, pgid, "-KILL").await {
+                sudo_kill_ok = true;
+            }
+            if let Some(c) = child.as_deref_mut() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), c.wait()).await;
+            }
+            for _ in 0..5 {
+                if !process_group_exists(pgid) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        sudo_kill_ok || !process_group_exists(pgid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, child, sudo_bin, cwd, did_sudo_auth);
+        true
+    }
+}
+
+/// Best-effort invalidation of any cached `sudo` timestamp so credentials do not linger
+/// after a single approved break-glass command finishes.
+async fn invalidate_sudo_timestamp_with(sudo_bin: &str, cwd: &Path) {
+    let mut cmd = tokio::process::Command::new(sudo_bin);
+    cmd.arg("-k")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+}
+
+/// Synchronously run best-effort `sudo -k` once (reaping the child via `.wait()` so no zombie is
+/// left behind). Called during Gateway session shutdown if any passworded break-glass command ran.
+pub fn invalidate_sudo_timestamp_sync(cwd: &Path) {
+    let dir = if cwd.is_dir() { cwd } else { Path::new("/") };
+    if let Ok(mut child) = std::process::Command::new("sudo")
+        .arg("-k")
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        let _ = child.wait();
+    }
+}
+
+/// Cancel-safe RAII cleanup guard for [`run_host_break_glass`]:
+/// always zeroizes secret scrubbing bytes on drop, kills any remaining process group (`-pgid`),
+/// and invalidates any cached `sudo` timestamp even if the async execution future is cancelled
+/// mid-flight (e.g. MCP HTTP client disconnect).
+struct BreakGlassCleanupGuard {
+    scrub_bytes: Option<Vec<u8>>,
+    did_sudo_auth: bool,
+    sudo_cleaned: bool,
+    sudo_bin: String,
+    cwd: std::path::PathBuf,
+    child_pgid: Option<u32>,
+}
+
+impl BreakGlassCleanupGuard {
+    fn scrub(&self, raw: String) -> String {
+        match self.scrub_bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
+            Some(sec) => scrub_secret_from_text(&raw, sec),
+            None => raw,
+        }
+    }
+
+    fn zeroize_scrub(&mut self) {
+        if let Some(ref mut sb) = self.scrub_bytes {
+            zeroize_bytes(sb);
+        }
+        self.scrub_bytes = None;
+    }
+
+    async fn finish_async(&mut self) {
+        self.zeroize_scrub();
+        if let Some(pgid) = self.child_pgid.take() {
+            let _ = terminate_process_group_async(pgid, None, &self.sudo_bin, &self.cwd, self.did_sudo_auth).await;
+        }
+        if self.did_sudo_auth && !self.sudo_cleaned {
+            self.sudo_cleaned = true;
+            invalidate_sudo_timestamp_with(&self.sudo_bin, &self.cwd).await;
+        }
+    }
+}
+
+impl Drop for BreakGlassCleanupGuard {
+    fn drop(&mut self) {
+        self.zeroize_scrub();
+        let pending_pgid = self.child_pgid.take();
+        #[cfg(unix)]
+        if let Some(pgid) = pending_pgid {
+            let _ = kill_process_group(pgid, SIGTERM_NUM);
+            let _ = kill_process_group(pgid, SIGKILL_NUM);
+        }
+        if self.did_sudo_auth && !self.sudo_cleaned {
+            self.sudo_cleaned = true;
+            let cwd = self.cwd.clone();
+            let sudo_bin = self.sudo_bin.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    #[cfg(unix)]
+                    if let Some(pgid) = pending_pgid {
+                        let _ = sudo_kill_process_group_async(&sudo_bin, &cwd, pgid, "-TERM").await;
+                        let _ = sudo_kill_process_group_async(&sudo_bin, &cwd, pgid, "-KILL").await;
+                    }
+                    invalidate_sudo_timestamp_with(&sudo_bin, &cwd).await;
+                });
+            } else {
+                let _ = std::thread::spawn(move || {
+                    #[cfg(unix)]
+                    if let Some(pgid) = pending_pgid {
+                        let _ = sudo_kill_process_group_sync(&sudo_bin, &cwd, pgid, "-TERM");
+                        let _ = sudo_kill_process_group_sync(&sudo_bin, &cwd, pgid, "-KILL");
+                    }
+                    if let Ok(mut child) = std::process::Command::new(&sudo_bin)
+                        .arg("-k")
+                        .current_dir(&cwd)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        let _ = child.wait();
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// Execute a single owner-approved break-glass host command cleanly via `/bin/sh -c` with a hard timeout.
@@ -152,8 +494,11 @@ async fn invalidate_sudo_timestamp_with(sudo_bin: &str, cwd: &Path) {
 ///   zero shell), zeroize the buffer immediately, verify non-interactive timestamp persistence via
 ///   `sudo -n true` (failing closed on `timestamp_timeout=0` hosts), and only then execute `/bin/sh -c`
 ///   with `Stdio::null()` stdin.
-/// - Always run best-effort `sudo -k` cleanup when returning after a password-authenticated attempt
-///   (success, non-zero exit, spawn/wait error, or timeout) so cached sudo timestamps do not linger.
+/// - Spawns `/bin/sh -c` in its own process group (`process_group(0)`) with `kill_on_drop(true)` so
+///   timeout, explicit cancel, or future drop kills both the shell AND any non-`exec` grandchildren.
+/// - Always run best-effort `sudo -k` cleanup (after any `sudo -n kill` for root-owned grandchildren)
+///   when returning or dropping after a password-authenticated attempt so cached sudo timestamps never
+///   linger.
 /// - Scrub the exact password string (when length >= 4) from stdout/stderr before returning.
 pub async fn run_host_break_glass(
     command: &str,
@@ -161,103 +506,128 @@ pub async fn run_host_break_glass(
     timeout: Duration,
     password: Option<String>,
 ) -> Result<BreakGlassOutput, String> {
-    let mut pw_bytes = password.filter(|s| !s.is_empty()).map(String::into_bytes);
-    let mut scrub_bytes: Option<Vec<u8>> = pw_bytes
-        .as_ref()
-        .filter(|b| b.len() >= 4)
-        .cloned();
-    let mut sudo_attempted = false;
+    run_host_break_glass_inner(command, cwd, timeout, password, None, "sudo").await
+}
 
-    let scrub = |raw: String, needle: &Option<Vec<u8>>| -> String {
-        match needle.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
-            Some(sec) => scrub_secret_from_text(&raw, sec),
-            None => raw,
-        }
+/// Like [`run_host_break_glass`], with an explicit cancellation channel (`cancel_rx`) that
+/// terminates the spawned process group cleanly and returns `Err(reason)` if triggered mid-flight.
+pub async fn run_host_break_glass_cancellable(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    password: Option<String>,
+    cancel_rx: tokio::sync::oneshot::Receiver<String>,
+) -> Result<BreakGlassOutput, String> {
+    run_host_break_glass_inner(command, cwd, timeout, password, Some(cancel_rx), "sudo").await
+}
+
+async fn run_host_break_glass_inner(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    password: Option<String>,
+    mut cancel_rx: Option<tokio::sync::oneshot::Receiver<String>>,
+    sudo_bin: &str,
+) -> Result<BreakGlassOutput, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut pw_bytes = password.filter(|s| !s.is_empty()).map(|s| ZeroizingBytes(s.into_bytes()));
+    let scrub_bytes: Option<Vec<u8>> = pw_bytes
+        .as_ref()
+        .filter(|b| b.0.len() >= 4)
+        .map(|b| b.0.clone());
+    let mut guard = BreakGlassCleanupGuard {
+        scrub_bytes,
+        did_sudo_auth: false,
+        sudo_cleaned: false,
+        sudo_bin: sudo_bin.to_owned(),
+        cwd: cwd.to_path_buf(),
+        child_pgid: None,
     };
 
-    if let Some(mut secret) = pw_bytes.take() {
-        sudo_attempted = true;
+    if let Some(ref mut rx) = cancel_rx {
+        if let Ok(reason) = rx.try_recv() {
+            drop(pw_bytes);
+            guard.finish_async().await;
+            return Err(reason);
+        }
+    }
+
+    if let Some(secret) = pw_bytes.take() {
         let auth_timeout = timeout.min(Duration::from_secs(15));
-        let mut sudo_v = tokio::process::Command::new("sudo");
+        let mut sudo_v = tokio::process::Command::new(sudo_bin);
         sudo_v
             .args(["-S", "-p", "", "-v"])
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
         let mut auth_child = match sudo_v.spawn() {
             Ok(c) => c,
             Err(e) => {
-                zeroize_bytes(&mut secret);
-                if let Some(ref mut sb) = scrub_bytes {
-                    zeroize_bytes(sb);
-                }
+                drop(secret);
+                guard.finish_async().await;
                 return Err(format!("spawn sudo -v: {e}"));
             }
         };
+        guard.did_sudo_auth = true;
         if let Some(mut stdin) = auth_child.stdin.take() {
-            let mut payload = Vec::with_capacity(secret.len() + 1);
-            payload.extend_from_slice(&secret);
-            payload.push(b'\n');
-            zeroize_bytes(&mut secret);
-            let _ = stdin.write_all(&payload).await;
+            let mut payload = ZeroizingBytes(Vec::with_capacity(secret.0.len() + 1));
+            payload.0.extend_from_slice(&secret.0);
+            payload.0.push(b'\n');
+            drop(secret);
+            let _ = stdin.write_all(&payload.0).await;
             let _ = stdin.flush().await;
-            zeroize_bytes(&mut payload);
+            drop(payload);
             drop(stdin);
         } else {
-            zeroize_bytes(&mut secret);
+            drop(secret);
         }
         let auth_out = match tokio::time::timeout(auth_timeout, auth_child.wait_with_output()).await {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
-                if let Some(ref mut sb) = scrub_bytes {
-                    zeroize_bytes(sb);
-                }
-                invalidate_sudo_timestamp_with("sudo", cwd).await;
+                guard.finish_async().await;
                 return Err(format!("wait sudo -v: {e}"));
             }
             Err(_) => {
-                if let Some(ref mut sb) = scrub_bytes {
-                    zeroize_bytes(sb);
-                }
-                invalidate_sudo_timestamp_with("sudo", cwd).await;
+                guard.finish_async().await;
                 return Err("sudo authentication timed out".into());
             }
         };
         if !auth_out.status.success() {
             let exit_code = auth_out.status.code().unwrap_or(1);
-            let stdout = scrub(String::from_utf8_lossy(&auth_out.stdout).into_owned(), &scrub_bytes);
-            let stderr = scrub(String::from_utf8_lossy(&auth_out.stderr).into_owned(), &scrub_bytes);
-            if let Some(ref mut sb) = scrub_bytes {
-                zeroize_bytes(sb);
-            }
-            invalidate_sudo_timestamp_with("sudo", cwd).await;
+            let stdout = guard.scrub(String::from_utf8_lossy(&auth_out.stdout).into_owned());
+            let stderr = guard.scrub(String::from_utf8_lossy(&auth_out.stderr).into_owned());
+            guard.finish_async().await;
             return Ok(BreakGlassOutput { exit_code, stdout, stderr });
         }
 
         // Verify cached sudo credential persists across processes (`timestamp_timeout=0` hosts fail closed).
-        let check = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new("sudo")
-                .args(["-n", "true"])
-                .current_dir(cwd)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status(),
-        )
-        .await;
+        let mut sudo_check = tokio::process::Command::new(sudo_bin);
+        sudo_check
+            .args(["-n", "true"])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let check = tokio::time::timeout(Duration::from_secs(5), sudo_check.status()).await;
         let persisted = matches!(check, Ok(Ok(st)) if st.success());
         if !persisted {
-            if let Some(ref mut sb) = scrub_bytes {
-                zeroize_bytes(sb);
-            }
-            invalidate_sudo_timestamp_with("sudo", cwd).await;
+            guard.finish_async().await;
             return Ok(BreakGlassOutput {
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: "sudo credentials did not persist after authentication (this host may have timestamp_timeout=0). Run this command directly in your terminal instead.".into(),
             });
+        }
+    }
+
+    if let Some(ref mut rx) = cancel_rx {
+        if let Ok(reason) = rx.try_recv() {
+            guard.finish_async().await;
+            return Err(reason);
         }
     }
 
@@ -267,38 +637,167 @@ pub async fn run_host_break_glass(
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     crate::sandbox::strip_secret_env_tokio(&mut cmd);
 
+    const BREAK_GLASS_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+    let uses_sudo = command_invokes_sudo(command);
     let result = match cmd.spawn() {
         Err(e) => Err(format!("spawn host command: {e}")),
-        Ok(child) => match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => {
-                let exit_code = out.status.code().unwrap_or(-1);
-                let stdout = scrub(String::from_utf8_lossy(&out.stdout).into_owned(), &scrub_bytes);
-                let mut stderr = scrub(String::from_utf8_lossy(&out.stderr).into_owned(), &scrub_bytes);
-                if exit_code != 0 {
-                    let low = stderr.to_ascii_lowercase();
-                    if low.contains("a password is required") || low.contains("no tty present") || low.contains("terminal is required") {
-                        if !stderr.ends_with('\n') && !stderr.is_empty() {
-                            stderr.push('\n');
+        Ok(mut child) => {
+            guard.child_pgid = child.id();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            // Capture chunks into shared bounded buffers so any bytes already flushed before a
+            // detached background child keeps stdout/stderr open are still preserved after the
+            // post-exit drain deadline expires.
+            let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let out_buf_task = std::sync::Arc::clone(&out_buf);
+            let mut out_task = tokio::spawn(async move {
+                if let Some(mut r) = stdout_pipe {
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        match r.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut dst = out_buf_task.lock().unwrap();
+                                let room = BREAK_GLASS_MAX_OUTPUT_BYTES.saturating_sub(dst.len());
+                                if room > 0 {
+                                    dst.extend_from_slice(&tmp[..n.min(room)]);
+                                }
+                            }
                         }
-                        stderr.push_str("Tip: enter your host password in the approval card when approving commands that require sudo authentication.");
                     }
                 }
-                Ok(BreakGlassOutput { exit_code, stdout, stderr })
+            });
+            let err_buf_task = std::sync::Arc::clone(&err_buf);
+            let mut err_task = tokio::spawn(async move {
+                if let Some(mut r) = stderr_pipe {
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        match r.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut dst = err_buf_task.lock().unwrap();
+                                let room = BREAK_GLASS_MAX_OUTPUT_BYTES.saturating_sub(dst.len());
+                                if room > 0 {
+                                    dst.extend_from_slice(&tmp[..n.min(room)]);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            enum WaitOutcome {
+                Exited(std::io::Result<std::process::ExitStatus>),
+                TimedOut,
+                Cancelled(String),
             }
-            Ok(Err(e)) => Err(format!("wait host command: {e}")),
-            Err(_) => Err(format!("host command timed out after {}s", timeout.as_secs())),
-        },
+
+            let wait_outcome = {
+                let sleep = tokio::time::sleep(timeout);
+                tokio::pin!(sleep);
+                match cancel_rx {
+                    Some(mut rx) => {
+                        tokio::select! {
+                            res = child.wait() => WaitOutcome::Exited(res),
+                            _ = &mut sleep => WaitOutcome::TimedOut,
+                            msg = &mut rx => match msg {
+                                Ok(reason) => WaitOutcome::Cancelled(reason),
+                                Err(_) => {
+                                    // Sender dropped without cancelling: continue waiting on exit/timeout.
+                                    tokio::select! {
+                                        res = child.wait() => WaitOutcome::Exited(res),
+                                        _ = &mut sleep => WaitOutcome::TimedOut,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            res = child.wait() => WaitOutcome::Exited(res),
+                            _ = &mut sleep => WaitOutcome::TimedOut,
+                        }
+                    }
+                }
+            };
+
+            match wait_outcome {
+                WaitOutcome::Exited(Ok(status)) => {
+                    guard.child_pgid = None;
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    if tokio::time::timeout_at(drain_deadline, &mut out_task).await.is_err() {
+                        out_task.abort();
+                    }
+                    if tokio::time::timeout_at(drain_deadline, &mut err_task).await.is_err() {
+                        err_task.abort();
+                    }
+                    let raw_out = std::mem::take(&mut *out_buf.lock().unwrap());
+                    let raw_err = std::mem::take(&mut *err_buf.lock().unwrap());
+                    let exit_code = status.code().unwrap_or(-1);
+                    let stdout = guard.scrub(String::from_utf8_lossy(&raw_out).into_owned());
+                    let mut stderr = guard.scrub(String::from_utf8_lossy(&raw_err).into_owned());
+                    if exit_code != 0 {
+                        let low = stderr.to_ascii_lowercase();
+                        if low.contains("a password is required") || low.contains("no tty present") || low.contains("terminal is required") {
+                            if !stderr.ends_with('\n') && !stderr.is_empty() {
+                                stderr.push('\n');
+                            }
+                            stderr.push_str("Tip: enter your host password in the approval card when approving commands that require sudo authentication.");
+                        }
+                    }
+                    Ok(BreakGlassOutput { exit_code, stdout, stderr })
+                }
+                WaitOutcome::Exited(Err(e)) => {
+                    if let Some(pgid) = guard.child_pgid.take() {
+                        let _ = terminate_process_group_async(pgid, Some(&mut child), sudo_bin, cwd, guard.did_sudo_auth).await;
+                    }
+                    out_task.abort();
+                    err_task.abort();
+                    Err(format!("wait host command: {e}"))
+                }
+                WaitOutcome::TimedOut => {
+                    let stopped = if let Some(pgid) = guard.child_pgid.take() {
+                        terminate_process_group_async(pgid, Some(&mut child), sudo_bin, cwd, guard.did_sudo_auth).await
+                    } else {
+                        true
+                    };
+                    drop(child);
+                    out_task.abort();
+                    err_task.abort();
+                    let mut msg = format!("host command timed out after {}s", timeout.as_secs());
+                    if !stopped || (uses_sudo && !guard.did_sudo_auth) {
+                        msg.push_str(" (the command may still be running)");
+                    }
+                    Err(msg)
+                }
+                WaitOutcome::Cancelled(reason) => {
+                    let stopped = if let Some(pgid) = guard.child_pgid.take() {
+                        terminate_process_group_async(pgid, Some(&mut child), sudo_bin, cwd, guard.did_sudo_auth).await
+                    } else {
+                        true
+                    };
+                    drop(child);
+                    out_task.abort();
+                    err_task.abort();
+                    let mut msg = reason;
+                    if !stopped || (uses_sudo && !guard.did_sudo_auth) {
+                        msg.push_str(" (the command may still be running)");
+                    }
+                    Err(msg)
+                }
+            }
+        }
     };
 
-    if let Some(ref mut sb) = scrub_bytes {
-        zeroize_bytes(sb);
-    }
-    if sudo_attempted {
-        invalidate_sudo_timestamp_with("sudo", cwd).await;
-    }
+    guard.finish_async().await;
     result
 }
 
@@ -665,14 +1164,14 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&sudo_zero, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let orig_path = std::env::var("PATH").unwrap_or_default();
-        // SAFETY: isolated test verifying stub sudo on PATH; restored immediately below.
-        unsafe { std::env::set_var("PATH", format!("{}:{orig_path}", bin_ok.display())) };
-        let out_ok = super::run_host_break_glass(
+        let sudo_ok_str = sudo_ok.to_string_lossy().into_owned();
+        let out_ok = super::run_host_break_glass_inner(
             "IFS= read -r line; printf 'STDIN:%s|OUT:MySudoSecret42' \"$line\"; printf 'ERR:MySudoSecret42' >&2",
             std::path::Path::new("/tmp"),
             std::time::Duration::from_secs(5),
             Some("MySudoSecret42".into()),
+            None,
+            &sudo_ok_str,
         )
         .await
         .expect("run host command with stub sudo");
@@ -686,11 +1185,13 @@ mod tests {
         );
 
         // Non-zero command exit also invalidates the sudo timestamp.
-        let out_fail = super::run_host_break_glass(
+        let out_fail = super::run_host_break_glass_inner(
             "exit 7",
             std::path::Path::new("/tmp"),
             std::time::Duration::from_secs(5),
             Some("MySudoSecret42".into()),
+            None,
+            &sudo_ok_str,
         )
         .await
         .expect("run failing host command with stub sudo");
@@ -703,17 +1204,18 @@ mod tests {
 
         // 2) When `sudo -n true` fails (`timestamp_timeout=0`), fails closed without executing command,
         //    and still runs `sudo -k` cleanup.
-        unsafe { std::env::set_var("PATH", format!("{}:{orig_path}", bin_zero.display())) };
+        let sudo_zero_str = sudo_zero.to_string_lossy().into_owned();
         let marker = base.join("should-not-exist");
-        let out_zero = super::run_host_break_glass(
+        let out_zero = super::run_host_break_glass_inner(
             &format!("touch {}", marker.display()),
             std::path::Path::new("/tmp"),
             std::time::Duration::from_secs(5),
             Some("MySudoSecret42".into()),
+            None,
+            &sudo_zero_str,
         )
         .await
         .expect("timestamp_timeout=0 returns clean output");
-        unsafe { std::env::set_var("PATH", orig_path) };
         assert_ne!(out_zero.exit_code, 0);
         assert!(!marker.exists(), "command must not execute when sudo -n true fails");
         assert!(out_zero.stderr.contains("timestamp_timeout=0"), "{}", out_zero.stderr);
@@ -723,6 +1225,304 @@ mod tests {
             "sudo -k must still run on timestamp_timeout=0 fail-closed exit"
         );
 
+        // 3) Dropping an in-flight `run_host_break_glass` future mid-execution immediately kills
+        //    the spawned child AND triggers cancel-safe `sudo -n kill` BEFORE `sudo -k` via Drop!
+        let pid_drop = base.join("drop-child.pid");
+        let k_drop_log = base.join("k-drop.log");
+        let bin_drop = base.join("bin-drop");
+        std::fs::create_dir_all(&bin_drop).unwrap();
+        let sudo_drop = bin_drop.join("sudo");
+        std::fs::write(
+            &sudo_drop,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-k\" ]; then echo k >> \"{}\"; exit 0; fi\nif [ \"$1\" = \"-S\" ]; then read -r pw; exit 0; fi\nif [ \"$1\" = \"-n\" ] && [ \"$2\" = \"kill\" ]; then echo \"kill:$3\" >> \"{}\"; exit 0; fi\nif [ \"$1\" = \"-n\" ]; then exit 0; fi\nexit 0\n",
+                k_drop_log.display(),
+                k_drop_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&sudo_drop, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sudo_drop_str = sudo_drop.to_string_lossy().into_owned();
+        let drop_cmd = format!("echo $$ > {}; exec sleep 30", pid_drop.display());
+        let drop_task = tokio::spawn(async move {
+            super::run_host_break_glass_inner(
+                &drop_cmd,
+                std::path::Path::new("/tmp"),
+                std::time::Duration::from_secs(30),
+                Some("DropSecret99".into()),
+                None,
+                &sudo_drop_str,
+            )
+            .await
+        });
+        let mut child_pid: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&pid_drop) {
+                if let Ok(p) = s.trim().parse::<u32>() {
+                    child_pid = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let child_pid = child_pid.expect("child process must have started and written its pid");
+        // Abort / drop the future mid-execution (simulating MCP HTTP disconnect).
+        drop_task.abort();
+        let _ = drop_task.await;
+        // Wait briefly for kernel reap + spawned `sudo -n kill` + `sudo -k` cleanup task.
+        let mut dead = false;
+        let mut k_ran = false;
+        for _ in 0..80 {
+            if !std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+                dead = true;
+            }
+            if std::fs::read_to_string(&k_drop_log)
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l == "k")
+            {
+                k_ran = true;
+            }
+            if dead && k_ran {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(dead, "dropping run_host_break_glass must kill child pid {child_pid}");
+        assert!(k_ran, "dropping run_host_break_glass after sudo auth must run cancel-safe sudo -k");
+        let drop_events: Vec<String> = std::fs::read_to_string(&k_drop_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let kill_pos = drop_events.iter().position(|l| l.starts_with("kill:"));
+        let k_pos = drop_events.iter().position(|l| l == "k");
+        assert!(
+            matches!((kill_pos, k_pos), (Some(kp), Some(ep)) if kp < ep),
+            "sudo -n kill must run BEFORE sudo -k on drop: {drop_events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_host_break_glass_kills_child_process_on_timeout() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-kill-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pid_file = base.join("timeout.pid");
+        let cmd = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+
+        let err = super::run_host_break_glass(
+            &cmd,
+            std::path::Path::new("/tmp"),
+            std::time::Duration::from_millis(200),
+            None,
+        )
+        .await
+        .expect_err("command must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("pid file written before timeout")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut dead = false;
+        for _ in 0..60 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(dead, "timed-out child pid {pid} must be killed cleanly via process group");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_host_break_glass_kills_non_exec_grandchild_on_timeout_and_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-pgid-grandchild-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let wait_dead = |pid: u32| async move {
+            for _ in 0..80 {
+                if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            false
+        };
+
+        // Case 1: Timeout kills BOTH the shell AND the non-`exec` `sleep 30` grandchild.
+        let sh_pid_file = base.join("to-sh.pid");
+        let gc_pid_file = base.join("to-gc.pid");
+        let cmd_to = format!(
+            "sh -c 'sleep 30 & echo $! > {}; echo $$ > {}; wait'",
+            gc_pid_file.display(),
+            sh_pid_file.display(),
+        );
+        let err = super::run_host_break_glass(
+            &cmd_to,
+            std::path::Path::new("/tmp"),
+            std::time::Duration::from_millis(350),
+            None,
+        )
+        .await
+        .expect_err("non-exec grandchild command must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        let sh_pid: u32 = std::fs::read_to_string(&sh_pid_file).unwrap().trim().parse().unwrap();
+        let gc_pid: u32 = std::fs::read_to_string(&gc_pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_dead(sh_pid).await, "timeout must kill shell pid {sh_pid}");
+        assert!(wait_dead(gc_pid).await, "timeout must kill non-exec grandchild pid {gc_pid}");
+
+        // Case 2: Dropping the future mid-execution kills BOTH the shell AND the grandchild.
+        let sh_pid_drop = base.join("drop-sh.pid");
+        let gc_pid_drop = base.join("drop-gc.pid");
+        let cmd_drop = format!(
+            "sh -c 'sleep 30 & echo $! > {}; echo $$ > {}; wait'",
+            gc_pid_drop.display(),
+            sh_pid_drop.display(),
+        );
+        let task = tokio::spawn(async move {
+            super::run_host_break_glass(
+                &cmd_drop,
+                std::path::Path::new("/tmp"),
+                std::time::Duration::from_secs(30),
+                None,
+            )
+            .await
+        });
+        let mut pair: Option<(u32, u32)> = None;
+        for _ in 0..100 {
+            if let (Ok(s1), Ok(s2)) = (
+                std::fs::read_to_string(&sh_pid_drop),
+                std::fs::read_to_string(&gc_pid_drop),
+            ) {
+                if let (Ok(p1), Ok(p2)) = (s1.trim().parse::<u32>(), s2.trim().parse::<u32>()) {
+                    pair = Some((p1, p2));
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (sh2, gc2) = pair.expect("shell and grandchild must have written pids");
+        task.abort();
+        let _ = task.await;
+        assert!(wait_dead(sh2).await, "drop must kill shell pid {sh2}");
+        assert!(wait_dead(gc2).await, "drop must kill non-exec grandchild pid {gc2}");
+
+        // Case 3: Sudo command without password/sudo-kill appends honest uncertainty note on cancel/timeout.
+        assert!(super::command_invokes_sudo("sudo systemctl restart foo"));
+        assert!(super::command_invokes_sudo("FOO=1 /usr/bin/sudo sleep 30"));
+        assert!(!super::command_invokes_sudo("echo 'sudo sleep 30'"));
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let sudo_fake_cmd = "sleep 30 # && sudo true";
+        let _ = sudo_fake_cmd;
+        let cmd_sudo_note = "sleep 30; sudo true";
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = cancel_tx.send("Host command cancelled by caller".into());
+        });
+        let cerr = super::run_host_break_glass_cancellable(
+            cmd_sudo_note,
+            std::path::Path::new("/tmp"),
+            std::time::Duration::from_secs(10),
+            None,
+            cancel_rx,
+        )
+        .await
+        .expect_err("cancelled sudo command must return Err");
+        let _ = cancel_handle.await;
+        assert!(
+            cerr.contains("the command may still be running"),
+            "cancelled sudo command without sudo-kill must append honest note: {cerr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_host_break_glass_preserves_output_when_background_child_holds_pipes_open() {
+        let out = super::run_host_break_glass(
+            "(sleep 6 &); echo IMPORTANT; echo ERRLINE >&2; exit 3",
+            std::path::Path::new("/tmp"),
+            std::time::Duration::from_secs(10),
+            None,
+        )
+        .await
+        .expect("command with background child holding pipes open must return captured output");
+        assert_eq!(out.exit_code, 3);
+        assert!(
+            out.stdout.contains("IMPORTANT"),
+            "stdout must preserve captured lines even when drain deadline expires: {:?}",
+            out.stdout
+        );
+        assert!(
+            out.stderr.contains("ERRLINE"),
+            "stderr must preserve captured lines even when drain deadline expires: {:?}",
+            out.stderr
+        );
+    }
+
+    #[tokio::test]
+    async fn unprivileged_timeout_reaps_group_leader_without_sudo_kill_or_still_running_note() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-no-zombie-sudo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sudo_log = base.join("sudo.log");
+        let stub_sudo = base.join("sudo");
+        std::fs::write(
+            &stub_sudo,
+            format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 1\n", sudo_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stub_sudo_str = stub_sudo.to_string_lossy().into_owned();
+
+        for cmd in ["sleep 30", "sh -c 'sleep 30 & wait'"] {
+            let err = super::run_host_break_glass_inner(
+                cmd,
+                std::path::Path::new("/tmp"),
+                std::time::Duration::from_millis(250),
+                None,
+                None,
+                &stub_sudo_str,
+            )
+            .await
+            .expect_err("unprivileged sleep command must time out");
+            assert!(err.contains("timed out"), "{cmd}: unexpected error: {err}");
+            assert!(
+                !err.contains("may still be running"),
+                "{cmd}: ordinary dead unprivileged timeout must NOT append still-running note: {err}"
+            );
+        }
+        assert!(
+            !sudo_log.exists(),
+            "ordinary unprivileged timeout must NOT invoke sudo -n kill, got: {:?}",
+            std::fs::read_to_string(&sudo_log)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

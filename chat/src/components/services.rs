@@ -99,18 +99,29 @@ fn ServicesView(pane: String) -> Element {
     let svc = use_context::<ServicesCtx>();
     let call = use_context::<GitCall>();
     let ws = ctx.ws;
-    // The tab's project (None: Everything).
+    let project_first = crate::agents::on(wire::devflags::PROJECT_FIRST_WORKSPACES);
+    let mut panel_scope = use_signal(|| crate::workspace::PanelScope::CurrentProject);
+    // The tab's project (None: Everything in legacy mode, or no active project in project-first mode).
     let (project, project_name, ranges) = {
         let w = ws.read();
-        let pid = w.tabs.iter().find(|t| t.id == w.active).and_then(|t| t.project.clone());
+        let pid = super::workspace_view::active(&w).and_then(|t| t.project.clone());
         let p = pid.as_ref().and_then(|id| w.projects.iter().find(|p| &p.id == id));
         (pid.clone(), p.map(|p| p.name.clone()).unwrap_or_default(), p.map(|p| p.ports.clone()).unwrap_or_default())
     };
     let names: std::collections::HashMap<String, String> = ws.read().projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
     let state = svc.state.read().clone();
-    let rows: Vec<ServiceRow> = match &project {
-        Some(pid) => state.services.iter().filter(|r| r.on(pid)).cloned().collect(),
-        None => state.services.clone(),
+    let show_all = if project_first {
+        panel_scope().is_all()
+    } else {
+        project.is_none()
+    };
+    let rows: Vec<ServiceRow> = if show_all {
+        state.services.clone()
+    } else {
+        match &project {
+            Some(pid) => state.services.iter().filter(|r| r.on(pid)).cloned().collect(),
+            None => Vec::new(),
+        }
     };
     // Safe-Share: a private project's services are absent in a window that is on (they keep running);
     // so is one a private project's chat asked for, or one in its folders.
@@ -118,16 +129,26 @@ fn ServicesView(pane: String) -> Element {
         .into_iter()
         .filter(|r| !r.projects.iter().any(|p| crate::safeshare::project_absent(Some(p))) && !crate::safeshare::absent(Some(&r.chat), &[&r.folder]))
         .collect();
-    // In Everything, grouped by project (its first one; a deleted project by the name it had).
+    let badge_for = |r: &ServiceRow| -> String {
+        let first = r.projects.first().cloned().unwrap_or_default();
+        if let Some(n) = names.get(&first) {
+            n.clone()
+        } else if !r.project_name.is_empty() {
+            format!("{} (deleted)", r.project_name)
+        } else if !project_name.is_empty() && project.as_ref().is_some_and(|pid| r.on(pid)) {
+            project_name.clone()
+        } else {
+            "No project".into()
+        }
+    };
+    // Grouped by project when showing all projects (or in Everything).
     let mut groups: Vec<(String, String, Vec<ServiceRow>)> = vec![];
     for r in rows {
-        let (gid, gname) = match &project {
-            Some(pid) => (pid.clone(), project_name.clone()),
-            None => {
-                let first = r.projects.first().cloned().unwrap_or_default();
-                let n = names.get(&first).cloned().unwrap_or_else(|| if r.project_name.is_empty() { "No project".into() } else { format!("{} (deleted)", r.project_name) });
-                (first, n)
-            }
+        let (gid, gname) = if show_all {
+            let first = r.projects.first().cloned().unwrap_or_default();
+            (first, badge_for(&r))
+        } else {
+            (project.clone().unwrap_or_default(), project_name.clone())
         };
         match groups.iter_mut().find(|g| g.0 == gid) {
             Some(g) => g.2.push(r),
@@ -138,43 +159,74 @@ fn ServicesView(pane: String) -> Element {
     let mut said = use_signal(|| None::<String>);
     let ranges_text = wire::ports_text(&ranges);
     let total: usize = groups.iter().map(|g| g.2.len()).sum();
+    let heading = if show_all {
+        if project_first { "All projects" } else { "Every project" }
+    } else if project.is_some() {
+        project_name.as_str()
+    } else {
+        "Current project"
+    };
     rsx! {
-        div { class: "services-view h-full overflow-auto bg-bg text-[12.5px]", "data-project": project.clone().unwrap_or_default(),
+        div { class: "services-view h-full overflow-auto bg-bg text-[12.5px]",
+            "data-project": project.clone().unwrap_or_default(),
+            "data-scope": if show_all { "all" } else { "current" },
             div { class: "services-head flex flex-wrap items-center gap-x-3 gap-y-1 min-h-[38px] py-1.5 px-3 border-b border-line bg-panel",
-                span { class: "text-fg-strong font-semibold", if project.is_some() { "{project_name}" } else { "Every project" } }
+                span { class: "text-fg-strong font-semibold", "{heading}" }
                 span { class: "text-faint", "{total} service" if total != 1 { "s" } }
-                if let Some(pid) = project.clone() {
-                    span { class: "ml-auto flex items-center gap-2 text-faint",
-                        "Ports"
-                        if let Some(text) = editing() {
-                            input { class: "ports-edit h-6 w-[190px] px-2 rounded-[6px] border border-line2 bg-card text-fg font-mono text-[12px] outline-none",
-                                value: "{text}", placeholder: "8720-8739",
-                                oninput: move |e| editing.set(Some(e.value())),
-                                onmounted: move |e| async move { let _ = e.set_focus(true).await; },
-                                onkeydown: {
-                                    let call = call.clone();
-                                    let pid = pid.clone();
-                                    move |e: KeyboardEvent| {
-                                        e.stop_propagation();
-                                        if e.key() == Key::Escape { editing.set(None); said.set(None); }
-                                        if e.key() == Key::Enter {
-                                            let ports = editing().unwrap_or_default();
-                                            let (call, project) = (call.clone(), pid.clone());
-                                            spawn(async move {
-                                                match ask_within::<String>(&call, GitRequest::ServicePorts { project, ports }, 6000).await {
-                                                    Ok(_) => { editing.set(None); said.set(None); }
-                                                    Err(e) => said.set(Some(e)),
-                                                }
-                                            });
-                                        }
-                                    }
-                                },
-                            }
-                        } else {
-                            span { class: "ports-range font-mono text-fg-soft", if ranges.is_empty() { "given with its first service" } else { "{ranges_text}" } }
-                            button { class: "ports-change h-6 px-2 rounded-[6px] border border-line2 bg-card text-fg-dim text-[11.5px] cursor-pointer",
-                                onclick: move |_| editing.set(Some(ranges_text.replace('\u{2013}', "-"))), "Change" }
+                if project_first {
+                    div { class: "services-scope-toggle inline-flex border border-line2 rounded-[6px] overflow-hidden text-[11.5px]",
+                        button {
+                            r#type: "button",
+                            class: if !show_all { "services-scope-current h-6 px-2 bg-raised text-fg-strong font-semibold cursor-pointer whitespace-nowrap" } else { "services-scope-current h-6 px-2 text-muted cursor-pointer hover:text-fg whitespace-nowrap" },
+                            "data-scope": "current",
+                            onclick: move |_| panel_scope.set(crate::workspace::PanelScope::CurrentProject),
+                            "Current project"
                         }
+                        button {
+                            r#type: "button",
+                            class: if show_all { "services-scope-all h-6 px-2 bg-raised text-fg-strong font-semibold cursor-pointer whitespace-nowrap" } else { "services-scope-all h-6 px-2 text-muted cursor-pointer hover:text-fg whitespace-nowrap" },
+                            "data-scope": "all",
+                            onclick: move |_| panel_scope.set(crate::workspace::PanelScope::AllProjects),
+                            "All projects"
+                        }
+                    }
+                }
+                if !show_all {
+                    if let Some(pid) = project.clone() {
+                        span { class: "ml-auto flex items-center gap-2 text-faint",
+                            "Ports"
+                            if let Some(text) = editing() {
+                                input { class: "ports-edit h-6 w-[190px] px-2 rounded-[6px] border border-line2 bg-card text-fg font-mono text-[12px] outline-none",
+                                    value: "{text}", placeholder: "8720-8739",
+                                    oninput: move |e| editing.set(Some(e.value())),
+                                    onmounted: move |e| async move { let _ = e.set_focus(true).await; },
+                                    onkeydown: {
+                                        let call = call.clone();
+                                        let pid = pid.clone();
+                                        move |e: KeyboardEvent| {
+                                            e.stop_propagation();
+                                            if e.key() == Key::Escape { editing.set(None); said.set(None); }
+                                            if e.key() == Key::Enter {
+                                                let ports = editing().unwrap_or_default();
+                                                let (call, project) = (call.clone(), pid.clone());
+                                                spawn(async move {
+                                                    match ask_within::<String>(&call, GitRequest::ServicePorts { project, ports }, 6000).await {
+                                                        Ok(_) => { editing.set(None); said.set(None); }
+                                                        Err(e) => said.set(Some(e)),
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    },
+                                }
+                            } else {
+                                span { class: "ports-range font-mono text-fg-soft", if ranges.is_empty() { "given with its first service" } else { "{ranges_text}" } }
+                                button { class: "ports-change h-6 px-2 rounded-[6px] border border-line2 bg-card text-fg-dim text-[11.5px] cursor-pointer",
+                                    onclick: move |_| editing.set(Some(ranges_text.replace('\u{2013}', "-"))), "Change" }
+                            }
+                        }
+                    } else {
+                        span { class: "ml-auto text-faint", "pool {state.pool}" }
                     }
                 } else {
                     span { class: "ml-auto text-faint", "pool {state.pool}" }
@@ -190,11 +242,16 @@ fn ServicesView(pane: String) -> Element {
             }
             for (gid, gname, rows) in groups {
                 div { key: "{gid}", class: "services-group",
-                    if project.is_none() {
+                    if show_all {
                         div { class: "services-group-head px-3 pt-3 pb-1 text-fg-dim font-semibold text-[12px]", "{gname}" }
                     }
                     for r in rows {
-                        ServiceLine { key: "{r.unit}", row: r, group: gid.clone(), pane: pane.clone() }
+                        {
+                            let pbadge = project_first.then(|| badge_for(&r));
+                            rsx! {
+                                ServiceLine { key: "{r.unit}", row: r, group: gid.clone(), pane: pane.clone(), project_badge: pbadge }
+                            }
+                        }
                     }
                 }
             }
@@ -203,7 +260,12 @@ fn ServicesView(pane: String) -> Element {
 }
 
 #[component]
-fn ServiceLine(row: ServiceRow, group: String, pane: String) -> Element {
+fn ServiceLine(
+    row: ServiceRow,
+    group: String,
+    pane: String,
+    #[props(default)] project_badge: Option<String>,
+) -> Element {
     let ctx = consume_context::<PaneCtx>();
     let mut svc = use_context::<ServicesCtx>();
     let call = use_context::<GitCall>();
@@ -292,6 +354,13 @@ fn ServiceLine(row: ServiceRow, group: String, pane: String) -> Element {
                 div { class: "flex items-center gap-2 min-w-0",
                     span { class: "service-dot size-2 rounded-full shrink-0 {dot}" }
                     span { class: "service-name text-fg-strong font-medium truncate", "{row.name}" }
+                    if let Some(badge) = project_badge.filter(|b| !b.is_empty()) {
+                        span {
+                            class: "service-project-badge inline-flex items-center px-1.5 py-0.5 rounded-[5px] border border-line2 bg-raised text-fg-dim text-[10.5px] font-medium shrink-0 whitespace-nowrap",
+                            "data-project-badge": "{badge}",
+                            "{badge}"
+                        }
+                    }
                     span { class: "service-state text-faint text-[11.5px] shrink-0", "{word}" }
                     if let (Some(p), Some(url)) = (row.port, port_url.clone()) {
                         a { class: "service-port shrink-0 font-mono text-[12px] text-blue hover:underline cursor-pointer", href: "{url}", "data-url": "{url}",

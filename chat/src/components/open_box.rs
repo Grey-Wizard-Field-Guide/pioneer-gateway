@@ -52,7 +52,7 @@ pub const PAGE_ACTIONS: &[(PageAction, &str, &str, bool)] = &[
     (PageAction::Archive, "Archive this chat", "Alt A", true),
     (PageAction::ToLatest, "Back to the latest in this chat", "Ctrl End", true),
     (PageAction::Shortcuts, "Keyboard shortcuts", "?", false),
-    (PageAction::SafeShare, "Safe-Share this window", "Alt H", false),
+    (PageAction::SafeShare, "Privacy mode for this window", "Alt H", false),
     (PageAction::Settings, "Settings", "Ctrl ,", false),
     (PageAction::TextBigger, "Larger text (all three sizes)", "Ctrl +", false),
     (PageAction::TextSmaller, "Smaller text (all three sizes)", "Ctrl −", false),
@@ -87,7 +87,7 @@ fn name_of(path: &str) -> String {
 /// The folder a pane shows: its view's, or its chat's.
 pub fn pane_folder_of(ctx: &PaneCtx, pane: &str) -> Option<String> {
     let w = ctx.ws.read();
-    let l = active(&w);
+    let l = active(&w)?;
     if let Some(Some(wd)) = crate::workspace::widget_of(l, pane) {
         return Some(wd.folder).filter(|f| !f.is_empty() && f != wire::PROJECT_FOLDERS);
     }
@@ -102,8 +102,12 @@ pub fn pane_folder_of(ctx: &PaneCtx, pane: &str) -> Option<String> {
 /// folders added to the list, the most recently used first.
 pub fn tab_folders(ctx: &PaneCtx, folders: &Folders) -> Vec<String> {
     let w = ctx.ws.read();
-    if let Some(p) = project_of(&w, active(&w)) {
-        return p.folders.clone();
+    if let Some(tab) = active(&w) {
+        if let Some(p) = project_of(&w, tab) {
+            return p.folders.clone();
+        }
+    } else if crate::agents::on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
+        return Vec::new();
     }
     let mut chats: Vec<&SessionEntry> = Vec::new();
     let s = ctx.sessions.read();
@@ -148,7 +152,7 @@ enum Do {
     View(&'static str, String, bool),
     NewChatIn(String),
     AddTo(String),
-    /// "Add to this project" (turn 41): (source, id, folder); shut down, nothing started.
+    /// "Add to this project": (source, id, folder); shut down, nothing started.
     BringIn(String, String, String),
     Act(PageAction),
 }
@@ -162,7 +166,7 @@ fn actions_of(it: &Item, project: Option<&wire::Project>, in_tab: bool) -> Vec<(
                 ("Open".into(), "Enter", Do::ShowChat(e.session_id.clone(), false)),
                 ("To the right".into(), "Ctrl Enter", Do::ShowChat(e.session_id.clone(), true)),
             ];
-            // A chat out of this project's view can be brought in (turn 41).
+            // A chat out of this project's view can be brought in.
             if e.archived_at.is_none() && !crate::workspace::chat_in_view(project, e) {
                 v.push((add_label(), "", Do::BringIn("chat".into(), e.session_id.0.to_string(), e.folder.path.clone())));
             }
@@ -240,24 +244,57 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
     });
     let q = query();
     let typed = !q.trim().is_empty();
+    let reg = octx.registry.read().clone();
+    let project_first = reg.dev_flags.on(wire::devflags::PROJECT_FIRST_WORKSPACES);
     let w = ctx.ws.read();
-    let tab = active(&w).clone();
-    let project = project_of(&w, &tab).cloned();
+    let tab = active(&w).cloned();
+    let project = tab.as_ref().and_then(|t| project_of(&w, t)).cloned();
+    let visible_projects: Vec<wire::Project> = w
+        .projects
+        .iter()
+        .filter(|p| !crate::safeshare::project_absent(Some(p.id.as_str())))
+        .cloned()
+        .collect();
     drop(w);
+    let no_project = project_first && tab.is_none();
     let tab_set = tab_folders(&ctx, &octx.folders.read());
     // Safe-Share: a private project's chats, conversations and folders are absent in a window that is on.
     let sessions: Vec<SessionEntry> = ctx.sessions.read().sessions.iter().filter(|e| !crate::safeshare::absent_entry(e)).cloned().collect();
     let in_tab = |p: &str| tab_set.iter().any(|f| f == p);
+    let project_badge_of = |sid: &str| -> Option<String> {
+        if !project_first {
+            return None;
+        }
+        if let Some(ref cur_p) = project {
+            if cur_p.has(sid) {
+                return Some(cur_p.name.clone());
+            }
+        }
+        visible_projects
+            .iter()
+            .find(|p| p.has(sid))
+            .map(|p| p.name.clone())
+    };
     // Chats here, this tab's first.
     let mut chats: Vec<SessionEntry> = sessions.iter().filter(|e| e.archived_at.is_none() && words_match(&q, &[&e.shown_name(), &e.folder.path, e.agent.0.as_str(), e.session_id.0.as_ref()])).cloned().collect();
     chats.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    // Working or waiting on you first (turn 42: the top bar's count opens this list).
+    // Working or waiting on you first.
     let (busy, chats): (Vec<_>, Vec<_>) = chats.into_iter().partition(|e| matches!(e.state, SessionState::Working | SessionState::WaitingOnYou));
-    // In a project, its view's chats (turn 41: older ones in a clean folder go to "Other chats").
-    let (mut here, mut other): (Vec<_>, Vec<_>) = chats.into_iter().partition(|e| crate::workspace::chat_in_view(project.as_ref(), e));
+    // In a project, its view's chats first; under `project-first-workspaces`, search all visible projects too.
+    let (mut here, mut other): (Vec<_>, Vec<_>) = if no_project {
+        (Vec::new(), chats)
+    } else {
+        chats.into_iter().partition(|e| crate::workspace::chat_in_view(project.as_ref(), e))
+    };
     let lim = if typed { 20 } else { 6 };
     here.truncate(lim);
-    other.truncate(if project.is_some() { lim / 2 } else { 0 });
+    other.truncate(if project_first {
+        lim
+    } else if project.is_some() {
+        lim / 2
+    } else {
+        0
+    });
     let mut archived: Vec<SessionEntry> = if typed {
         sessions.iter().filter(|e| e.archived_at.is_some() && words_match(&q, &[&e.shown_name(), &e.folder.path, e.agent.0.as_str()])).cloned().collect()
     } else {
@@ -270,7 +307,6 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
     found.sort_by_key(|r| !in_tab(&r.folder.path));
     found.truncate(if typed { 20 } else { 6 });
     // Folders: this tab's, then the machine's git folders by name.
-    let reg = octx.registry.read().clone();
     let mut folder_list: Vec<String> = tab_set.iter().filter(|f| words_match(&q, &[f]) && !crate::safeshare::absent(None, &[f])).cloned().collect();
     if typed {
         for f in reg.machine_folders.iter() {
@@ -280,17 +316,25 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
         }
     }
     folder_list.truncate(if typed { 12 } else { 6 });
-    let focused = crate::workspace::find(&tab, &tab.focused).flatten();
+    let focused = tab.as_ref().and_then(|t| crate::workspace::find(t, &t.focused).flatten());
     let focused_chat = focused.is_some();
-    // Review changes only for a chat whose agent keeps snapshots the host reads (our harness's).
+    // Review changes only for a chat whose agent keeps snapshots the host reads.
     let focused_reviews = focused.as_ref().and_then(|sid| sessions.iter().find(|e| e.session_id.0.as_ref() == sid.as_str())).is_some_and(|e| crate::agents::reviews(&e.agent.0));
     let mut actions: Vec<Item> = PAGE_ACTIONS.iter()
         .filter(|(a, _, _, _)| *a != PageAction::Review || focused_reviews)
+        .filter(|(a, _, _, _)| !no_project || !matches!(a, PageAction::NewChat | PageAction::AddFolder))
         .filter(|(_, label, key, chat)| (!chat || focused_chat) && words_match(&q, &[label, key]))
         .map(|(a, label, key, _)| Item::Action(*a, key, (*label).to_owned()))
         .collect();
+    let roll_on = reg.dev_flags.on(wire::devflags::ROLL_AGENT_PREVIEW);
+    if roll_on && words_match(&q, &["Agent Roster", "Agents", "Roll"]) {
+        actions.push(Item::Action(PageAction::OpenAgentRoster, "", "Agent Roster".to_owned()));
+    }
     // Each section of Settings by name.
     for s in crate::model::Section::listed() {
+        if s == crate::model::Section::Agents && !roll_on {
+            continue;
+        }
         let label = format!("Settings: {}", s.name());
         if typed && words_match(&q, &[&label]) {
             actions.push(Item::Action(PageAction::SettingsAt(s), "", label));
@@ -301,7 +345,7 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
         for (i, t) in w.tabs.iter().filter(|t| !crate::safeshare::project_absent(t.project.as_deref())).enumerate().take(9) {
             let name = match &t.project {
                 Some(pid) => w.projects.iter().find(|p| p.id == *pid).map(|p| p.name.clone()).unwrap_or_default(),
-                None => "Everything".into(),
+                None => "All projects".into(),
             };
             let label = format!("Go to tab {} · {name}", i + 1);
             let key = ["Ctrl Alt 1", "Ctrl Alt 2", "Ctrl Alt 3", "Ctrl Alt 4", "Ctrl Alt 5", "Ctrl Alt 6", "Ctrl Alt 7", "Ctrl Alt 8", "Ctrl Alt 9"][i];
@@ -345,8 +389,8 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
     };
     let run_keys = run.clone();
     let keys_acts = cur_acts.clone();
-    // Each group's rows: their place in the whole list, key, item, whether chosen, its actions, its first action.
-    let prepared: Vec<(String, String, String, Vec<(usize, String, Item, bool, Vec<(String, &'static str, Do)>, Option<Do>)>)> = {
+    // Each group's rows: their place in the whole list, key, item, project badge, whether chosen, its actions, its first action.
+    let prepared: Vec<(String, String, String, Vec<(usize, String, Item, Option<String>, bool, Vec<(String, &'static str, Do)>, Option<Do>)>)> = {
         let mut i0 = 0usize;
         groups
             .iter()
@@ -359,9 +403,13 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
                     .map(|(k, it)| {
                         let i = i0 + k;
                         let on = i == cur;
+                        let badge = match &it {
+                            Item::Chat(e) => project_badge_of(e.session_id.0.as_ref()),
+                            _ => None,
+                        };
                         let first = actions_of(&it, project.as_ref(), match &it { Item::Folder(f) => in_tab(f), _ => true }).into_iter().next().map(|a| a.2);
                         let acts = if on { cur_acts.clone() } else { vec![] };
-                        (i, row_key(&it), it, on, acts, first)
+                        (i, row_key(&it), it, badge, on, acts, first)
                     })
                     .collect::<Vec<_>>();
                 i0 += items.len();
@@ -410,7 +458,7 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
                     if flat.is_empty() {
                         div { class: "px-4 py-6 text-faint text-[12.5px]", "Nothing matches." }
                     }
-                    // Keyed by what each group and row is, not its place (turn 110): rows re-sort as chats
+                    // Keyed by what each group and row is, not its place: rows re-sort as chats
                     // elsewhere move on, and a row's element and buttons must stay its own. The keys sit on
                     // the loops' own roots, where Dioxus reads them.
                     for (gid, title, right, rows) in prepared {
@@ -419,8 +467,8 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
                                 span { "{title}" }
                                 span { class: "ml-auto normal-case tracking-normal font-normal text-[11px]", "{right}" }
                             }
-                            for (i, rk, it, on, acts, first) in rows {
-                                OpenRow { key: "{rk}", item: it, on, acts, act_on: a_cur, reg: reg.clone(),
+                            for (i, rk, it, badge, on, acts, first) in rows {
+                                OpenRow { key: "{rk}", item: it, project_badge: badge, on, acts, act_on: a_cur, reg: reg.clone(),
                                     on_hover: move |_| if sel() != i { sel.set(i); act.set(0); },
                                     on_do: {
                                         let run = run.clone();
@@ -477,7 +525,16 @@ fn row_key(it: &Item) -> String {
 }
 
 #[component]
-fn OpenRow(item: Item, on: bool, acts: Vec<(String, &'static str, Do)>, act_on: usize, reg: Registry, on_hover: EventHandler<()>, on_do: EventHandler<Option<Do>>) -> Element {
+fn OpenRow(
+    item: Item,
+    #[props(default)] project_badge: Option<String>,
+    on: bool,
+    acts: Vec<(String, &'static str, Do)>,
+    act_on: usize,
+    reg: Registry,
+    on_hover: EventHandler<()>,
+    on_do: EventHandler<Option<Do>>,
+) -> Element {
     let (kind, id) = match &item {
         Item::Chat(e) => (if e.archived_at.is_some() { "archived" } else { "chat" }, e.session_id.0.to_string()),
         Item::Found(r) => ("found", format!("{}:{}", r.source, r.id)),
@@ -506,6 +563,13 @@ fn OpenRow(item: Item, on: bool, acts: Vec<(String, &'static str, Do)>, act_on: 
                     rsx! {
                         span { class: "shrink-0 flex", super::icon_picker::ChatMark { icon: e.icon.clone(), kind: e.kind, size: 20, agent: e.agent.0.to_string() } }
                         span { class: "open-title flex-1 min-w-0 truncate text-fg", "{e.shown_name()}" span { class: "ml-2 text-faint text-[11.5px]", "{e.folder.name}" } }
+                        if let Some(badge) = project_badge.clone().filter(|b| !b.is_empty()) {
+                            span {
+                                class: "open-project-badge shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-[5px] border border-line2 bg-raised text-fg-dim text-[10.5px] font-medium whitespace-nowrap",
+                                "data-project-badge": "{badge}",
+                                "{badge}"
+                            }
+                        }
                         if !on { span { class: "shrink-0 max-w-[40%] truncate text-[11.5px] {tone}", "{meta}" } }
                     }
                 }
@@ -564,14 +628,14 @@ pub fn FolderChooser(purpose: FolderPurpose, inline: bool, on_close: EventHandle
     let reg = octx.registry.read().clone();
     let sessions = ctx.sessions.read().sessions.clone();
     let w = ctx.ws.read();
-    let tab = active(&w).clone();
-    let project = project_of(&w, &tab).cloned();
+    let tab = active(&w).cloned();
+    let project = tab.as_ref().and_then(|t| project_of(&w, t)).cloned();
     drop(w);
     // The pane you came from: for a view, the pane it was split or changed from; otherwise the
     // focused pane.
     let (first_label, first) = match &purpose {
         FolderPurpose::View { pane, .. } => ("The pane beside it", ctx.pane_hint.read().get(pane).map(|h| h.folder.clone()).filter(|f| !f.is_empty())),
-        _ => ("The focused pane", pane_folder_of(&ctx, &tab.focused)),
+        _ => ("The focused pane", tab.as_ref().and_then(|t| pane_folder_of(&ctx, &t.focused))),
     };
     let tab_set = tab_folders(&ctx, &octx.folders.read());
     // Adding to a project: the folders already in it are not offered.
@@ -584,7 +648,7 @@ pub fn FolderChooser(purpose: FolderPurpose, inline: bool, on_close: EventHandle
     let typed = !q.trim().is_empty();
     let mut shown: Vec<String> = already.clone();
     let mut groups: Vec<(&'static str, String, Vec<String>)> = Vec::new();
-    // Code can show every folder of the project at once (turn 48): offered first.
+    // Code can show every folder of the project at once: offered first.
     let project_n = project.as_ref().map(|p| p.folders.len()).unwrap_or(0);
     if matches!(&purpose, FolderPurpose::View { kind, .. } if kind.id() == "code") && project_n > 0 && words_match(&q, &["project", "folders"]) {
         groups.push(("project", "All together".into(), vec![wire::PROJECT_FOLDERS.to_owned()]));

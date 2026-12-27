@@ -1,13 +1,10 @@
-//! Dragging a pane edge (flag `pane-drag-standard`;, on production: "something is really wrong with
-//! dragging pane edges … it pops if I move the 3rd party/core shared edge"; "I just want this edge dragging to work as
-//! expected following standard practice"). The one seam between the drag as it was and the drag as tiling editors
-//! do it: the edge follows the pointer 1:1, stops where a pane meets its least size (380 × 240), moves only its
-//! own two sides, and the layout is saved once, when the drag ends.
+//! Dragging a pane edge (flag `pane-drag-standard`) follows standard tiling-editor behavior:
+//! the edge tracks the pointer 1:1, stops where a pane meets its minimum size (380 × 240), moves only its
+//! own two sides, and saves the layout once when the drag ends.
 //!
-//! What popped: a split was named by its first pane and its direction alone. A split nested at the start of
-//! another's first part, in the same direction, has the same name (the owner's core | 3rd party split sits at the
-//! start of the outer row's first part), so dragging its edge found the outer split instead: the outer edge moved
-//! to where the pointer was over the inner split, and the edge under the pointer jumped away from it.
+//! Why nested splits previously jumped: a split was identified by its first pane and its direction alone.
+//! A split nested at the start of another's first part, in the same direction, shared that identity, so dragging
+//! its edge resolved to the outer split instead and caused the divider to jump away from the pointer.
 //!
 //! The flag is read once, when a drag starts: the drag carries the split's second name ([`Resize::second`]) only
 //! with it on, and every step of that drag asks that, not the flag.

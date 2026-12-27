@@ -21,7 +21,7 @@
 //!   build was made for (`PIONEER_HARNESS_REPO` when it was compiled: build.sh and deploy/release set it; the release
 //!   archive's build does not).
 //! - `--no-memory`: capture nothing into the memory, whatever the instance's store
-//!   (`PIONEER_CHAT_MEMORY` in its env file; turn 55). Scratch and dev hosts
+//!   (`PIONEER_CHAT_MEMORY` in its env file). Scratch and dev hosts
 //!   pass it (their chats are checks); production and test don't.
 
 use std::{net::SocketAddr, path::PathBuf};
@@ -69,7 +69,7 @@ async fn async_main() -> std::io::Result<()> {
             "--no-memory" => memory = false,
             // The after-switch check for this instance's store (`PIONEER_CHAT_MEMORY`) and its
             // `--state`: every Claude and Codex conversation on disk and every harness chat in the
-            // store up to its end, or listed; read only, then exits (turn 60). Exit 1 if any is not.
+            // store up to its end, or listed; read only, then exits. Exit 1 if any is not.
             "--memory-check" => memory_check = true,
             // Every agent's entry as JSON, for the checks generated from them; nothing starts.
             "--agents-json" => {

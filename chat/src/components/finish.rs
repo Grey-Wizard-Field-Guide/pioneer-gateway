@@ -170,7 +170,7 @@ pub fn MergeAsk(copy: String, pane: String, on_close: EventHandler<()>, on_chang
     rsx! {
         super::top_layer::TopLayer {
             div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-            div { "data-dialog": "merge-copy", "data-state": if ready { "ready" } else { "reading" }, "data-copy": "{copy}",
+            div { "data-dialog": "merge-copy", "data-display-unscaled": "yes", "data-state": if ready { "ready" } else { "reading" }, "data-copy": "{copy}",
                 class: "merge-dialog {DIALOG}", tabindex: "0",
                 onmounted: super::chat_actions::focus_on_mount,
                 onclick: move |e| e.stop_propagation(),
@@ -351,7 +351,7 @@ pub fn RemoveAsk(copy: String, pane: String, on_close: EventHandler<()>, on_chan
     rsx! {
         super::top_layer::TopLayer {
             div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-            div { "data-dialog": "remove-copy", "data-state": if i.is_some() { "ready" } else { "reading" }, "data-copy": "{copy}",
+            div { "data-dialog": "remove-copy", "data-display-unscaled": "yes", "data-state": if i.is_some() { "ready" } else { "reading" }, "data-copy": "{copy}",
                 class: "remove-dialog {DIALOG}", tabindex: "0",
                 onmounted: super::chat_actions::focus_on_mount,
                 onclick: move |e| e.stop_propagation(),

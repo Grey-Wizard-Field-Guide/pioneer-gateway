@@ -52,14 +52,14 @@ changing them.
 
 ## Opening the Editor over SSH or from another machine
 
-Pioneer 0.1.0 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
+Pioneer 0.1.1 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
 same-origin browser headers so external websites cannot connect.
 
 | What you see | Cause | Fix |
 |---|---|---|
 | Local port `8700` is already in use when running `ssh -L 8700:127.0.0.1:8700 <host>` | Another program on your desktop holds `127.0.0.1:8700`. | Forward any other free local port instead, for example `ssh -L 8799:127.0.0.1:8700 <host>`, and open `http://localhost:8799/`. Pioneer accepts any loopback port over SSH tunnels. |
 | "not this host's page" when opening by a hostname or reverse proxy | Non-loopback hostnames must match this machine's name or `gateway.allowed_hosts`. | Add the exact `host:port` in **Settings › Remote access › ALLOWED ADDRESSES** ([Settings](11-settings.md#remote-access)) and restart the Gateway. |
-| Want to access Pioneer safely from another device | 0.1.0 has no login yet (unified login and cross-component auth lands in 0.1.1). | Use an SSH tunnel (`ssh -L ...`) or share only over a private network you trust, such as Tailscale HTTPS. |
+| Want to access Pioneer safely from another device | Pioneer has no login. | Use an SSH tunnel (`ssh -L ...`) or share only over a private network you trust, such as Tailscale HTTPS. |
 
 ## The dot in the top bar isn't green
 
@@ -74,8 +74,8 @@ when chats are busy) shows the page's connection to the Gateway. Click it to ope
 
 ## An agent isn't signed in, isn't found, or is too old
 
-Open **Settings › Agents** and check the agent's status. After installing, updating or signing in, click **Check
-agents** (or restart the Gateway if you installed a new CLI).
+Open **Settings › Harnesses** and check the agent's status. After installing, updating or signing in, click **Check
+harnesses** (or restart the Gateway if you installed a new CLI).
 
 | Agent | CLI | Sign in | Version check | Install page |
 |---|---|---|---|---|
@@ -86,13 +86,13 @@ agents** (or restart the Gateway if you installed a new CLI).
 
 | Status shown | Cause | Fix |
 |---|---|---|
-| Sign in required | The agent has no login on this computer (or in its isolated Pioneer folder). | Run its sign-in command from the table above, then click **Check agents**. |
+| Sign in required | The agent has no login on this computer (or in its isolated Pioneer folder). | Run its sign-in command from the table above, then click **Check harnesses**. |
 | Not installed | The Gateway didn't find the CLI on your login shell's `PATH` when it started. | Install it from its maker's page above, then restart the Gateway. |
 | Older than supported | The installed CLI is older than this release of Pioneer requires. | Update it the way you installed it, check with `<cli> --version`, then restart the Gateway. |
-| Disabled | Its **Enabled** switch is off. | Turn **Enabled** back on in **Settings › Agents**. |
+| Disabled | Its **Enabled** switch is off. | Turn **Enabled** back on in **Settings › Harnesses**. |
 
 Pioneer never installs, updates or signs in an agent. Unless you switch an agent's **Folder** to **Isolated (Pioneer
-only)** under **Settings › Agents › Details**, each agent keeps its login in its own files, shared with every other
+only)** under **Settings › Harnesses › Details**, each agent keeps its login in its own files, shared with every other
 program on this computer that uses it.
 
 If an agent is installed outside your login shell's `PATH`, see
@@ -102,13 +102,13 @@ If an agent is installed outside your login shell's `PATH`, see
 
 | Cause | Fix |
 |---|---|
-| The agent isn't ready | Check its card in **Settings › Agents** (above). |
+| The agent isn't ready | Check its card in **Settings › Harnesses** (above). |
 | The conversation is open in another program | One conversation runs in one place at a time, so the Editor won't open a conversation that is actively running in a terminal or another editor. In the list's **Recent** tab such a conversation has a green pulsing dot and "Still running elsewhere". Close it there, then start it here. |
 | The agent refused | The reason the agent gave is in the Gateway's log (`journalctl --user -u pioneer-gateway -n 200`), around the time you tried. |
 
 ## OS file protection and Permission denied
 
-OS file protection is optional and off by default in Pioneer 0.1.0. When OS file protection is enabled in
+OS file protection is optional and off by default in Pioneer 0.1.1. When OS file protection is enabled in
 [Settings › Permissions](11-settings.md#permissions), Pioneer confines enabled agents and project services with Linux
 Landlock and a filtered `xdg-dbus-proxy` session bus.
 
@@ -117,6 +117,7 @@ Landlock and a filtered `xdg-dbus-proxy` session bus.
 | `Permission denied` on a non-secret folder outside the project (e.g. an app config folder or sibling repo) | When OS file protection is enabled, each chat is scoped to its project folder until you grant an exception. | Click **Save & restart** on the folder-exception card Pioneer shows in the chat or **Approval Tray**, or add the path under **Settings › Permissions › FOLDER EXCEPTIONS** (**R**/**W**/**X**). Restart any already-open chats that need the new access. |
 | `Permission denied` on `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.pioneer/secrets`, or Gateway state | When OS file protection is enabled, protected secret folders are blocked automatically and cannot be added as exceptions. | Run commands that need those credentials directly in your own terminal rather than pasting private keys into chat. |
 | An agent asks to run a command via `host_exec` | The command needs to run directly on the host outside OS file protection. | Review the command and approve or deny it in the chat or the **Approval Tray**. `host_exec` always requires manual approval. |
+| `sudo: a terminal is required to read the password` on Ubuntu or Debian | On Ubuntu and Debian (where `/bin/sh` is `dash`), approving a `sudo` command with a password on the host-command approval card fails. | Run the `sudo` command directly in your own terminal instead. |
 | An agent reports a desktop keyring or D-Bus error | When OS file protection is enabled and the `xdg-dbus-proxy` package is installed, Pioneer filters the session bus so only the keyring interface is reachable. | Make sure the `xdg-dbus-proxy` package is installed and your desktop keyring is unlocked, then check **Settings › Permissions** for any OS file protection warning. |
 
 ## A link doesn't open, or opens in the wrong place
@@ -126,7 +127,7 @@ Landlock and a filtered `xdg-dbus-proxy` session bus.
 | A web link opens in a browser tab, not the Browser pane | The site refuses to be shown inside another page, or its domain is on **Settings › Chat › Open in their own tab**. | Remove the domain from that list to open it in the Browser pane. A site that refuses can only open in a tab. |
 | Nothing happens on a link meant for a browser tab | The browser blocks pop-ups from the Editor. | Allow pop-ups for the Editor's address. |
 | A link doesn't change a Browser pane | The pane is locked. | Unlock it, or use the pane the link opened instead. |
-| A page Codex showed doesn't open; its chip says "outside this chat's folder" | **Pages outside the chat's folder** (**Settings › Agents › Codex › Details**) holds it back. | Choose another option there ([Agents](11-settings.md#agents)). |
+| A page Codex showed doesn't open; its chip says "outside this chat's folder" | **Pages outside the chat's folder** (**Settings › Harnesses › Codex › Details**) holds it back. | Choose another option there ([Harnesses](11-settings.md#harnesses)). |
 | A page's chip says "file not found" | The file no longer exists. | None |
 
 `Ctrl`-click opens any web link in a browser tab. `Alt`-click opens a file link in your own editor.

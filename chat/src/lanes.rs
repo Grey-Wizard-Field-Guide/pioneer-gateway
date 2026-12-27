@@ -1,4 +1,4 @@
-//! Who did what (turn 33): a chat's rows laid out as a branch graph. The supervisor's rows sit on
+//! Who did what: a chat's rows laid out as a branch graph. The supervisor's rows sit on
 //! the main line; each sub-agent branches off where it started, its steps run on its own lane, and
 //! it merges back at its result. Sub-agents that overlap in time form one group, drawn by the
 //! group's first row, with everyone's rows in that span in the order they happened.

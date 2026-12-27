@@ -61,7 +61,7 @@ What `service_start` does:
 ### OS file protection on services
 
 When OS file protection is enabled in [Settings › Permissions](11-settings.md#permissions) (optional and off by default
-in Pioneer 0.1.0), project services run under the same Linux file boundary as the agents that start them. Each service
+in Pioneer 0.1.1), project services run under the same Linux file boundary as the agents that start them. Each service
 can read and write inside its project folder and any folder exceptions you have granted, and can never read Pioneer
 secrets (`~/.pioneer/secrets`), Gateway state (`~/.pioneer/data/gateway`), or protected home folders such as `~/.ssh`,
 `~/.aws` and `~/.gnupg`.
@@ -113,17 +113,17 @@ its log.
 A service that ends by itself shows **exited** with its code and stays stopped. Nothing restarts it. Its log
 usually says why it ended.
 
-### In the Everything tab
+### Across all projects
 
-In the **Everything** tab the pane lists every project's services, grouped by project. The header shows the whole
-pool of ports instead of one project's range. Services of a deleted project that were not stopped are listed under
-its old name, marked "(deleted)".
+Switch the **Services** pane's scope toggle from **Current project** to **All projects** to list every project's
+services, grouped by project. The header shows the whole pool of ports instead of one project's range. Services of a
+deleted project that were not stopped are listed under its old name, marked "(deleted)".
 
 ## Ports
 
 Every project gets its own range of ports from one pool.
 
-- **The pool** is `gateway.service_ports` in `~/.pioneer/config`, written `"first-last"`. Unset, it is 8720–8899.
+- **The pool** is `gateway.service_ports` in `~/.pioneer/config`, written `"first-last"`. Unset, it is 8720 to 8899.
   The Gateway reads it when it starts.
 - **A project's range** is given with its first service: the next free block of 20 ports from the pool. When the
   range is full, the project gets another block.
@@ -156,8 +156,8 @@ services:
 
 ![The Delete project question, with "Stop its 2 services as well" unticked](https://pioneer-engine.com/manual/images/08-services-delete-project.png)
 
-- **Unticked (the default):** the services keep running. The Everything tab's Services pane lists them under the
-  project's old name.
+- **Unticked (the default):** the services keep running. The **Services** pane's **All projects** view lists them under
+  the project's old name.
 - **Ticked:** each of the project's services is stopped and removed. A service that is also in another project
   stays, in that project only.
 

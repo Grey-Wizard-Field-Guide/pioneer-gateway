@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OUT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / "_site"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 NAMED_KEYS = {
     "Ctrl", "Alt", "Shift", "Super", "Esc", "Enter", "Tab", "Space", "Backspace", "Delete", "Home", "End",
@@ -46,6 +46,7 @@ HOSTED_IMAGES_BASE = "https://pioneer-engine.com/manual/images/"
 def slug_links(md: str) -> str:
     md = md.replace(HOSTED_IMAGES_BASE, "images/")
     md = re.sub(r"\(README\.md([#)])", r"(index.html\1", md)
+    md = re.sub(r"\(getting-started\.md([#)])", r"(getting-started.html\1", md)
     return re.sub(r"\((\d\d-[a-z0-9-]+)\.md([#)])", r"(\1.html\2", md)
 
 
@@ -86,10 +87,33 @@ def polish(body: str) -> tuple[str, list[tuple[str, str]]]:
 
 def chapters():
     out = []
+    gs = HERE / "getting-started.md"
+    gs_added = False
     for path in sorted(HERE.glob("[0-9][0-9]-*.md")):
         md = path.read_text()
         (num, title), body = split_title(md)
-        out.append({"path": path, "num": num, "title": title, "href": path.stem + ".html", "body_md": body})
+        out.append({
+            "path": path,
+            "num": num,
+            "eyebrow": f"Chapter {num}" if num else "Guide",
+            "is_guide": num is None,
+            "title": title,
+            "href": path.stem + ".html",
+            "body_md": body,
+        })
+        if path.name == "02-install-and-first-run.md" and gs.is_file() and not gs_added:
+            gs_md = gs.read_text()
+            (_, gs_title), gs_body = split_title(gs_md)
+            out.append({
+                "path": gs,
+                "num": "Start",
+                "eyebrow": "Guide",
+                "is_guide": True,
+                "title": gs_title,
+                "href": gs.stem + ".html",
+                "body_md": gs_body,
+            })
+            gs_added = True
     return out
 
 
@@ -99,7 +123,7 @@ def sidebar(chs, current):
         on = c is current
         items.append(
             f'<li><a class="ch{" on" if on else ""}" href="{c["href"]}"{" aria-current=\"page\"" if on else ""}>'
-            f'<span class="n">{c["num"]}</span><span>{html.escape(c["title"])}</span></a></li>')
+            f'<span class="n{" guide" if c.get("is_guide") else ""}">{c["num"]}</span><span>{html.escape(c["title"])}</span></a></li>')
     home = ' on" aria-current="page' if current is None else ""
     return f"""
 <aside class="side" id="side">
@@ -155,15 +179,17 @@ def chapter_page(chs, i):
     c = chs[i]
     body, toc = polish(pandoc(slug_links(c["body_md"])))
     prev_c, next_c = (chs[i - 1] if i > 0 else None), (chs[i + 1] if i + 1 < len(chs) else None)
+    def label(ch):
+        return html.escape(ch["title"]) if ch.get("is_guide") else f'{ch["num"]}. {html.escape(ch["title"])}'
     prev_html = (f'<a class="pn prev" href="{prev_c["href"]}"><span class="pn-dir">Previous</span>'
-                 f'<span class="pn-t">{prev_c["num"]}. {html.escape(prev_c["title"])}</span></a>'
+                 f'<span class="pn-t">{label(prev_c)}</span></a>'
                  if prev_c else '<a class="pn prev" href="index.html"><span class="pn-dir">Previous</span>'
                  '<span class="pn-t">Introduction</span></a>')
     next_html = (f'<a class="pn next" href="{next_c["href"]}"><span class="pn-dir">Next</span>'
-                 f'<span class="pn-t">{next_c["num"]}. {html.escape(next_c["title"])}</span></a>' if next_c else "")
+                 f'<span class="pn-t">{label(next_c)}</span></a>' if next_c else "")
     main = f"""
 <article class="doc">
-  <p class="eyebrow">Chapter {c["num"]}</p>
+  <p class="eyebrow">{html.escape(c["eyebrow"])}</p>
   <h1>{html.escape(c["title"])}</h1>
   {body}
 </article>
@@ -181,7 +207,7 @@ def index_page(chs):
     (_, title), body = split_title(md)
     intro_md, _, contents_md = body.partition("## Contents")
     blurbs = {}
-    for m in re.finditer(r"^\d+\.\s+\[([^\]]+)\]\((\d\d-[^)]+)\.md\):\s*((?:.|\n(?!\d+\.))*)", contents_md, re.M):
+    for m in re.finditer(r"^(?:\d+\.|-)\s+\[([^\]]+)\]\(((?:\d\d-|getting-started)[^)]*)\.md\):\s*((?:.|\n(?!(?:\d+\.|-)\s+\[))*)", contents_md, re.M):
         d = " ".join(m.group(3).split())
         blurbs[m.group(2) + ".html"] = d[:1].upper() + d[1:]
     intro, _ = polish(pandoc(slug_links(intro_md)))
@@ -192,7 +218,7 @@ def index_page(chs):
     first = "<p>" + " ".join(sentences[:2])
     rest = "<p>" + " ".join(sentences[2:]) + "</p>" + rest if sentences[2:] else rest
     cards = "".join(
-        f'<a class="card" href="{c["href"]}"><span class="card-n">{c["num"]}</span>'
+        f'<a class="card" href="{c["href"]}"><span class="card-n{" guide" if c.get("is_guide") else ""}">{c["num"]}</span>'
         f'<span class="card-t">{html.escape(c["title"])}</span>'
         f'<span class="card-d">{polish(pandoc(blurbs.get(c["href"], "")))[0].removeprefix("<p class=\"lede\">").removesuffix("</p>").strip()}</span></a>'
         for c in chs)
@@ -203,7 +229,7 @@ def index_page(chs):
   <div class="hero-text">{first}</p></div>
   <div class="hero-actions">
     <a class="btn primary" href="{chs[1]["href"] if len(chs) > 1 else chs[0]["href"]}">Install Pioneer</a>
-    <a class="btn" href="{chs[0]["href"]}">What Pioneer is</a>
+    <a class="btn" href="{next((c["href"] for c in chs if c["href"] == "getting-started.html"), chs[0]["href"])}">Getting started</a>
   </div>
 </section>
 <figure class="hero-shot"><img src="images/04-split.png" alt="The Editor: the list of chats on the left, a chat with Claude Code in the middle, the Code pane on the right"></figure>

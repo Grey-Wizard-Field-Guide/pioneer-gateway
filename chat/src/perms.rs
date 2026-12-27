@@ -139,8 +139,9 @@ mod tests {
     fn settings_lists_permissions_without_legacy_approvals() {
         use crate::model::Section;
         let listed: Vec<Section> = Section::listed().collect();
-        assert_eq!(listed.len(), 14);
+        assert_eq!(listed.len(), Section::ALL.len() - 1);
         assert!(listed.contains(&Section::Permissions));
+        assert!(listed.contains(&Section::Prototypes));
         assert!(!listed.contains(&Section::Approvals));
         assert_eq!(Section::from_id("approvals"), Some(Section::Approvals));
     }

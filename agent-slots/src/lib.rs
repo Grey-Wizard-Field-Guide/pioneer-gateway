@@ -392,7 +392,7 @@ pub struct SignsIn {
     pub retry_env: &'static [(&'static str, &'static str)],
 }
 
-/// What the host adjusts for it. Since turn 111 nothing for Claude and Codex: the Editor talks to their
+/// What the host adjusts for it. nothing for Claude and Codex: the Editor talks to their
 /// adapters as a plain ACP client and takes what the protocol sends.
 #[derive(Clone, Copy)]
 pub struct Quirks {
@@ -807,7 +807,7 @@ pub struct AgentDef {
     pub look: Look,
     /// What the app says where a slot is empty.
     pub why_not: &'static [(Slot, &'static str)],
-    /// The person's own installed agent: the one its adapter starts (turn 100), or the program itself for an
+    /// The person's own installed agent: the one its adapter starts, or the program itself for an
     /// agent that speaks ACP itself; `None`: it is ours (harness-acp).
     pub own: Option<own::OwnAgent>,
     /// The settings an existing session of it keeps, read from its own record (starting never changes a

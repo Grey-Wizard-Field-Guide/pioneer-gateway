@@ -23,7 +23,7 @@
 //! sender's project with the chat's; a grant is between two projects and works both ways. Anything else is
 //! held: never the agent's input, it starts nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ impl MailConfig {
     }
 }
 
-/// One mailbox: which chat holds it.
+/// One mailbox: which chat holds it (and optional Registered Agent ownership in `roll-agent-preview`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mailbox {
     pub name: String,
@@ -81,11 +81,68 @@ pub struct Mailbox {
     /// When the chat took it (RFC 3339), and in ms: mail already in its folder then is not delivered.
     pub since: String,
     pub since_ms: u64,
+    /// Per-alias delivery watermark (ms since epoch); falls back to `since_ms` when absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alias_since_ms: BTreeMap<String, u64>,
+    /// Per-alias canonical origin folder so Privacy Mode hides aliases from private or unknown origins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alias_origin_folder: BTreeMap<String, String>,
+    /// Owning Registered Agent ID (`agt_<ulid>`), or `None` for legacy chat-bound mailboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
+    /// When true (honored ONLY while `roll-agent-preview` is ON), auto-delivery is paused while files remain untouched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 impl Mailbox {
     pub fn answers(&self, name: &str) -> bool {
         self.name == name || self.aliases.iter().any(|a| a == name)
+    }
+
+    /// Delivery watermark (ms since epoch) for `name` (either primary or an alias).
+    pub fn watermark_for(&self, name: &str) -> u64 {
+        if self.name == name {
+            self.since_ms
+        } else {
+            self.alias_since_ms.get(name).copied().unwrap_or(self.since_ms)
+        }
+    }
+
+    /// Canonical rename shared across core `mail_rename`, `handle_agents_update`, and
+    /// `mailboxes_merge` canonical swaps.
+    ///
+    /// Preserves `alias_since_ms`, `since` (formatted from the promoted watermark via
+    /// `crate::rfc3339_ms`), `since_ms`, `paused`, and records `alias_origin_folder` for
+    /// the previous primary name so its chip remains visible in Privacy Mode.
+    pub fn rename_to(
+        &mut self,
+        new_name: &str,
+        new_wm: Option<u64>,
+        origin_folder: Option<&str>,
+    ) -> String {
+        let old = self.name.clone();
+        if old == new_name {
+            if let Some(wm) = new_wm {
+                self.since_ms = wm;
+                self.since = crate::rfc3339_ms(wm);
+            }
+            return old;
+        }
+        self.alias_since_ms.insert(old.clone(), self.since_ms);
+        if let Some(folder) = origin_folder.map(str::trim).filter(|f| !f.is_empty()) {
+            self.alias_origin_folder
+                .entry(old.clone())
+                .or_insert_with(|| folder.to_owned());
+        }
+        let promoted_from_alias = self.alias_since_ms.remove(new_name);
+        let promoted_wm = new_wm.or(promoted_from_alias).unwrap_or(self.since_ms);
+        self.aliases.retain(|a| a != new_name && a != &old);
+        self.aliases.push(old.clone());
+        self.name = new_name.to_owned();
+        self.since_ms = promoted_wm;
+        self.since = crate::rfc3339_ms(promoted_wm);
+        old
     }
 }
 
@@ -791,14 +848,14 @@ mod tests {
     fn records_are_one_plain_file_each_and_read_back() {
         let d = tmp("records");
         let mut r = Records::load(&d);
-        let m = Mailbox { name: "core".into(), chat: "s1".into(), aliases: vec!["old".into()], since: "2026-11-12T00:00:00Z".into(), since_ms: 5 };
+        let m = Mailbox { name: "alpha".into(), chat: "s1".into(), aliases: vec!["old".into()], since: "2026-11-12T00:00:00Z".into(), since_ms: 5, alias_since_ms: BTreeMap::new(), alias_origin_folder: BTreeMap::new(), owner_agent_id: None, paused: false };
         r.save_mailbox(&m);
-        r.set("to-core/a.md", "held", "s1", "");
+        r.set("to-alpha/a.md", "held", "s1", "");
         let back = Records::load(&d);
         assert_eq!(back.mailboxes, vec![m.clone()]);
-        assert!(back.holder("old").is_some_and(|x| x.name == "core"));
-        assert_eq!(back.state_of("to-core/a.md"), Some("held"));
-        let text = std::fs::read_to_string(d.join("mailboxes/core.toml")).unwrap();
+        assert!(back.holder("old").is_some_and(|x| x.name == "alpha"));
+        assert_eq!(back.state_of("to-alpha/a.md"), Some("held"));
+        let text = std::fs::read_to_string(d.join("mailboxes/alpha.toml")).unwrap();
         assert!(text.starts_with("# A mailbox") && text.contains("chat = \"s1\""), "{text}");
     }
 
@@ -814,7 +871,7 @@ mod tests {
         let f = tmp(&format!("{name}-box"));
         let mut r = Records::load(&d);
         for (n, chat, aliases) in [("core", "c-core", vec![]), ("worker", "c-worker", vec!["old".to_owned()])] {
-            let m = Mailbox { name: n.into(), chat: chat.into(), aliases, since: String::new(), since_ms: 0 };
+            let m = Mailbox { name: n.into(), chat: chat.into(), aliases, since: String::new(), since_ms: 0, alias_since_ms: BTreeMap::new(), alias_origin_folder: BTreeMap::new(), owner_agent_id: None, paused: false };
             r.save_mailbox(&m);
             r.mailboxes.push(m);
         }
@@ -906,7 +963,7 @@ mod tests {
     fn named_setup(name: &str) -> (PathBuf, PathBuf, Records) {
         let (d, f, mut r) = stuck_setup(name);
         for n in ["memory", "release", "release-archive", "pioneer-3rd-party-manager"] {
-            let m = Mailbox { name: n.into(), chat: format!("c-{n}"), aliases: vec![], since: String::new(), since_ms: 0 };
+            let m = Mailbox { name: n.into(), chat: format!("c-{n}"), aliases: vec![], since: String::new(), since_ms: 0, alias_since_ms: BTreeMap::new(), alias_origin_folder: BTreeMap::new(), owner_agent_id: None, paused: false };
             r.save_mailbox(&m);
             r.mailboxes.push(m);
         }
@@ -1079,5 +1136,52 @@ mod tests {
         let k = write_refusal(&d, "b", "core", "f.md").unwrap();
         let t = std::fs::read_to_string(d.join(&k)).unwrap();
         assert!(t.starts_with("from: core\nto: b\ntype: answer\nre: f.md\n"), "{t}");
+    }
+
+    #[test]
+    fn mailbox_rename_to_preserves_watermarks_rfc3339_paused_and_origin_folder() {
+        let mut m = Mailbox {
+            name: "alpha".into(),
+            chat: "s1".into(),
+            aliases: vec!["beta".into()],
+            since: crate::rfc3339_ms(1_700_000_000_000),
+            since_ms: 1_700_000_000_000,
+            alias_since_ms: BTreeMap::from([("beta".to_owned(), 1_700_000_500_000)]),
+            alias_origin_folder: BTreeMap::from([("beta".to_owned(), "/work/proj-b".to_owned())]),
+            owner_agent_id: Some("agt_test01".into()),
+            paused: true,
+        };
+        assert_eq!(m.watermark_for("alpha"), 1_700_000_000_000);
+        assert_eq!(m.watermark_for("beta"), 1_700_000_500_000);
+        assert_eq!(m.watermark_for("other"), 1_700_000_000_000);
+
+        // Swap primary to existing alias `beta` while recording origin for previous primary `alpha`.
+        let prev = m.rename_to("beta", None, Some("/work/proj-a"));
+        assert_eq!(prev, "alpha");
+        assert_eq!(m.name, "beta");
+        assert_eq!(m.since_ms, 1_700_000_500_000);
+        assert_eq!(m.since, crate::rfc3339_ms(1_700_000_500_000));
+        assert!(m.paused, "paused state must be preserved across rename_to");
+        assert_eq!(m.aliases, vec!["alpha"]);
+        assert_eq!(m.alias_since_ms.get("alpha").copied(), Some(1_700_000_000_000));
+        assert_eq!(
+            m.alias_origin_folder.get("alpha").map(String::as_str),
+            Some("/work/proj-a"),
+            "previous primary origin folder must be recorded so its chip stays visible in Privacy Mode"
+        );
+        assert_eq!(
+            m.alias_origin_folder.get("beta").map(String::as_str),
+            Some("/work/proj-b")
+        );
+
+        // Explicit new watermark updates `since_ms` and canonical RFC-3339 `since` together.
+        let explicit_wm = 1_700_009_000_000u64;
+        let prev2 = m.rename_to("gamma", Some(explicit_wm), Some("/work/proj-b"));
+        assert_eq!(prev2, "beta");
+        assert_eq!(m.name, "gamma");
+        assert_eq!(m.since_ms, explicit_wm);
+        assert_eq!(m.since, crate::rfc3339_ms(explicit_wm));
+        assert_eq!(m.watermark_for("beta"), 1_700_000_500_000);
+        assert_eq!(m.watermark_for("alpha"), 1_700_000_000_000);
     }
 }

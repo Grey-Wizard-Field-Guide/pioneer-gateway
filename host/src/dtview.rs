@@ -146,7 +146,7 @@ pub const NOT_HELD: &str = "this memory doesn't hold this conversation";
 
 /// A chat's id in the memory: `Err` says why there is none. A Claude or Codex chat whose own file is not found (in the
 /// folder it ran in) is looked up in the memory `store` by its agent's session id ([`by_uuid`]).
-async fn chat_id(state: &Arc<HostState>, store: &str, chat: &str) -> Result<String, String> {
+pub(crate) async fn chat_id(state: &Arc<HostState>, store: &str, chat: &str) -> Result<String, String> {
     if let Some(id) = known_ids().lock().unwrap().get(chat) {
         return Ok(id.clone());
     }
@@ -395,7 +395,7 @@ fn express_body(session: &str, budget: u32, shape: Shape, start: Option<u32>, en
 
 /// Each block's text cut from the read's whole text by the `start` each cover entry carries, up to the next
 /// one's (trimmed of the joins between blocks); `None` when the memory sent no text or a block has no `start`.
-fn parts_from_text(v: &Value) -> Option<Vec<Value>> {
+pub(crate) fn parts_from_text(v: &Value) -> Option<Vec<Value>> {
     let text = v["text"].as_str()?;
     let cover = v["cover"].as_array()?;
     // `start` counts characters (the the memory service's own strings), not bytes: map each to its byte position.

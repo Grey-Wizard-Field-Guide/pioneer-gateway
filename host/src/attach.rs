@@ -1,7 +1,7 @@
-//! What the composer attaches (turn 47): a folder's entries for `@` path completion, files pasted or
+//! What the composer attaches: a folder's entries for `@` path completion, files pasted or
 //! dropped by their paths, and pasted images kept with the chat in the host's state.
 //!
-//! - **`list`:** one folder of a session's folder, resolved under `links`' rules (turn 44), so `@`
+//! - **`list`:** one folder of a session's folder, resolved under `links`' rules, so `@`
 //!   never lists what the Code view would refuse.
 //! - **`attach`:** a file manager's paths. Inside the session's folder they resolve as any path
 //!   there; outside it, a file must be under a home root with no hidden name on its way (`links`'
@@ -59,7 +59,7 @@ pub fn list(folder: &Path, dir: &str, roots: &Roots) -> Result<Vec<PathEntry>, S
     Ok(out)
 }
 
-/// `~/…` or `/…` as an absolute path (turn 48).
+/// `~/…` or `/…` as an absolute path.
 pub fn expand(p: &str) -> Option<PathBuf> {
     let p = p.trim();
     if let Some(rest) = p.strip_prefix("~/").or_else(|| (p == "~").then_some("")) {
@@ -105,7 +105,7 @@ fn safe_name(name: &str) -> String {
     if n.is_empty() { "file".into() } else { n }
 }
 
-/// A file the browser gave without a path (turn 48), kept with the chat in the host's state:
+/// A file the browser gave without a path, kept with the chat in the host's state:
 /// `uploads/<session>/<sha256, 16>/<name>`.
 pub fn upload(uploads_dir: &Path, session: &str, name: &str, data: &str) -> Result<Uploaded, String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|_| "not base64".to_string())?;
@@ -138,7 +138,7 @@ fn free_beside(p: &Path) -> PathBuf {
     (2..).map(|n| p.with_file_name(format!("{stem}-{n}{ext}"))).find(|c| !c.exists()).unwrap_or_else(|| p.to_path_buf())
 }
 
-/// Copy an upload or a file elsewhere into `folder` at `to` (turn 48). Never overwrites: a taken
+/// Copy an upload or a file elsewhere into `folder` at `to`. Never overwrites: a taken
 /// name answers `exists` with a free name to offer instead.
 pub fn copy_in(folder: &Path, uploads_dir: &Path, upload: Option<&str>, path: Option<&str>, to: &str, roots: &Roots) -> Result<Copied, String> {
     let src: PathBuf = match (upload, path) {
@@ -326,7 +326,7 @@ pub fn record_blocks(images_dir: &Path, session: &str, blocks: &[ContentBlock]) 
                 }
                 None => b.clone(),
             },
-            // An attached file's bytes stay in the upload (turn 48); the record names it.
+            // An attached file's bytes stay in the upload; the record names it.
             ContentBlock::Resource(r) => match &r.resource {
                 agent_client_protocol_schema::v1::EmbeddedResourceResource::BlobResourceContents(bl) if !bl.blob.is_empty() => {
                     let mut kept = r.clone();
@@ -406,7 +406,7 @@ pub fn image_path(images_dir: &Path, session: &str, file: &str) -> Option<PathBu
     Some(images_dir.join(session).join(file))
 }
 
-/// A kept picture (`<chat>/<file>`) copied into another chat's place (turn 108: a fork's copy of its
+/// A kept picture (`<chat>/<file>`) copied into another chat's place (a fork's copy of its
 /// original's icon): the copy's `<chat>/<file>`, or `None` when the original's file can't be read.
 pub fn copy_kept_image(images_dir: &Path, kept: &str, to_session: &str) -> Option<String> {
     let (from, name) = kept.split_once('/')?;

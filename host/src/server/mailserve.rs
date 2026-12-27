@@ -94,7 +94,7 @@ impl HostState {
         }
     }
 
-    pub(super) fn mail_changed(&self) {
+    pub(crate) fn mail_changed(&self) {
         let _ = self.to_page.send(HostToPage::MailState(self.mail_state()));
     }
 
@@ -108,17 +108,50 @@ impl HostState {
     }
 
     /// Whether the chat's project is open in the Editor: a tab of one of its projects in the layout of a
-    /// window an Editor page has open now (a chat in no project: Everything's tab).
-    fn project_open(&self, chat: &str) -> bool {
+    /// window an Editor page has open now.
+    async fn project_open(&self, chat: &str) -> bool {
+        let project_first = self.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES);
         let open: Vec<String> = self.open_windows.lock().unwrap().keys().cloned().collect();
+        let needs_places = project_first
+            && !self
+                .workspace
+                .lock()
+                .unwrap()
+                .store
+                .projects
+                .iter()
+                .any(|p| p.has(chat));
+        let places = if needs_places {
+            let folder = self
+                .sessions
+                .read()
+                .await
+                .iter()
+                .find(|e| e.session_id.0.as_ref() == chat)
+                .map(|e| e.folder.path.clone())
+                .unwrap_or_default();
+            if folder.is_empty() {
+                vec![]
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let mut at = vec![folder.clone()];
+                    if let Some(root) = crate::branches::root_of(std::path::Path::new(&folder))
+                        .map(|r| r.display().to_string())
+                    {
+                        if root != folder {
+                            at.push(root);
+                        }
+                    }
+                    at
+                })
+                .await
+                .unwrap_or_default()
+            }
+        } else {
+            vec![]
+        };
         let w = self.workspace.lock().unwrap();
-        let mine: Vec<&str> = w.store.projects.iter().filter(|p| p.has(chat)).map(|p| p.id.as_str()).collect();
-        w.store.windows.iter().filter(|(id, _)| open.contains(id)).map(|(_, win)| win).any(|win| {
-            win.tabs.iter().any(|t| match &t.project {
-                Some(p) => mine.contains(&p.as_str()),
-                None => mine.is_empty(),
-            })
-        })
+        is_project_open(&w.store, &open, chat, &places, project_first)
     }
 
     /// A held message's sender project (when a grant could be made) and why it is held.
@@ -135,7 +168,7 @@ impl HostState {
     }
 
     /// The mailbox folder, when this instance may write into it (it delivers).
-    fn mail_folder_rw(&self) -> Option<&Path> {
+    pub(crate) fn mail_folder_rw(&self) -> Option<&Path> {
         self.mail_cfg.delivers.then_some(self.mail_cfg.folder.as_path())
     }
 
@@ -163,13 +196,14 @@ impl HostState {
     }
 
     /// Every message in every held mailbox's folders, as if it had just appeared.
-    pub(super) async fn mail_scan(self: &Arc<Self>) {
+    pub(crate) async fn mail_scan(self: &Arc<Self>) {
         let Some(folder) = self.mail_folder_rw().map(Path::to_path_buf) else { return };
         let names: Vec<String> = self.mail.lock().unwrap().mailboxes.iter().flat_map(|m| std::iter::once(m.name.clone()).chain(m.aliases.clone())).collect();
         //  (`mail-signed-by-its-mailbox`): mail in a folder no chat holds goes back to its sender, once (or is listed
         // for the owner when nobody sent it).
         {
-            let unheld = self.mail.lock().unwrap().unheld_mail(&folder, &self.dev_flags);
+            let flags = self.dev_flags_snapshot();
+            let unheld = self.mail.lock().unwrap().unheld_mail(&folder, &flags);
             if !unheld.is_empty() {
                 let _one = self.mail_lock.lock().await;
                 for (key, name) in unheld {
@@ -185,7 +219,7 @@ impl HostState {
     }
 
     /// The watcher saw this path change: a new message, or a new mailbox folder.
-    pub(super) async fn mail_arrived(self: &Arc<Self>, path: PathBuf) {
+    pub(crate) async fn mail_arrived(self: &Arc<Self>, path: PathBuf) {
         let Some(folder) = self.mail_folder_rw().map(Path::to_path_buf) else { return };
         if path.is_dir() {
             if path.parent() == Some(folder.as_path()) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("to-")) {
@@ -211,19 +245,23 @@ impl HostState {
             self.mail_unheld(&folder, &key, &name);
             return;
         };
+        if holder.paused && self.flag_on(wire::devflags::ROLL_AGENT_PREVIEW) {
+            return;
+        }
         let notice = seen.as_deref() == Some("notice");
         if seen.is_some() && !notice {
             return;
         }
-        // Mail already in the folder when the chat took the mailbox is not delivered.
-        if !notice && mail::message_ms(&path) + 2000 < holder.since_ms {
+        // Mail already in the folder when the chat took the mailbox (or alias watermark) is not delivered.
+        if !notice && mail::message_ms(&path) + 2000 < holder.watermark_for(&name) {
             return;
         }
         let Some((header, words)) = mail::read_message(&path) else { return };
         // A mail whose header names no mailbox but whose file name does goes back to that sender,
         // once, and is not delivered.
         if !notice {
-            let what = self.mail.lock().unwrap().return_unsigned(&folder, &key, &holder.name, &header, &self.dev_flags);
+            let flags = self.dev_flags_snapshot();
+            let what = self.mail.lock().unwrap().return_unsigned(&folder, &key, &holder.name, &header, &flags);
             match what {
                 mail::Unsigned::Deliver => {}
                 mail::Unsigned::ReturnedBefore => return,
@@ -263,9 +301,10 @@ impl HostState {
         // A delivered mail signed with a name no chat holds: a reply to it would go nowhere. Listed for the owner
         // once; the mail itself goes in as before.
         if !notice {
+            let flags = self.dev_flags_snapshot();
             let listed = {
                 let mut r = self.mail.lock().unwrap();
-                r.unknown_sender(&header.from, &self.dev_flags).is_some_and(|why| r.list_no_sender(&key, &why))
+                r.unknown_sender(&header.from, &flags).is_some_and(|why| r.list_no_sender(&key, &why))
             };
             if listed {
                 eprintln!("mail: {key} has nobody to reply to (from {:?}); listed for the owner", header.from);
@@ -303,7 +342,7 @@ impl HostState {
             Some("archived".to_owned())
         } else if let super::RunState::Elsewhere(app) = &run {
             Some(format!("open in {app}"))
-        } else if run == super::RunState::NotRunning && !self.project_open(chat) {
+        } else if run == super::RunState::NotRunning && !self.project_open(chat).await {
             Some("project not open".to_owned())
         } else {
             None
@@ -325,7 +364,8 @@ impl HostState {
         }
         //  (`mail-signed-by-its-mailbox`): the mail tells its chat the mailbox it holds.
         let holds = self.signed_by_mailbox().then(|| self.mail.lock().unwrap().of_chat(chat).map(|m| m.name.clone())).flatten();
-        let text = mail::delivered_text(&meta, holds.as_deref(), &self.dev_flags);
+        let flags = self.dev_flags_snapshot();
+        let text = mail::delivered_text(&meta, holds.as_deref(), &flags);
         if run == super::RunState::Running && self.takes_a_prompt(chat) {
             self.mail.lock().unwrap().set(key, "sent", chat, "");
             eprintln!("mail: {key} goes into {chat}");
@@ -370,13 +410,15 @@ impl HostState {
 
     /// Whether `mail-signed-by-its-mailbox` is on.
     fn signed_by_mailbox(&self) -> bool {
-        mail::signed_by_mailbox(&self.dev_flags)
+        let flags = self.dev_flags_snapshot();
+        mail::signed_by_mailbox(&flags)
     }
 
     /// Mail in `to-<name>/`, a folder no chat reads: back to its sender once, or listed for the owner when its
     /// `from:` names no mailbox. The mail itself is never moved, deleted or rewritten. Called under `mail_lock`.
     fn mail_unheld(self: &Arc<Self>, folder: &Path, key: &str, name: &str) {
-        let what = self.mail.lock().unwrap().unheld(folder, key, name, &self.dev_flags);
+        let flags = self.dev_flags_snapshot();
+        let what = self.mail.lock().unwrap().unheld(folder, key, name, &flags);
         match what {
             mail::Unheld::Returned(p) => {
                 eprintln!("mail: {key} returned to its sender (no chat reads to-{name}/): {}", p.display());
@@ -437,7 +479,7 @@ impl HostState {
                     Some(false) => {
                         let elsewhere = self.sessions.read().await.iter().any(|e| e.session_id == sid && e.elsewhere.is_some());
                         let was_elsewhere = self.mail.lock().unwrap().ledger.get(&key).is_some_and(|e| e.why.starts_with("open in"));
-                        !elsewhere && (self.connections.read().await.contains_key(&sid) || self.project_open(&chat) || was_elsewhere)
+                        !elsewhere && (self.connections.read().await.contains_key(&sid) || self.project_open(&chat).await || was_elsewhere)
                     }
                 }
             };
@@ -446,6 +488,20 @@ impl HostState {
                 continue;
             }
             let _one = self.mail_lock.lock().await;
+            // Re-check ledger entry after acquiring `mail_lock` to eliminate stale-snapshot double delivery.
+            let still_waiting = {
+                let r = self.mail.lock().unwrap();
+                let entry_ok = r
+                    .ledger
+                    .get(&key)
+                    .is_some_and(|e| e.state == "waiting" && e.chat == chat);
+                let paused = self.flag_on(wire::devflags::ROLL_AGENT_PREVIEW)
+                    && r.of_chat(&chat).is_some_and(|m| m.paused);
+                entry_ok && !paused
+            };
+            if !still_waiting {
+                continue;
+            }
             let Some(meta) = self.mail_meta_of(&folder, &key) else {
                 self.mail.lock().unwrap().set(&key, "done", &chat, "");
                 self.mail_changed();
@@ -704,7 +760,17 @@ impl HostState {
             return Err(format!("\u{201c}{name}\u{201d} is held by \u{201c}{who}\u{201d}"));
         }
         let shown = self.chat_name(chat).await;
-        let m = Mailbox { name: name.into(), chat: chat.into(), aliases: vec![], since: crate::now_rfc3339(), since_ms: crate::workspace::now_ms() };
+        let m = Mailbox {
+            name: name.into(),
+            chat: chat.into(),
+            aliases: vec![],
+            since: crate::now_rfc3339(),
+            since_ms: crate::workspace::now_ms(),
+            alias_since_ms: std::collections::BTreeMap::new(),
+            alias_origin_folder: std::collections::BTreeMap::new(),
+            owner_agent_id: None,
+            paused: false,
+        };
         {
             let mut r = self.mail.lock().unwrap();
             r.save_mailbox(&m);
@@ -726,22 +792,37 @@ impl HostState {
         if let Some(who) = self.taken_by(name, chat).await {
             return Err(format!("\u{201c}{name}\u{201d} is held by \u{201c}{who}\u{201d}"));
         }
-        let shown = self.chat_name(chat).await;
+        let (mut shown, origin_folder) = {
+            let list = self.sessions.read().await;
+            let sess = list.iter().find(|e| e.session_id.0.as_ref() == chat);
+            let shown = sess
+                .map(|e| e.shown_name())
+                .unwrap_or_else(|| "another chat".into());
+            let folder = sess.map(|e| crate::features::roll_adapter::canonical_folder_str(&e.folder.path));
+            (shown, folder)
+        };
         let old = {
+            let _mail_gate = self.mail_lock.lock().await;
             let mut r = self.mail.lock().unwrap();
+            if r.holder(name).is_some_and(|m| m.chat != chat) {
+                return Err(format!("\u{201c}{name}\u{201d} is already held by another chat"));
+            }
             let i = r.mailboxes.iter().position(|m| m.chat == chat).ok_or("this chat has no mailbox")?;
             let old = r.mailboxes[i].name.clone();
             if old == name {
                 return Ok(());
             }
-            let m = &mut r.mailboxes[i];
-            m.aliases.retain(|a| a != name);
-            m.aliases.push(old.clone());
-            m.name = name.into();
-            let m = m.clone();
-            r.remove_mailbox_file(&old);
+            if let Some(ref aid) = r.mailboxes[i].owner_agent_id {
+                if let Some(aname) = crate::features::roll_adapter::owner_agent_name(&self.state_dir, aid) {
+                    shown = aname;
+                }
+            }
+            let prev = r.mailboxes[i].rename_to(name, None, origin_folder.as_deref());
+            let m = r.mailboxes[i].clone();
+            // Write new canonical mailbox record BEFORE removing the old file (crash-safe order).
             r.save_mailbox(&m);
-            old
+            r.remove_mailbox_file(&prev);
+            prev
         };
         if let Some(f) = self.mail_folder_rw() {
             let _ = std::fs::create_dir_all(f.join(format!("to-{name}")));
@@ -806,9 +887,140 @@ impl HostState {
     }
 }
 
+/// Pure host mail openness check:
+/// - Flag OFF: legacy rule (matches project tab, or `project: None` tab when `mine.is_empty()`).
+/// - Flag ON (`project_first == true`): ignores dormant `project: None` tabs on disk. For a chat
+///   with `mine.is_empty()`, counts open if any holding project (via `places`, including worktree
+///   main repo) has an open tab in an open window, or — for truly folder-unheld unassigned chats —
+///   whenever any Editor window is open.
+pub(crate) fn is_project_open(
+    store: &crate::workspace::Store,
+    open_windows: &[String],
+    chat: &str,
+    chat_places: &[String],
+    project_first: bool,
+) -> bool {
+    let mine: Vec<&str> = store
+        .projects
+        .iter()
+        .filter(|p| p.has(chat))
+        .map(|p| p.id.as_str())
+        .collect();
+    if !project_first {
+        return store
+            .windows
+            .iter()
+            .filter(|(id, _)| open_windows.contains(id))
+            .map(|(_, win)| win)
+            .any(|win| {
+                win.tabs.iter().any(|t| match &t.project {
+                    Some(p) => mine.contains(&p.as_str()),
+                    None => mine.is_empty(),
+                })
+            });
+    }
+
+    let has_open_tab_for = |targets: &[&str]| -> bool {
+        store
+            .windows
+            .iter()
+            .filter(|(id, _)| open_windows.contains(id))
+            .map(|(_, win)| win)
+            .any(|win| {
+                win.tabs
+                    .iter()
+                    .any(|t| t.project.as_deref().is_some_and(|p| targets.contains(&p)))
+            })
+    };
+
+    if !mine.is_empty() {
+        return has_open_tab_for(&mine);
+    }
+
+    let holding: Vec<&str> = store
+        .projects
+        .iter()
+        .filter(|p| {
+            chat_places.iter().any(|f| {
+                !f.is_empty()
+                    && (p.holds(f)
+                        || wire::safeshare::copy_root(f).is_some_and(|r| p.holds(r)))
+            })
+        })
+        .map(|p| p.id.as_str())
+        .collect();
+    if !holding.is_empty() {
+        has_open_tab_for(&holding)
+    } else {
+        !open_windows.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod mailserve_tests {
     use super::*;
+    use crate::workspace::{Store, WindowEntry};
+    use wire::{Layout, Project, WorkspaceTab};
+
+    fn mk_tab(id: &str, project: Option<&str>) -> WorkspaceTab {
+        WorkspaceTab {
+            id: id.into(),
+            project: project.map(str::to_owned),
+            layout: Layout::Pane { id: "p".into(), session: None, widget: None, locked: false },
+            focused: "p".into(),
+            floats: vec![],
+        }
+    }
+
+    #[test]
+    fn project_open_ignores_dormant_everything_and_checks_holding_or_unheld_fallback() {
+        let mut store = Store::default();
+        store.projects.push(Project {
+            id: "proj-a".into(),
+            name: "A".into(),
+            folders: vec!["/repo/a".into()],
+            chats: vec!["c-in-a".into()],
+            ..Default::default()
+        });
+        store.projects.push(Project {
+            id: "proj-b".into(),
+            name: "B".into(),
+            folders: vec!["/repo/b".into()],
+            chats: vec![],
+            ..Default::default()
+        });
+        // Window w1 has a dormant on-disk `everything` tab plus `proj-b` open (NOT `proj-a`).
+        store.windows.insert(
+            "w1".into(),
+            WindowEntry {
+                tabs: vec![mk_tab("everything", None), mk_tab("t-b", Some("proj-b"))],
+                active: "t-b".into(),
+                used: 1,
+                seen: 1,
+                safe_share: false,
+            },
+        );
+        let open = vec!["w1".to_owned()];
+
+        // Assigned chat in proj-a is closed (only proj-b tab is open).
+        assert!(!is_project_open(&store, &open, "c-in-a", &["/repo/a".into()], true));
+
+        // Unassigned chat in /repo/a (held by proj-a) or worktree of /repo/a:
+        // dormant `everything` tab is IGNORED -> closed because proj-a tab is not open.
+        assert!(!is_project_open(&store, &open, "c-unassigned-a", &["/repo/a/sub".into()], true));
+        assert!(!is_project_open(&store, &open, "c-wt-a", &["/tmp/wt".into(), "/repo/a".into()], true));
+        // Whereas Flag-OFF would have matched the `everything` tab!
+        assert!(is_project_open(&store, &open, "c-unassigned-a", &["/repo/a/sub".into()], false));
+
+        // Unassigned chat in /repo/b (or worktree of /repo/b): proj-b IS open -> counts open!
+        assert!(is_project_open(&store, &open, "c-unassigned-b", &["/repo/b".into()], true));
+        assert!(is_project_open(&store, &open, "c-wt-b", &["/repo/b-worktrees/fix".into()], true));
+
+        // Truly folder-unheld unassigned chat (e.g., ancestor folder or post-Default deletion):
+        // counts open whenever any Editor window is open, and closed when zero windows are open.
+        assert!(is_project_open(&store, &open, "c-unheld", &["/repo".into()], true));
+        assert!(!is_project_open(&store, &[], "c-unheld", &["/repo".into()], true));
+    }
 
     #[tokio::test]
     async fn mail_create_is_refused_from_unrendered_connections() {
@@ -855,6 +1067,184 @@ mod mailserve_tests {
             .await
             .unwrap_err();
         assert!(err.contains("not taken"), "expected rendered-page refusal, got: {err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mail_rename_flag_off_preserves_watermarks_origin_and_writes_new_before_old_removal() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-mailserve-rename-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let state_dir = base.join("state");
+        let work_dir = base.join("work/alpha");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let cfg = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir: base.clone(),
+            registry: crate::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: state_dir.clone(),
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: base.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base.join("mail"),
+                folder_from: "test".into(),
+                delivers: true,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("services"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        let host = HostState::new(&cfg);
+        let sess: wire::SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "s-ren",
+            "agent": "codex",
+            "kind": "codex",
+            "folder": crate::folder(&work_dir),
+            "title": "Rename Chat",
+            "state": wire::SessionState::Idle,
+            "updated_at": crate::now_rfc3339(),
+        }))
+        .unwrap();
+        host.sessions.write().await.push(sess);
+
+        host.mail_create("s-ren", "first-box").await.unwrap();
+        let orig_wm = host.mail.lock().unwrap().holder("first-box").unwrap().since_ms;
+        host.mail_rename("s-ren", "second-box").await.unwrap();
+
+        let r = host.mail.lock().unwrap();
+        let mb = r.holder("second-box").expect("renamed mailbox");
+        assert_eq!(mb.name, "second-box");
+        assert_eq!(mb.aliases, vec!["first-box"]);
+        assert_eq!(mb.watermark_for("first-box"), orig_wm);
+        assert!(
+            mb.alias_origin_folder
+                .get("first-box")
+                .is_some_and(|p| p.ends_with("work/alpha")),
+            "mail_rename must record alias_origin_folder even with feature flags OFF"
+        );
+        assert!(state_dir.join("mailboxes/second-box.toml").exists());
+        assert!(!state_dir.join("mailboxes/first-box.toml").exists());
+        drop(r);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mail_retry_waiting_rechecks_ledger_after_acquiring_mail_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-mailserve-retry-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let state_dir = base.join("state");
+        let mail_dir = base.join("mail");
+        let work_dir = base.join("work/proj");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(mail_dir.join("to-inbox")).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(
+            mail_dir.join("to-inbox/peer-ping.md"),
+            "from: sender\nto: inbox\ntype: request\nre: -\nneeds-reply: no\ntouches: -\n\nHello.\n",
+        )
+        .unwrap();
+
+        let cfg = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir: base.clone(),
+            registry: crate::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir,
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: base.clone(),
+            mail: crate::mail::MailConfig {
+                folder: mail_dir,
+                folder_from: "test".into(),
+                delivers: true,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("services"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        let host = HostState::new(&cfg);
+        let sess: wire::SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "s-wait",
+            "agent": "codex",
+            "kind": "codex",
+            "folder": crate::folder(&work_dir),
+            "title": "Waiting Chat",
+            "state": wire::SessionState::Idle,
+            "updated_at": crate::now_rfc3339(),
+        }))
+        .unwrap();
+        host.sessions.write().await.push(sess);
+        host.open_windows.lock().unwrap().insert("w1".into(), 1);
+        host.workspace.lock().unwrap().store.windows.insert(
+            "w1".into(),
+            crate::workspace::WindowEntry {
+                tabs: vec![mk_tab("everything", None)],
+                active: "everything".into(),
+                used: 1,
+                seen: 1,
+                safe_share: false,
+            },
+        );
+        host.mail
+            .lock()
+            .unwrap()
+            .set("to-inbox/peer-ping.md", "waiting", "s-wait", "project not open");
+
+        // Hold `mail_lock` while `mail_retry_waiting` starts, transition ledger to `"done"`,
+        // then release `mail_lock` -> `mail_retry_waiting` MUST re-check and NOT re-queue!
+        let gate = host.mail_lock.lock().await;
+        let h2 = host.clone();
+        let retry_task = tokio::spawn(async move {
+            h2.mail_retry_waiting().await;
+        });
+        tokio::task::yield_now().await;
+        host.mail
+            .lock()
+            .unwrap()
+            .set("to-inbox/peer-ping.md", "done", "s-wait", "");
+        drop(gate);
+        retry_task.await.unwrap();
+
+        assert_eq!(
+            host.mail.lock().unwrap().state_of("to-inbox/peer-ping.md"),
+            Some("done"),
+            "mail_retry_waiting must re-check ledger under mail_lock and never double-deliver"
+        );
+        assert!(
+            host.queues.lock().unwrap().get("s-wait").is_none_or(|q| q.is_empty()),
+            "no duplicate mail may be queued after ledger transitioned to done"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -33,7 +33,7 @@ pub enum AddTarget {
     Widget(String),
 }
 
-/// What Open… is open for (turn 40): anything, or choosing a folder.
+/// What Open… is open for: anything, or choosing a folder.
 #[derive(Clone, PartialEq, Debug)]
 pub enum OpenMode {
     Anything,
@@ -56,6 +56,7 @@ pub enum FolderPurpose {
 /// A section of Settings, in the order the view lists them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Section {
+    Harnesses,
     Agents,
     Folders,
     Approvals,
@@ -71,19 +72,21 @@ pub enum Section {
     Memory,
     Messaging,
     Gateway,
+    Prototypes,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 15] = [
-        Section::Agents, Section::Folders, Section::Approvals, Section::Permissions, Section::Appearance, Section::Folding, Section::Chat, Section::SafeShare,
-        Section::Dictation, Section::Notifications, Section::Keyboard, Section::Memory, Section::Messaging, Section::Gateway,
+    pub const ALL: [Section; 17] = [
+        Section::Harnesses, Section::Agents, Section::Folders, Section::Approvals, Section::Permissions, Section::Appearance, Section::Folding, Section::Chat, Section::SafeShare,
+        Section::Dictation, Section::Notifications, Section::Keyboard, Section::Memory, Section::Messaging, Section::Gateway, Section::Prototypes,
         Section::About,
     ];
 
     /// As kept in the Settings pane's record.
     pub fn id(self) -> &'static str {
         match self {
+            Section::Harnesses => "harnesses",
             Section::Agents => "agents",
             Section::Folders => "folders",
             Section::Approvals => "approvals",
@@ -98,12 +101,14 @@ impl Section {
             Section::Memory => "memory",
             Section::Messaging => "messaging",
             Section::Gateway => "gateway",
+            Section::Prototypes => "prototypes",
             Section::About => "about",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Section::Harnesses => "Harnesses",
             Section::Agents => "Agents",
             Section::Folders => "Folders",
             Section::Approvals => "Approvals",
@@ -118,6 +123,7 @@ impl Section {
             Section::Memory => "Memory",
             Section::Messaging => "Messaging",
             Section::Gateway => "Remote access",
+            Section::Prototypes => "Prototypes",
             Section::About => "About",
         }
     }
@@ -158,14 +164,16 @@ pub enum PageAction {
     Shortcuts,
     /// Safe-Share this window (Alt H): on only; a click on its badge turns it off.
     SafeShare,
-    /// The focused chat's paperclip (turn 47).
+    /// The focused chat's paperclip.
     Attach,
-    /// Hide or show the list (turn 48).
+    /// Hide or show the list.
     ToggleRail,
     /// Settings: `Ctrl,`, the top bar's gear.
     Settings,
     /// Settings at one section (Open… lists each).
     SettingsAt(Section),
+    /// Open or focus the Agent Roster workspace pane (strictly while `roll-agent-preview` is on).
+    OpenAgentRoster,
     /// Text sizes, all three together: `Ctrl +`, `Ctrl −`, `Ctrl 0`.
     TextBigger,
     TextSmaller,
@@ -179,10 +187,10 @@ pub enum PageAction {
 pub enum ChatIntent {
     /// Send a prompt in a session (ACP `session/prompt`).
     Prompt { session_id: SessionId, text: String },
-    /// A prompt with attachments (turn 47): images, files and `@` references, as ACP blocks after
+    /// A prompt with attachments: images, files and `@` references, as ACP blocks after
     /// the text.
     PromptWith { session_id: SessionId, text: String, blocks: Vec<ContentBlock> },
-    /// A file the agent named, opened in a new Code view to the right of the focused pane (turn 48).
+    /// A file the agent named, opened in a new Code view to the right of the focused pane.
     OpenFileRight { session_id: String, rel: String, line: Option<u32> },
     /// Stop the running turn (ACP `session/cancel`).
     Cancel { session_id: SessionId },
@@ -191,6 +199,10 @@ pub enum ChatIntent {
     NewSession { folder: String, agent: AgentId, project: Option<String> },
     /// Show another session (local; the mount swaps which log the thread reads).
     Open { session_id: SessionId },
+    /// Roll completion: swap any pane currently showing `old_session_id` (even if locked, keeping
+    /// its lock ON) to `new_session_id` and focus it; otherwise open in an unlocked focused pane
+    /// or split beside a locked pane showing a different chat.
+    OpenRolled { old_session_id: Option<SessionId>, new_session_id: SessionId },
     /// Answer a permission request with one of the agent's own options.
     Answer { session_id: SessionId, tool_call_id: String, request_id: RequestId, option_id: String },
     /// An answer to a card with Pioneer's answers (`pioneer-permission-overrides`): the agents an Always allow is for.
@@ -214,7 +226,7 @@ pub enum ChatIntent {
     Revoke { rule_id: String },
     /// The mode new sessions of an agent start in, in a folder.
     SetStartMode { folder: String, agent: AgentId, mode: String },
-    /// The chat's ⋯ → Icon… (turn 108): its icon picker, above the message box of `pane` (the pane whose
+    /// The chat's ⋯ → Icon…: its icon picker, above the message box of `pane` (the pane whose
     /// header menu it was; from the list, the pane showing the chat, else the focused pane, opened there).
     PickIcon { session_id: SessionId, pane: Option<String> },
     /// Open, refresh or close the review of a session's changes.
@@ -239,14 +251,14 @@ pub enum ChatIntent {
     BrowserStep { pane: String, to: u32 },
     /// Add a domain to Settings' "Open in their own tab" list, or take it off.
     OwnTab { domain: String, add: bool },
-    /// A pane's widget (turn 35): Git or Code bound to a folder (`None` kind: a chat pane again);
+    /// A pane's widget: Git or Code bound to a folder (`None` kind: a chat pane again);
     /// `open` replaces the Code widget's open files when given.
     PaneWidget { pane: String, kind: Option<wire::WidgetKind>, folder: Option<String>, open: Option<Vec<String>> },
     /// Change what a pane shows (turns 38, 39): `to` is a registry id ("chat", "git", …). A widget
     /// keeps the folder; from a chat it takes its folder; to a chat it offers that folder's chats.
     /// The chat that leaves the pane keeps running in the list.
     ChangePane { pane: String, to: String },
-    /// Clear a pane's view (turn 42): the pane goes empty; its chat or folder is untouched.
+    /// Clear a pane's view: the pane goes empty; its chat or folder is untouched.
     ClearView { pane: String },
     /// Show another of the same kind in a pane: Open… for a chat, the folder chooser for a view.
     ShowAnother { pane: String },
@@ -254,7 +266,7 @@ pub enum ChatIntent {
     MovePane { pane: String },
     /// Lock or unlock a pane: while locked, the list, Open… and links never replace what it shows.
     LockPane { pane: String, on: bool },
-    /// Open… opened in a mode, or closed (`None`) (turn 40).
+    /// Open… opened in a mode, or closed (`None`).
     OpenBox(Option<OpenMode>),
     /// One of the page's actions, from its key, Open… or a button.
     Act(PageAction),
@@ -286,7 +298,7 @@ pub enum ChatIntent {
     /// The viewer over a chat's Open in Code: the picture in Code beside the chat, as a click
     /// on it did before the viewer.
     PictureInCode { folder: String, path: String, from_pane: Option<String> },
-    /// Add a folder (turn 37): the folder browser, for the open tab's project (or the Folders list in
+    /// Add a folder: the folder browser, for the open tab's project (or the Folders list in
     /// Everything); `project` names another target.
     AddFolder { project: Option<Option<String>> },
     /// Take a folder off the open tab's project, or off the Folders list in Everything. No
@@ -302,7 +314,7 @@ pub enum ChatIntent {
     Rehydrate { session_id: SessionId, row_id: u64, from: u64, to: u64 },
     /// Write a message while the agent works: it waits as a chip and goes when the turn ends.
     Queue { session_id: SessionId, text: String, blocks: Vec<ContentBlock> },
-    /// Tell the running turn now (turn 46): the queued messages not yet told go to the supervisor as
+    /// Tell the running turn now: the queued messages not yet told go to the supervisor as
     /// new information at its next step; running sub-agents go on.
     TellNow { session_id: SessionId },
     /// Drop a queued message, or send it now (stopping the running turn first).
@@ -354,7 +366,7 @@ pub enum ChatIntent {
     LoadRecent { offset: u32, query: String, folders: Option<Vec<String>>, kind: Option<wire::AgentKind> },
     /// Bring a Claude Code or Codex conversation found on the machine into this manager and start it.
     ImportChat { source: String, id: String },
-    /// "Add to this project" (turn 41): bring a conversation into the open tab's view, shut down,
+    /// "Add to this project": bring a conversation into the open tab's view, shut down,
     /// starting nothing. `source` is "chat" for a chat already here; `folder` is its folder, which
     /// joins the project (or the list, in Everything) if it is missing.
     BringIn { source: String, id: String, folder: String },
@@ -365,7 +377,7 @@ pub enum ChatIntent {
     UndoRemove { session_id: SessionId, project: String },
     /// The move-over's review answered with Keep all: the chats still under review stay on the list.
     KeepReview { project: String },
-    /// "Get recent" on an empty folder (turn 41): Recent, narrowed to that folder's conversations.
+    /// "Get recent" on an empty folder: Recent, narrowed to that folder's conversations.
     GetRecent { folder: String },
     /// Read a conversation that can't be continued here (a terminal run, a Zed thread).
     OpenReadOnly { row: wire::RecentRow },
@@ -530,8 +542,12 @@ pub struct Gate {
     pub category: String,
     pub tool: String,
     pub command: Option<String>,
-    /// When the gate opened (ms since epoch), for "waiting on you · 0:42".
+    /// When the gate opened (ms since epoch), for "waiting on you · 0:42" and countdowns.
     pub since_ms: f64,
+    /// Authoritative server timeout window in seconds (`_meta.agentChatTimeoutSecs`), when server-timed.
+    pub timeout_secs: Option<u64>,
+    /// Authoritative server UTC epoch ms deadline (`_meta.agentChatDeadlineMs`), when server-timed.
+    pub deadline_ms: Option<u64>,
     /// A card the Editor shaped with Pioneer's answers (its request's `_meta.pioneerCard`, set only by the Gateway).
     pub pioneer: bool,
     /// How the Gateway judged the command or read (`_meta.pioneerRisk`, only on a Pioneer card; `always-allow-by-risk`).
@@ -666,6 +682,9 @@ impl ToolInfo {
         }
         if let Some(s) = &f.status {
             self.status = self.status.after(s);
+            if matches!(s, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                self.gate = None;
+            }
         }
         if let Some(c) = &f.content {
             if !c.is_empty() {
@@ -715,8 +734,8 @@ impl SubagentInfo {
 /// One row of the thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
-    /// `mid_turn`: told to a running turn as new information (turn 46); `atts`: its images and
-    /// files (turn 47).
+    /// `mid_turn`: told to a running turn as new information; `atts`: its images and
+    /// files.
     User { text: String, mid_turn: bool, atts: Vec<Att> },
     /// Mail the Gateway Service brought in: drawn as a card on the left, never as the owner's
     /// message.
@@ -744,7 +763,7 @@ pub enum Row {
     Evicted { thought: bool, bytes: usize },
 }
 
-/// What a person's message carried besides its words (turn 47).
+/// What a person's message carried besides its words.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Att {
     /// An image: its address (`/images/…` once recorded, a `data:` address as sent) and token.
@@ -845,7 +864,7 @@ pub struct SessionLog {
     /// agent's replay that arrives first (Codex's `session/load`) is not shown twice.
     pub awaiting_history: CopyValue<bool>,
     buffered: CopyValue<Vec<(SessionUpdate, Option<u64>, Option<f64>, bool)>>,
-    /// The event being applied was told mid-turn (turn 46).
+    /// The event being applied was told mid-turn.
     cur_mid: CopyValue<bool>,
     /// The highest host sequence number applied: an update at or below it is already shown.
     newest_seq: CopyValue<Option<u64>>,
@@ -857,7 +876,7 @@ pub struct SessionLog {
     /// Each queued message's attachments (its pictures, files and `@` paths), parallel to `queue`:
     /// one taken back by Esc comes back into the box with them.
     pub queue_blocks: CopyValue<Vec<Vec<agent_client_protocol_schema::v1::ContentBlock>>>,
-    /// Which queued messages were told mid-turn (turn 46), parallel to `queue`.
+    /// Which queued messages were told mid-turn, parallel to `queue`.
     pub queue_mid: Signal<Vec<bool>>,
     /// Which queued messages are mail, by their sender, parallel to `queue`.
     pub queue_mail: Signal<Vec<Option<String>>>,
@@ -879,17 +898,18 @@ pub struct SessionLog {
     pub keep: Signal<bool>,
     /// A sub-agent's title and task from its parent's entry, as the host read them.
     pub about: Signal<Option<crate::wire::SubagentAbout>>,
-    /// The message not sent yet (turn 63): the chat's, not one box's, so every box showing the chat
+    /// The message not sent yet: the chat's, not one box's, so every box showing the chat
     /// shows it and it outlives any of them; kept in the page's local storage (`drafts.rs`).
     pub draft: Signal<crate::drafts::Draft>,
     /// Up in an empty box (prompt recall): which prompt back is shown (1 = the latest) and what was
     /// put in. The chat's, as the text it put in is; it steers Up and Down only while the draft still
     /// holds exactly that.
     pub recall: Signal<Option<(usize, String)>>,
-    /// A dictation going into this chat's draft: what the draft held and where the words go in, for
-    /// the dictation it belongs to (its generation). Kept here, so a box put back mid-dictation goes
-    /// on from it rather than putting the words so far in twice.
-    pub dictation_base: Signal<Option<(String, usize, u32)>>,
+    /// A dictation going into this chat's draft: what the draft held and the selection range
+    /// `[start..end]` where the words go in, for the dictation it belongs to (its generation).
+    /// Kept here, so a box put back mid-dictation goes on from it rather than putting the words
+    /// so far in twice.
+    pub dictation_base: Signal<Option<(crate::dictation_queue::DictationAnchor, u32)>>,
     /// Number of queued voice dictation clips currently transcribing/waiting for this session (`dictation-queue`).
     pub dictation_pending: Signal<usize>,
     /// Latest queued dictation error for this session, if any (`dictation-queue`).
@@ -916,11 +936,12 @@ pub struct SessionLog {
     pub shows: Signal<Vec<(wire::shows::VisRef, String)>>,
 }
 
-/// Monotonic post-commit dictation caret target.
+/// Monotonic post-commit dictation caret/selection target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DictationCaret {
     pub seq: u64,
     pub byte_offset: usize,
+    pub selection_end: usize,
     pub spliced_at_anchor: bool,
 }
 
@@ -1022,11 +1043,17 @@ impl SessionLog {
 
     /// Signal a monotonic post-commit dictation caret offset to any mounted composer showing this chat.
     pub fn set_dictation_caret(&self, byte_offset: usize, spliced_at_anchor: bool) {
+        self.set_dictation_selection(byte_offset, byte_offset, spliced_at_anchor);
+    }
+
+    /// Signal a monotonic post-commit/revert dictation selection range to any mounted composer showing this chat.
+    pub fn set_dictation_selection(&self, start_byte: usize, end_byte: usize, spliced_at_anchor: bool) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let end_byte = end_byte.max(start_byte);
         let mut c = self.dictation_caret;
-        c.set(Some(DictationCaret { seq, byte_offset, spliced_at_anchor }));
+        c.set(Some(DictationCaret { seq, byte_offset: start_byte, selection_end: end_byte, spliced_at_anchor }));
     }
 
     /// The chat was rewound to the person's message numbered `seq`: its rows from that message
@@ -1192,13 +1219,14 @@ impl SessionLog {
 
     /// The host says the turn ended; once per turn, whichever page sent it.
     pub fn turn_note_ended(&self, stop: Option<StopReason>, error: Option<String>) {
-        if !matches!(*self.turn.peek(), TurnState::Running | TurnState::Stopping) {
-            return;
-        }
-        match (stop, error) {
-            (Some(r), _) => self.turn_ended(r),
-            (None, Some(e)) => self.failed(e),
-            (None, None) => self.turn_ended(StopReason::EndTurn),
+        let action = {
+            let cur = self.turn.peek().clone();
+            resolve_turn_end(&cur, stop, error)
+        };
+        match action {
+            TurnEndAction::Ignore => {}
+            TurnEndAction::End(r) => self.turn_ended(r),
+            TurnEndAction::Fail(e) => self.failed(e),
         }
     }
 
@@ -1303,6 +1331,53 @@ impl SessionLog {
             }
         }
         self.apply_at(update, seq, at, mid)
+    }
+
+    /// Apply a frame-coalesced text or thought chunk while preserving the exact `(first_seq,
+    /// last_seq)` and `(first_at, last_at)` span boundaries of the merged chunks.
+    pub fn apply_coalesced_chunk(
+        &self,
+        update: &SessionUpdate,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        first_at: Option<f64>,
+        last_at: Option<f64>,
+        mid: bool,
+    ) -> Option<(SessionId, String)> {
+        if !*self.awaiting_history.peek() {
+            if let Some(s) = first_seq {
+                if self.newest_seq.peek().is_some_and(|n| s <= n) {
+                    // Already covered by an earlier event or history page: do not advance
+                    // `newest_seq` to `last_seq` when the coalesced payload was skipped.
+                    return None;
+                }
+            }
+        }
+        let r = self.apply_seq_mid(update, first_seq, first_at, mid);
+        if !*self.awaiting_history.peek() && (last_seq != first_seq || last_at != first_at) {
+            if let Some(s) = last_seq {
+                let advance = self.newest_seq.peek().is_none_or(|n| s > n);
+                if advance {
+                    let mut n = self.newest_seq;
+                    n.set(Some(s));
+                }
+            }
+            if let Some(id) = self.ids.peek().last().copied() {
+                let mut cur_seq = self.cur_seq;
+                let mut cur_at = self.cur_at;
+                cur_seq.set(last_seq);
+                cur_at.set(last_at);
+                self.touch_span(id);
+                cur_seq.set(None);
+                cur_at.set(None);
+            }
+        }
+        r
+    }
+
+    /// The highest recorded sequence number already applied to this log, if any.
+    pub fn newest_recorded_seq(&self) -> Option<u64> {
+        *self.newest_seq.peek()
     }
 
     fn apply_at(&self, update: &SessionUpdate, seq: Option<u64>, at: Option<f64>, mid: bool) -> Option<(SessionId, String)> {
@@ -1633,7 +1708,7 @@ impl SessionLog {
         self.push_user_with(text, vec![]);
     }
 
-    /// The person's message with what it carries (turn 47).
+    /// The person's message with what it carries.
     pub fn push_user_with(&self, text: String, atts: Vec<Att>) {
         let mut cur = self.cur_at;
         cur.set(Some(now_ms()));
@@ -1726,7 +1801,7 @@ impl SessionLog {
                 }
             }
             // The client draws its own prompt when it sends it; a user chunk is a replay. One told
-            // mid-turn (turn 46) is drawn where it landed, while the turn runs; so is one sent from
+            // mid-turn is drawn where it landed, while the turn runs; so is one sent from
             // another page while the turn was held (the sending page is running again).
             // Mail: its own card, whatever the turn is doing (a page never sends one itself).
             SessionUpdate::UserMessageChunk(c) if wire::mail_of(c).is_some() => {
@@ -1948,7 +2023,7 @@ impl SessionLog {
         }
     }
 
-    /// A message between this chat and another (the protocol's `session_message`, turn 111: Claude's
+    /// A message between this chat and another (the protocol's `session_message`: Claude's
     /// adapter sends a sub-agent's task and its reply so, each under both chats). This chat's own message
     /// to one of its sub-agents is that sub-agent's task, shown on its card; its message to anyone else is
     /// its reply (a sub-agent's, to its parent), drawn as its words. A message it receives is drawn by
@@ -1995,13 +2070,18 @@ impl SessionLog {
         let agent = self.entry.peek().agent.0.clone();
         let meta = request.tool_call.meta.as_ref().and_then(|m| crate::agents::permission_meta_of(&agent).and_then(|k| m.get(&k).cloned()));
         let get = |k: &str| meta.as_ref().and_then(|h| h.get(k)).and_then(|v| v.as_str()).map(str::to_owned);
+        let requested_at_ms = wire::perms::requested_at_ms(request.meta.as_ref());
+        let timeout_secs = wire::perms::timeout_secs(request.meta.as_ref());
+        let deadline_ms = wire::perms::effective_deadline_ms(request.meta.as_ref());
         let gate = Gate {
             request_id,
             options: request.options.clone(),
             category: get("category").unwrap_or_default(),
             tool: get("tool").unwrap_or_default(),
             command: get("command"),
-            since_ms: now_ms(),
+            since_ms: requested_at_ms.map(|ms| ms as f64).unwrap_or_else(now_ms),
+            timeout_secs,
+            deadline_ms,
             pioneer: request.meta.as_ref().and_then(|m| m.get(wire::perms::CARD_META)).and_then(|v| v.as_bool()).unwrap_or(false),
             risk: wire::perms::RiskCard::from_meta(request.meta.as_ref()),
             break_glass: wire::perms::BreakGlassInfo::from_meta(request.meta.as_ref()),
@@ -2106,10 +2186,12 @@ impl SessionLog {
         // A call still waiting, or never started, did not run: the turn is over.
         for sig in self.tools.peek().values() {
             let mut sig = *sig;
-            let open = matches!(&*sig.peek(), Row::Tool(t) if matches!(t.status, ToolLine::WaitingForApproval | ToolLine::Pending));
+            let open = matches!(&*sig.peek(), Row::Tool(t) if t.gate.is_some() || matches!(t.status, ToolLine::WaitingForApproval | ToolLine::Pending));
             if open {
                 if let Row::Tool(t) = &mut *sig.write() {
-                    t.status = ToolLine::NotRun;
+                    if matches!(t.status, ToolLine::WaitingForApproval | ToolLine::Pending) {
+                        t.status = ToolLine::NotRun;
+                    }
                     t.gate = None;
                 }
             }
@@ -2170,9 +2252,23 @@ impl SessionLog {
 
     /// The prompt failed: the host's or the agent's own words.
     pub fn failed(&self, text: String) {
+        // Any open gate cannot be answered once the turn or agent failed.
+        for sig in self.tools.peek().values() {
+            let mut sig = *sig;
+            let open = matches!(&*sig.peek(), Row::Tool(t) if t.gate.is_some() || matches!(t.status, ToolLine::WaitingForApproval | ToolLine::Pending));
+            if open {
+                if let Row::Tool(t) = &mut *sig.write() {
+                    if matches!(t.status, ToolLine::WaitingForApproval | ToolLine::Pending) {
+                        t.status = ToolLine::NotRun;
+                    }
+                    t.gate = None;
+                }
+            }
+        }
         self.push(Row::Error { text });
         let mut turn = self.turn;
         turn.set(TurnState::Idle);
+        self.set_held(false);
     }
 
     /// The pictures this chat's tools returned, in the thread's order (Code's ‹ › step through them).
@@ -2199,6 +2295,39 @@ impl SessionLog {
     }
 }
 
+/// Resolution of a turn-end notification against the page's current `TurnState`.
+/// When the user already requested stop (`TurnState::Stopping`), any trailing error from the
+/// cancelled request settles cleanly as `StopReason::Cancelled` instead of flashing a red error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TurnEndAction {
+    Ignore,
+    End(StopReason),
+    Fail(String),
+}
+
+fn is_cancel_error_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("cancel") || lower.contains("aborted") || lower.contains("interrupted")
+}
+
+pub(crate) fn resolve_turn_end(
+    current: &TurnState,
+    stop: Option<StopReason>,
+    error: Option<String>,
+) -> TurnEndAction {
+    if !matches!(current, TurnState::Running | TurnState::Stopping) {
+        return TurnEndAction::Ignore;
+    }
+    match (stop, error) {
+        (Some(r), _) => TurnEndAction::End(r),
+        (None, Some(e)) if matches!(current, TurnState::Stopping) && is_cancel_error_text(&e) => {
+            TurnEndAction::End(StopReason::Cancelled)
+        }
+        (None, Some(e)) => TurnEndAction::Fail(e),
+        (None, None) => TurnEndAction::End(StopReason::EndTurn),
+    }
+}
+
 #[cfg(test)]
 mod stop_tests {
     use super::*;
@@ -2216,7 +2345,7 @@ mod stop_tests {
         .unwrap()
     }
 
-    /// Stop shows only while there is a reply or a sub-agent to stop (spike-the-agent-chat-stopping.md, turn 129):
+    /// Stop shows only while there is a reply or a sub-agent to stop (spike-the-agent-chat-stopping.md):
     /// a background command alone, which nothing over ACP v1 can stop, makes the chat not stoppable.
     #[test]
     fn only_sub_agents_keep_a_finished_turn_stoppable() {
@@ -2225,5 +2354,98 @@ mod stop_tests {
         assert!(others_working_of(&entry("running", "running"), false));
         assert!(!others_working_of(&entry("", "idle"), false));
         assert!(!others_working_of(&entry("", "running"), true));
+    }
+
+    #[test]
+    fn stopping_turn_settles_trailing_error_as_cancelled_without_error_flash() {
+        assert_eq!(
+            resolve_turn_end(&TurnState::Stopping, None, Some("Request cancelled".into())),
+            TurnEndAction::End(StopReason::Cancelled)
+        );
+        assert_eq!(
+            resolve_turn_end(&TurnState::Stopping, None, Some("Authentication required".into())),
+            TurnEndAction::Fail("Authentication required".into())
+        );
+        assert_eq!(
+            resolve_turn_end(&TurnState::Stopping, Some(StopReason::Cancelled), None),
+            TurnEndAction::End(StopReason::Cancelled)
+        );
+        assert_eq!(
+            resolve_turn_end(&TurnState::Running, None, Some("model overloaded".into())),
+            TurnEndAction::Fail("model overloaded".into())
+        );
+        assert_eq!(
+            resolve_turn_end(&TurnState::Idle, None, Some("late error".into())),
+            TurnEndAction::Ignore
+        );
+    }
+
+    #[test]
+    fn held_preserves_server_timestamps_and_failed_and_terminal_updates_clear_gates() {
+        use agent_client_protocol_schema::v1::{
+            PermissionOption, PermissionOptionKind, RequestPermissionRequest, ToolCallId,
+            ToolCallUpdate, ToolCallUpdateFields,
+        };
+        use dioxus::prelude::*;
+
+        let mut dom = VirtualDom::new(|| {
+            let log = SessionLog::new(entry("", ""));
+
+            // 1. `held()` reads `_meta.agentChatRequestedAtMs`, `agentChatTimeoutSecs`, and `agentChatDeadlineMs`.
+            let tc1 = ToolCallUpdate::new(ToolCallId::new("tc-1"), ToolCallUpdateFields::new());
+            let mut req1 = RequestPermissionRequest::new(
+                SessionId::new("s1"),
+                tc1,
+                vec![PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce)],
+            );
+            let mut meta1 = serde_json::Map::new();
+            meta1.insert(wire::perms::REQUESTED_AT_MS_META.into(), serde_json::Value::from(1_700_000_000_000u64));
+            meta1.insert(wire::perms::TIMEOUT_SECS_META.into(), serde_json::Value::from(180u64));
+            meta1.insert(wire::perms::DEADLINE_MS_META.into(), serde_json::Value::from(1_700_000_180_000u64));
+            req1.meta = Some(meta1);
+            log.held(&req1, RequestId::Str("req-1".into()));
+
+            let open_after_held = log.open_gate().expect("gate must be open");
+            assert_eq!(open_after_held.0, "tc-1");
+            assert_eq!(open_after_held.1.since_ms, 1_700_000_000_000.0);
+            assert_eq!(open_after_held.1.timeout_secs, Some(180));
+            assert_eq!(open_after_held.1.deadline_ms, Some(1_700_000_180_000));
+
+            // 2. Incoming `ToolCallUpdate(Completed)` clears `t.gate` (e.g. on WS reconnect/catch-up).
+            let mut done_fields = ToolCallUpdateFields::new();
+            done_fields.status = Some(ToolCallStatus::Completed);
+            let upd = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(ToolCallId::new("tc-1"), done_fields));
+            log.apply(&upd);
+            assert!(log.open_gate().is_none(), "ToolCallUpdate(Completed) must clear open gate");
+
+            // 3. `SessionLog::failed()` clears open gates (e.g. when agent stops mid-approval).
+            let tc2 = ToolCallUpdate::new(ToolCallId::new("tc-2"), ToolCallUpdateFields::new());
+            let req2 = RequestPermissionRequest::new(
+                SessionId::new("s1"),
+                tc2,
+                vec![PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce)],
+            );
+            log.held(&req2, RequestId::Str("req-2".into()));
+            assert!(log.open_gate().is_some());
+
+            // Also verify `ToolCallUpdate(Failed)` clears a third gate cleanly.
+            let tc3 = ToolCallUpdate::new(ToolCallId::new("tc-3"), ToolCallUpdateFields::new());
+            let req3 = RequestPermissionRequest::new(
+                SessionId::new("s1"),
+                tc3,
+                vec![PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce)],
+            );
+            log.held(&req3, RequestId::Str("req-3".into()));
+            let mut fail_fields = ToolCallUpdateFields::new();
+            fail_fields.status = Some(ToolCallStatus::Failed);
+            log.apply(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(ToolCallId::new("tc-3"), fail_fields)));
+            // tc-2 is still open while tc-3 cleared:
+            assert_eq!(log.open_gate().map(|(id, _)| id).as_deref(), Some("tc-2"));
+
+            log.failed("its agent stopped".into());
+            assert!(log.open_gate().is_none(), "SessionLog::failed must clear all open gates");
+            rsx! {}
+        });
+        dom.rebuild_in_place();
     }
 }

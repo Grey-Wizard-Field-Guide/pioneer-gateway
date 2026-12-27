@@ -75,10 +75,11 @@ impl Asking {
         let (program, args) = argv.split_first().ok_or("no command")?;
         let _ = std::fs::create_dir_all(dir);
         use std::os::unix::process::CommandExt;
+        let (nice_prog, nice_args) = super::wrap_with_nice(program, args.to_vec(), super::AGENT_CHILD_NICE_INCREMENT);
         // In a group of its own, so the whole agent (an adapter run by npx starts more than one process) is stopped.
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::new(&nice_prog);
         cmd.process_group(0)
-            .args(args)
+            .args(&nice_args)
             .envs(env.iter().cloned())
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -301,6 +302,11 @@ mod tests {
     /// advertised, `None` (its file reader answers).
     #[test]
     fn every_page_of_session_list_is_read_from_the_stand_in() {
+        let standin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../checks/standin_agent.py");
+        if !standin.is_file() {
+            // Public exports omit the repo-internal `checks/` directory; skip cleanly there.
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("acp-list-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -311,7 +317,6 @@ mod tests {
         ]);
         std::fs::write(dir.join("antigravity.sessions"), rows.to_string()).unwrap();
         std::fs::write(dir.join("antigravity.pagesize"), "2").unwrap();
-        let standin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../checks/standin_agent.py");
         let argv: Vec<String> = ["python3", standin.to_str().unwrap(), "--for", "antigravity", "--", "agy", "acp"].iter().map(|s| s.to_string()).collect();
         let env = vec![("STANDIN_LOG".to_owned(), dir.display().to_string())];
         let l = list(&argv, &env, &dir).unwrap().expect("it lists");

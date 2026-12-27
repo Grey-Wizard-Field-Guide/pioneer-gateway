@@ -23,7 +23,7 @@ pub fn SubagentView(log: SessionLog, parent: SessionLog, on_intent: EventHandler
         });
     let (task, state) = card.map(|c| (c.task, c.state)).unwrap_or_default();
     let title = entry.title.clone().unwrap_or_else(|| "sub-agent".into());
-    // Its own colour (turn 33), the same as in the thread and the list.
+    // Its own colour, the same as in the thread and the list.
     let colour = super::branches::SUB_COLOURS[parent_entry.subagent_colour(entry.session_id.0.as_ref()).unwrap_or(0) as usize % 4];
     rsx! {
         div { class: "subagent-view flex-1 flex flex-col min-h-0 outline-none",

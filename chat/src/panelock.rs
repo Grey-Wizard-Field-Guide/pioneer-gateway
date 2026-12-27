@@ -143,7 +143,7 @@ mod tests {
         ] {
             assert_eq!(blocked_by(&t, &i, false, None).as_deref(), Some("a"), "{i:?}");
         }
-        // Its own chat again, a split beside it (Ctrl Enter), a fork (a new pane beside it, turn 104),
+        // Its own chat again, a split beside it (Ctrl Enter), a fork (a new pane beside it),
         // its close, another pane's view: not blocked.
         for i in [
             ChatIntent::ForkChat { session_id: sid("s1") },
@@ -320,5 +320,16 @@ mod tests {
         assert_eq!(blocked_by(&fl, &new_session, true, None), None);
         assert_eq!(blocked_by(&fl, &ChatIntent::OpenPicker, true, None), None);
         assert_eq!(blocked_by(&fl, &ChatIntent::Open { session_id: sid("s2") }, true, None).as_deref(), Some("fp"));
+    }
+
+    #[test]
+    fn open_rolled_is_never_blocked_by_pane_lock() {
+        let t = tab(true);
+        let sid = |s: &str| SessionId::new(s.to_owned());
+        let roll_same = ChatIntent::OpenRolled { old_session_id: Some(sid("s1")), new_session_id: sid("s2") };
+        let roll_other = ChatIntent::OpenRolled { old_session_id: None, new_session_id: sid("s2") };
+        assert_eq!(blocked_by(&t, &roll_same, true, None), None);
+        assert_eq!(blocked_by(&t, &roll_same, false, None), None);
+        assert_eq!(blocked_by(&t, &roll_other, true, None), None);
     }
 }

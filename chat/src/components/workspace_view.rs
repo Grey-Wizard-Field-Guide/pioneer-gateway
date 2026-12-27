@@ -25,7 +25,7 @@ use crate::{
 #[derive(Clone, PartialEq, Debug)]
 pub enum Drag {
     Chat(SessionId),
-    /// A pane, by its header (turn 42).
+    /// A pane, by its header.
     Pane(String),
     Folder(String),
     Tab(String),
@@ -92,10 +92,14 @@ pub fn begin_float_drag(mut d: Signal<Option<FloatDrag>>, ws_sig: Signal<Workspa
     let k = a.width() / (area.client_width() as f64).max(1.0);
     let min = {
         let w = ws_sig.peek();
-        let tab = active(&w);
-        tab.floats.iter().find(|x| x.id == float).map(|x| ws::min_size(&x.layout)).unwrap_or((ws::MIN_W, ws::MIN_H))
+        active(&w)
+            .and_then(|tab| tab.floats.iter().find(|x| x.id == float))
+            .map(|x| ws::min_size(&x.layout))
+            .unwrap_or((ws::MIN_W, ws::MIN_H))
     };
-    let pane = active(&ws_sig.peek()).floats.iter().find(|x| x.id == float).and_then(|x| ws::panes(&x.layout).first().map(|p| p.0.clone()));
+    let pane = active(&ws_sig.peek())
+        .and_then(|t| t.floats.iter().find(|x| x.id == float))
+        .and_then(|x| ws::panes(&x.layout).first().map(|p| p.0.clone()));
     if let Some(pane) = pane {
         bring_to_front(ws_sig, &pane);
     }
@@ -114,11 +118,14 @@ pub fn begin_float_drag(mut d: Signal<Option<FloatDrag>>, ws_sig: Signal<Workspa
 /// The float holding `pane` comes to the front (written only when it was not there already).
 pub fn bring_to_front(mut ws_sig: Signal<Workspace>, pane: &str) {
     let behind = {
-        let mut t = active(&ws_sig.peek()).clone();
+        let Some(mut t) = active(&ws_sig.peek()).cloned() else { return };
         ws::to_front(&mut t, pane)
     };
     if behind {
-        ws::to_front(active_mut(&mut ws_sig.write()), pane);
+        let mut w = ws_sig.write();
+        if let Some(tab) = active_mut(&mut w) {
+            ws::to_front(tab, pane);
+        }
     }
 }
 
@@ -173,7 +180,7 @@ pub struct PaneCtx {
     pub sessions: ReadSignal<Sessions>,
     pub on_intent: EventHandler<ChatIntent>,
     pub renaming: Signal<Option<(SessionId, bool)>>,
-    /// The chat whose icon picker is open (turn 108), and the pane it opens in, above that pane's box.
+    /// The chat whose icon picker is open, and the pane it opens in, above that pane's box.
     pub icon_picking: Signal<Option<(SessionId, String)>>,
     pub dictation: ReadSignal<Dictation>,
     pub dictation_owner: Signal<Option<String>>,
@@ -186,10 +193,10 @@ pub struct PaneCtx {
     /// A floating pane being moved or resized.
     pub float_drag: Signal<Option<FloatDrag>>,
     pub area: Signal<(f64, f64)>,
-    /// A pane's folder to offer first (turn 38): the pane it was split from, or the one it was
+    /// A pane's folder to offer first: the pane it was split from, or the one it was
     /// changed from. Page-local; the layout itself is what persists.
     pub pane_hint: Signal<HashMap<String, PaneHint>>,
-    /// A pane being moved by clicks (turn 42): it goes where the next click on a pane's edge says.
+    /// A pane being moved by clicks: it goes where the next click on a pane's edge says.
     pub moving: Signal<Option<String>>,
     /// The folder the New session picker starts in ("New session here").
     pub pick_folder: Signal<Option<String>>,
@@ -277,47 +284,49 @@ pub struct PaneHint {
 
 pub use crate::model::AddTarget;
 
-/// The open tab (always exists: Everything at least).
-pub fn active(w: &Workspace) -> &WorkspaceTab {
-    &w.tabs[shown_active(w, crate::safeshare::project_absent)]
+/// The open visible tab, or `None` when no visible tab exists (zero projects or all projects
+/// hidden under Privacy mode).
+pub fn active(w: &Workspace) -> Option<&WorkspaceTab> {
+    shown_active(w, crate::safeshare::project_absent).map(|i| &w.tabs[i])
 }
 
-/// The open tab, to change. Its Safe-Share reads do not subscribe (item 72): the effect that puts an opened
-/// chat in the focused pane changed it through here, so it subscribed to the window's switch and ran again each
-/// time Safe-Share was turned on or off (or its words or projects changed while on), putting the last opened chat
-/// in whatever pane had the focus by then: a moved, floated or Settings pane showed another pane's chat.
-pub fn active_mut(w: &mut Workspace) -> &mut WorkspaceTab {
-    let i = shown_active(w, crate::safeshare::project_absent_now);
-    &mut w.tabs[i]
+/// The open visible tab, to change. Uses non-subscribing Safe-Share reads so mutation effects do
+/// not re-run when Privacy mode toggles.
+pub fn active_mut(w: &mut Workspace) -> Option<&mut WorkspaceTab> {
+    let i = shown_active(w, crate::safeshare::project_absent_now)?;
+    w.tabs.get_mut(i)
 }
 
-/// The open tab as this window draws it. Safe-Share: in a window that is on, a private project's tab is
-/// absent, so the nearest tab to its left is shown (Everything at worst); the saved layout keeps the
-/// private tab open, and it is back when the window is turned off.
-fn shown_active(w: &Workspace, absent: fn(Option<&str>) -> bool) -> usize {
+/// The open tab index as this window draws it. Under Privacy mode, private project tabs are
+/// absent, so scans left from the active index and then right for the nearest non-absent tab,
+/// returning `None` when zero visible tabs exist.
+pub fn shown_active(w: &Workspace, absent: fn(Option<&str>) -> bool) -> Option<usize> {
+    if w.tabs.is_empty() {
+        return None;
+    }
     let i = w.tabs.iter().position(|t| t.id == w.active).unwrap_or(0);
-    (0..=i).rev().find(|&j| !absent(w.tabs[j].project.as_deref())).unwrap_or(0)
+    (0..=i)
+        .rev()
+        .find(|&j| !absent(w.tabs[j].project.as_deref()))
+        .or_else(|| ((i + 1)..w.tabs.len()).find(|&j| !absent(w.tabs[j].project.as_deref())))
 }
 
-/// The tab holding `pane` (pane ids are unique across tabs), else the open tab. Every tab's panes stay
-/// on the page, so what a pane reads or changes about "its tab" goes through this, never
-/// through [`active`], which is the tab the person is looking at.
-pub fn pane_tab<'a>(w: &'a Workspace, pane: &str) -> &'a WorkspaceTab {
-    w.tabs.iter().find(|t| ws::find(*t, pane).is_some()).unwrap_or_else(|| active(w))
+/// The tab holding `pane` (pane ids are unique across tabs), else the open visible tab.
+pub fn pane_tab<'a>(w: &'a Workspace, pane: &str) -> Option<&'a WorkspaceTab> {
+    w.tabs.iter().find(|t| ws::find(*t, pane).is_some()).or_else(|| active(w))
 }
 
-pub fn pane_tab_mut<'a>(w: &'a mut Workspace, pane: &str) -> &'a mut WorkspaceTab {
+pub fn pane_tab_mut<'a>(w: &'a mut Workspace, pane: &str) -> Option<&'a mut WorkspaceTab> {
     match w.tabs.iter().position(|t| ws::find(t, pane).is_some()) {
-        Some(i) => &mut w.tabs[i],
+        Some(i) => w.tabs.get_mut(i),
         None => active_mut(w),
     }
 }
 
 /// The pane is the focused one: its tab's focused pane, in the open tab (a pane in a hidden tab is never
-/// focused, so exactly one pane on the page is).
+/// focused, so at most one pane on the page is).
 pub fn pane_focused(w: &Workspace, pane: &str) -> bool {
-    let t = active(w);
-    t.focused == pane && ws::find(t, pane).is_some()
+    active(w).is_some_and(|t| t.focused == pane && ws::find(t, pane).is_some())
 }
 
 pub fn project_of<'a>(w: &'a Workspace, tab: &WorkspaceTab) -> Option<&'a Project> {
@@ -422,7 +431,7 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
     // chats in the tabs' colours and counts. In a window that is off its tab carries a lock.
     let ss_on = crate::safeshare::on();
     if ss_on {
-        let open = active(&w).id.clone();
+        let open = active(&w).map(|t| t.id.clone()).unwrap_or_default();
         w.tabs.retain(|t| !crate::safeshare::project_absent(t.project.as_deref()));
         w.active = open;
         sessions.retain(|s| !crate::safeshare::absent_entry(s));
@@ -543,12 +552,14 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
                                 match d {
                                     // Reorder: the dragged tab takes this one's place (Everything stays first).
                                     Some(Drag::Tab(src)) if src != tid3 => {
+                                        let pf = crate::agents::on_untracked(wire::devflags::PROJECT_FIRST_WORKSPACES);
                                         let Some(from) = wm.tabs.iter().position(|x| x.id == src) else { return };
                                         let t = wm.tabs.remove(from);
                                         let to = wm.tabs.iter().position(|x| x.id == tid3).unwrap_or(wm.tabs.len());
-                                        let to = if to == 0 && t.project.is_some() { 1 } else { if from <= to { to + 1 } else { to } }.min(wm.tabs.len());
+                                        let has_everything_first = wm.tabs.first().is_some_and(|x| x.project.is_none());
+                                        let to = if to == 0 && t.project.is_some() && has_everything_first { 1 } else { if from <= to { to + 1 } else { to } }.min(wm.tabs.len());
                                         wm.tabs.insert(to, t);
-                                        let fixed = ws::normalised(wm.clone());
+                                        let fixed = ws::normalised_for(wm.clone(), pf);
                                         *wm = fixed;
                                     }
                                     // A folder group dropped on a project's tab joins the project.
@@ -574,7 +585,7 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
                                 }
                                 span { class: "tab-name min-w-0 flex-1 truncate", "{name}" }
                                 if !ss_on && project.as_ref().is_some_and(|p| p.private) {
-                                    span { class: "tab-lock shrink-0 text-faint flex", title: "private · hidden in Safe-Share", "aria-label": "private · hidden in Safe-Share", Glyph { name: "lock" } }
+                                    span { class: "tab-lock shrink-0 text-faint flex", title: "private · hidden in Privacy mode", "aria-label": "private · hidden in Privacy mode", Glyph { name: "lock" } }
                                 }
                                 if let Some((lvl, ref wtip)) = git_warn {
                                     {
@@ -593,7 +604,7 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
                                 span { class: "shrink-0 text-muted flex", Glyph { name: icon } }
                                 span { class: "tab-name min-w-0 flex-1 truncate", "{name}" }
                                 if !ss_on && project.as_ref().is_some_and(|p| p.private) {
-                                    span { class: "tab-lock shrink-0 text-faint flex", title: "private · hidden in Safe-Share", "aria-label": "private · hidden in Safe-Share", Glyph { name: "lock" } }
+                                    span { class: "tab-lock shrink-0 text-faint flex", title: "private · hidden in Privacy mode", "aria-label": "private · hidden in Privacy mode", Glyph { name: "lock" } }
                                 }
                                 if working {
                                     span { class: "tab-working size-[7px] rounded-full bg-blue shadow-[0_0_0_3px_rgba(122,162,247,.18)]", title: "a chat is working" }
@@ -626,9 +637,10 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
                                                 let id = t.id.clone();
                                                 move |e: MouseEvent| {
                                                     e.stop_propagation();
+                                                    let pf = crate::agents::on_untracked(wire::devflags::PROJECT_FIRST_WORKSPACES);
                                                     let mut wm = ws_sig.write();
                                                     wm.tabs.retain(|x| x.id != id);
-                                                    let fixed = ws::normalised(wm.clone());
+                                                    let fixed = ws::normalised_for(wm.clone(), pf);
                                                     *wm = fixed;
                                                 }
                                             },
@@ -677,7 +689,7 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
                                     rsx! {
                                         div { class: "menu-item mark-private px-2.5 py-1.5 rounded-[7px] text-fg text-[12.5px] cursor-pointer hover:bg-raised",
                                             "data-private": if private { "yes" } else { "no" },
-                                            title: "A private project is absent in a window with Safe-Share on",
+                                            title: "A private project is absent in a window with Privacy mode on",
                                             onclick: move |_| { tab_menu.set(None); on_intent.call(ChatIntent::SetPrivate { id: p4.clone(), private: !private }); },
                                             if private { "Unmark private" } else { "Mark private" }
                                         }
@@ -686,9 +698,10 @@ pub fn TabRow(#[props(default)] two_strip: bool, on_edit: EventHandler<Option<St
                                 div { class: "menu-item px-2.5 py-1.5 rounded-[7px] text-fg text-[12.5px] cursor-pointer hover:bg-raised",
                                     onclick: move |_| {
                                         tab_menu.set(None);
+                                        let pf = crate::agents::on_untracked(wire::devflags::PROJECT_FIRST_WORKSPACES);
                                         let mut wm = ws_sig.write();
                                         wm.tabs.retain(|x| x.id != id);
-                                        let fixed = ws::normalised(wm.clone());
+                                        let fixed = ws::normalised_for(wm.clone(), pf);
                                         *wm = fixed;
                                     },
                                     "Close tab"
@@ -818,7 +831,7 @@ pub fn ProjectEditor(
     let mut folders = use_signal(|| project.as_ref().map(|p| p.folders.clone()).unwrap_or_default());
     let mut private = use_signal(|| project.as_ref().is_some_and(|p| p.private));
     let mut adding = use_signal(|| false);
-    let empty_reg = use_signal(wire::Registry::default);
+    let _empty_reg = use_signal(wire::Registry::default);
     let id = project.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| ws::new_id("project"));
     let base = project.clone().unwrap_or_default();
     let editing = project.is_some();
@@ -886,7 +899,7 @@ pub fn ProjectEditor(
                         }
                         span { class: "flex flex-col",
                             span { class: "text-fg-strong text-[12.5px] font-semibold", "Private" }
-                            span { class: "text-faint text-[11.5px]", "absent in a window with Safe-Share on: its tab, folders, chats, mail and services" }
+                            span { class: "text-faint text-[11.5px]", "absent in a window with Privacy mode on: its tab, folders, chats, mail and services" }
                         }
                     }
                     if adding() {
@@ -970,8 +983,7 @@ fn anchor_below_right(vw: f64, rect_right: f64, rect_bottom: f64, zoom: f64) -> 
 fn below_left_for_element(el: &Option<web_sys::Element>, fallback_zoom: f64) -> MenuAnchor {
     if let Some(el) = el.as_ref() {
         let r = el.get_bounding_client_rect();
-        let z = super::chat_actions::css_zoom(el);
-        return anchor_below_left(r.left(), r.bottom(), z);
+        return anchor_below_left(r.left(), r.bottom(), fallback_zoom);
     }
     anchor_below_left(40.0, 40.0, fallback_zoom)
 }
@@ -980,8 +992,7 @@ fn below_right_for_element(el: &Option<web_sys::Element>, fallback_zoom: f64) ->
     let vw = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(0.0);
     if let Some(el) = el.as_ref() {
         let r = el.get_bounding_client_rect();
-        let z = super::chat_actions::css_zoom(el);
-        return anchor_below_right(vw, r.right(), r.bottom(), z);
+        return anchor_below_right(vw, r.right(), r.bottom(), fallback_zoom);
     }
     anchor_below_right(vw, vw, 40.0, fallback_zoom)
 }
@@ -992,7 +1003,7 @@ fn below_left_for_pane_header(pane: &str, fallback: MenuAnchor) -> MenuAnchor {
         .and_then(|d| d.query_selector(&format!(".pane[data-pane='{pane}'] .pane-header")).ok().flatten());
     if let Some(el) = header {
         let r = el.get_bounding_client_rect();
-        let z = super::chat_actions::css_zoom(&el);
+        let z = crate::prefs::ui_zoom();
         return anchor_below_left(r.left() + 40.0 * z, r.bottom(), z);
     }
     fallback
@@ -1066,7 +1077,7 @@ impl PaneMenuOverlayCtx {
 /// tab's layer is shown and takes input. Coming back to a tab shows each pane as it was left: a
 /// viewer's values, a web page not loaded again and at its scroll, a chat's scroll, the message box.
 #[component]
-pub fn TabPanes() -> Element {
+pub fn TabPanes(#[props(default)] on_new_project: Option<EventHandler<()>>) -> Element {
     let ctx = use_context::<PaneCtx>();
     let mut ws_sig = ctx.ws;
     let mut overlay_open = use_signal(|| None::<OpenPaneMenu>);
@@ -1080,26 +1091,73 @@ pub fn TabPanes() -> Element {
     // Auto-close any open pane overlay menu if the active tab switches or its pane disappears.
     use_effect(move || {
         let w = ws_sig.read();
-        let tab = active(&w);
-        let stale = overlay_open.peek().as_ref().is_some_and(|m| {
-            tab.id != m.tab_id || !ws::panes(tab).iter().any(|(id, _)| *id == m.pane)
-        });
+        let stale = match active(&w) {
+            None => overlay_open.peek().is_some(),
+            Some(tab) => overlay_open.peek().as_ref().is_some_and(|m| {
+                tab.id != m.tab_id || !ws::panes(tab).iter().any(|(id, _)| *id == m.pane)
+            }),
+        };
         if stale {
             overlay_open.set(None);
         }
+    });
+    // Prune closed tabs and closed panes across all tabs whenever a display adapter is active.
+    let display_host_tp = try_consume_context::<crate::features::display_host::DisplayMountHost>();
+    use_effect(move || {
+        let Some(ref dh) = display_host_tp else {
+            return;
+        };
+        if dh.active_adapter_reactive().is_none() {
+            return;
+        }
+        let w = ws_sig.read();
+        let live_tabs: HashMap<String, Vec<String>> = w
+            .tabs
+            .iter()
+            .map(|t| (t.id.clone(), ws::panes(t).into_iter().map(|(pid, _)| pid).collect()))
+            .collect();
+        dh.reconcile_tabs(&live_tabs);
     });
     // Only the tab ids and the open one: a change inside a tab is that tab's layer's alone.
     let tabs = use_memo(move || {
         let w = ws_sig.read();
         // Safe-Share: a private project's tab draws nothing in a window that is on.
-        (w.tabs.iter().filter(|t| !crate::safeshare::project_absent(t.project.as_deref())).map(|t| t.id.clone()).collect::<Vec<_>>(), active(&w).id.clone())
+        let ids: Vec<String> = w
+            .tabs
+            .iter()
+            .filter(|t| !crate::safeshare::project_absent(t.project.as_deref()))
+            .map(|t| t.id.clone())
+            .collect();
+        let open = active(&w).map(|t| t.id.clone()).unwrap_or_default();
+        (ids, open)
     });
     let (ids, open) = tabs();
+    let project_first = crate::agents::on(wire::devflags::PROJECT_FIRST_WORKSPACES);
+    let show_start_screen = project_first && open.is_empty();
     let on_intent = ctx.on_intent;
     let mut choosing_for = ctx.choosing_for;
     let mut renaming = ctx.renaming;
     rsx! {
         div { class: "tab-stack relative flex-1 flex flex-col min-w-0 min-h-0",
+            if show_start_screen {
+                div { class: "start-with-project flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center bg-bg",
+                    div { class: "size-11 rounded-[12px] border border-line2 bg-card grid place-items-center text-blue",
+                        Glyph { name: "layers" }
+                    }
+                    div { class: "text-fg-strong text-[16px] font-semibold", "Start with a Project" }
+                    div { class: "max-w-[360px] text-faint text-[12.5px] leading-relaxed",
+                        "Create a Project to organize your folders, chats, and workspace splits."
+                    }
+                    if let Some(cb) = on_new_project {
+                        button {
+                            r#type: "button",
+                            class: "start-with-project-btn mt-1 h-8 px-3.5 rounded-[8px] bg-blue text-accent-ink font-semibold text-[12.5px] cursor-pointer hover:brightness-110",
+                            onclick: move |_| cb.call(()),
+                            "+ New Project"
+                        }
+                    }
+                }
+            }
             for id in ids.into_iter() {
                 TabLayer { key: "{id}", open: id == open, tab: id.clone() }
             }
@@ -1122,8 +1180,10 @@ pub fn TabPanes() -> Element {
                             footer: menu.footer.clone(),
                             on_intent: move |i: ChatIntent| {
                                 if m_intent.source == PaneMenuKind::FolderPill && matches!(i, ChatIntent::NewChatIn { .. }) {
-                                    active_mut(&mut ws_sig.write()).focused = m_intent.pane.clone();
-                                    let mine = ws::locked(&active(&ws_sig.peek()), &m_intent.pane);
+                                    if let Some(tab) = active_mut(&mut ws_sig.write()) {
+                                        tab.focused = m_intent.pane.clone();
+                                    }
+                                    let mine = active(&ws_sig.peek()).is_some_and(|t| ws::locked(t, &m_intent.pane));
                                     choosing_for.set(mine.then(|| m_intent.pane.clone()));
                                 }
                                 on_intent.call(i);
@@ -1197,12 +1257,24 @@ pub fn TabPanes() -> Element {
     }
 }
 
-/// One tab's layer. Hidden, it stays laid out at the same size (`visibility: hidden`, not `display:
-/// none`: an element with no box loses its scroll place and is measured as 0 x 0), out of the pointer's
-/// and the keyboard's way (`inert`), and its iframes keep their pages. The element that had the focus in
-/// it has it again when the tab is chosen again (its caret is the element's own).
+/// Reactive visibility of the enclosing workspace tab layer so descendants (markdown rows, lazy
+/// log loading) can pause expensive work while their tab is hidden and flush immediately on open.
+#[derive(Clone, Copy)]
+pub struct TabOpen(pub Signal<bool>);
+
+/// One tab's layer. Hidden, it stays in the DOM with its outer box laid out (`visibility: hidden`,
+/// `content-visibility: hidden`, `contain: layout style paint`), skipping descendant style/layout/
+/// paint while keeping iframes alive and scroll positions intact, out of the pointer's and keyboard's
+/// way (`inert`). The element that had the focus in it has it again when the tab is chosen again.
 #[component]
 fn TabLayer(tab: String, open: bool) -> Element {
+    let mut tab_open = use_signal(|| open);
+    use_effect(use_reactive!(|open| {
+        if *tab_open.peek() != open {
+            tab_open.set(open);
+        }
+    }));
+    use_context_provider(|| TabOpen(tab_open));
     let last_focus: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
     let layer: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
     let (lf_in, lf_back, layer_m) = (last_focus.clone(), last_focus.clone(), layer.clone());
@@ -1245,7 +1317,11 @@ fn TabLayer(tab: String, open: bool) -> Element {
             "data-tab-open": if open { "yes" } else { "no" },
             // No z-index: a layer makes no stacking context of its own, so a pane's menus sit over the page as before.
             // Both values written each time (an empty style leaves the hidden one in place).
-            style: if open { "visibility: visible; pointer-events: auto" } else { "visibility: hidden; pointer-events: none" },
+            style: if open {
+                "visibility: visible; content-visibility: visible; pointer-events: auto"
+            } else {
+                "visibility: hidden; content-visibility: hidden; contain: layout style paint; pointer-events: none"
+            },
             "inert": if open { None } else { Some("") },
             "aria-hidden": if open { None } else { Some("true") },
             onmounted: move |e: MountedEvent| { *layer_m.borrow_mut() = e.data().downcast::<web_sys::Element>().cloned(); },
@@ -1259,11 +1335,410 @@ fn TabLayer(tab: String, open: bool) -> Element {
     }
 }
 
+/// Exact linear leaf equations `(f_w, c_w, f_h, c_h)` matching `place()` below.
+fn leaf_equations(
+    l: &wire::Layout,
+    fw: f64,
+    cw: f64,
+    fh: f64,
+    ch: f64,
+    out: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    match l {
+        wire::Layout::Pane { .. } => out.push((fw, cw, fh, ch)),
+        wire::Layout::Split { dir, ratio, a, b } => {
+            let p = (*ratio as f64).clamp(0.0, 1.0);
+            if *dir == SplitDir::Row {
+                leaf_equations(a, fw * p, cw * p - 2.0, fh, ch, out);
+                leaf_equations(b, fw * (1.0 - p), cw * (1.0 - p) - 2.0, fh, ch, out);
+            } else {
+                leaf_equations(a, fw, cw, fh * p, ch * p - 2.0, out);
+                leaf_equations(b, fw, cw, fh * (1.0 - p), ch * (1.0 - p) - 2.0, out);
+            }
+        }
+    }
+}
+
+/// Build a read-only [`crate::features::display_host::LayoutSummary`] for `tab` inside `area`.
+pub(crate) fn layout_summary_for(
+    tab: &wire::WorkspaceTab,
+    area: (f64, f64),
+) -> crate::features::display_host::LayoutSummary {
+    let mut leaves = Vec::new();
+    leaf_equations(&tab.layout, 1.0, 0.0, 1.0, 0.0, &mut leaves);
+    let full = Place { x: Lin::ZERO, y: Lin::ZERO, w: Lin::FULL, h: Lin::FULL };
+    let mut shown = Vec::new();
+    let mut divs = Vec::new();
+    place(&tab.layout, full, &mut shown, &mut divs);
+    let docked_pane_ids: Vec<String> = shown.iter().map(|(id, _, _, _)| id.clone()).collect();
+    let mut tile_rects: Vec<(String, f64, f64, f64, f64)> = shown
+        .iter()
+        .map(|(id, _, _, at)| {
+            (
+                id.clone(),
+                at.x.of(area.0),
+                at.y.of(area.1),
+                at.w.of(area.0).max(0.0),
+                at.h.of(area.1).max(0.0),
+            )
+        })
+        .collect();
+    let mut floating_pane_ids = Vec::new();
+    for f in &tab.floats {
+        let at = if area.0 > 1.0 && area.1 > 1.0 {
+            let (x, y, w, h) = ws::float_px(f, area.0, area.1);
+            Place {
+                x: Lin { f: 0.0, px: x },
+                y: Lin { f: 0.0, px: y },
+                w: Lin { f: 0.0, px: w },
+                h: Lin { f: 0.0, px: h },
+            }
+        } else {
+            Place {
+                x: Lin { f: f.x, px: 0.0 },
+                y: Lin { f: f.y, px: 0.0 },
+                w: Lin { f: f.w, px: 0.0 },
+                h: Lin { f: f.h, px: 0.0 },
+            }
+        };
+        let inner = Place { x: at.x.px(1.0), y: at.y.px(1.0), w: at.w.px(-2.0), h: at.h.px(-2.0) };
+        let mut ps = Vec::new();
+        let mut ds = Vec::new();
+        place(&f.layout, inner, &mut ps, &mut ds);
+        for (id, _, _, pat) in ps {
+            floating_pane_ids.push(id.clone());
+            tile_rects.push((
+                id,
+                pat.x.of(area.0),
+                pat.y.of(area.1),
+                pat.w.of(area.0).max(0.0),
+                pat.h.of(area.1).max(0.0),
+            ));
+        }
+    }
+    let mut pane_ids = Vec::with_capacity(docked_pane_ids.len() + floating_pane_ids.len());
+    pane_ids.extend(docked_pane_ids.iter().cloned());
+    pane_ids.extend(floating_pane_ids.iter().cloned());
+    crate::features::display_host::LayoutSummary {
+        tab_id: tab.id.clone(),
+        pane_ids,
+        docked_pane_ids,
+        floating_pane_ids,
+        focused_pane: tab.focused.clone(),
+        squeezed: ws::squeezed(&tab.layout, area),
+        leaves,
+        tile_rects,
+    }
+}
+
+fn short_session_tag(sid: &str) -> String {
+    let clean: String = sid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if clean.len() <= 4 {
+        clean
+    } else {
+        clean[clean.len() - 4..].to_owned()
+    }
+}
+
+fn preview_one_line(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn latest_log_preview(log: crate::model::SessionLog) -> Option<String> {
+    let rows = log.rows.read();
+    for r in rows.iter().rev().take(12) {
+        match &*r.read() {
+            crate::model::Row::Agent { text } if !text.trim().is_empty() => {
+                return Some(preview_one_line(text, 80));
+            }
+            crate::model::Row::User { text, .. } if !text.trim().is_empty() => {
+                return Some(format!("You: {}", preview_one_line(text, 76)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Build a safe read-only [`crate::features::display_host::DisplayContextSnapshot`] so display
+/// adapters never import core UI components or workspace internals.
+pub(crate) fn build_display_snapshot(
+    tab: &wire::WorkspaceTab,
+    area_px: (f64, f64),
+    scroll_px: (f64, f64),
+    sessions: &wire::Sessions,
+    log_index: &HashMap<SessionId, crate::model::SessionLog>,
+    active_flag: Option<String>,
+) -> crate::features::display_host::DisplayContextSnapshot {
+    let summary = layout_summary_for(tab, area_px);
+    let full = Place { x: Lin::ZERO, y: Lin::ZERO, w: Lin::FULL, h: Lin::FULL };
+    let mut shown = Vec::new();
+    let mut divs = Vec::new();
+    place(&tab.layout, full, &mut shown, &mut divs);
+    for f in &tab.floats {
+        let mut fshown = Vec::new();
+        let mut fdivs = Vec::new();
+        place(&f.layout, full, &mut fshown, &mut fdivs);
+        shown.extend(fshown);
+    }
+    let pane_count = shown.len();
+    let panes = shown
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (pane_id, session, widget, _))| {
+            let pane_index = idx + 1;
+            if let Some(w) = widget {
+                if crate::safeshare::absent(None, &[&w.folder]) {
+                    return crate::features::display_host::DisplayPaneInfo {
+                        pane_id: pane_id.clone(),
+                        pane_index,
+                        pane_count,
+                        title: "Pane".to_owned(),
+                        folder_name: String::new(),
+                        branch: None,
+                        provider_label: String::new(),
+                        session_short_id: pane_id,
+                        status_label: "Empty".to_owned(),
+                        status_tone: "muted".to_owned(),
+                        preview_line: "Double-click header or Alt+Click for 1:1 Focus".to_owned(),
+                        is_widget: false,
+                        is_empty: true,
+                    };
+                }
+                let def = super::registry::def_of(w.kind.id());
+                let base_title = def
+                    .map(|d| d.name.to_owned())
+                    .unwrap_or_else(|| w.kind.id().to_owned());
+                let fp_status = crate::features::registered_feature_panes()
+                    .iter()
+                    .find(|p| p.id == w.kind.id())
+                    .and_then(|p| (p.status)(&pane_id));
+                let (title, preview_line) = match fp_status {
+                    Some((suffix, line)) => {
+                        let clean_suffix = crate::features::display_host::sanitize_feature_status(&suffix);
+                        let clean_line = crate::features::display_host::sanitize_feature_status(&line);
+                        let t = if clean_suffix.is_empty() {
+                            base_title
+                        } else {
+                            format!("{base_title} · {clean_suffix}")
+                        };
+                        let p = if clean_line.is_empty() {
+                            "Double-click header or Alt+Click for 1:1 Focus".to_owned()
+                        } else {
+                            clean_line
+                        };
+                        (t, p)
+                    }
+                    None => (base_title, "Double-click header or Alt+Click for 1:1 Focus".to_owned()),
+                };
+                let folder_name = crate::safeshare::name(
+                    &w.folder,
+                    &super::widgets::folder_name(&w.folder),
+                    false,
+                );
+                return crate::features::display_host::DisplayPaneInfo {
+                    pane_id: pane_id.clone(),
+                    pane_index,
+                    pane_count,
+                    title,
+                    folder_name,
+                    branch: None,
+                    provider_label: "View".to_owned(),
+                    session_short_id: pane_id,
+                    status_label: "View".to_owned(),
+                    status_tone: "neutral".to_owned(),
+                    preview_line,
+                    is_widget: true,
+                    is_empty: false,
+                };
+            }
+            if let Some(sid_str) = session {
+                let sid = SessionId::new(sid_str.clone());
+                let short_id = short_session_tag(&sid_str);
+                if let Some(log) = log_index.get(&sid).copied() {
+                    let entry = log.entry.read().clone();
+                    if crate::safeshare::absent(Some(&entry.session_id.0), &[&entry.folder.path]) {
+                        return crate::features::display_host::DisplayPaneInfo {
+                            pane_id: pane_id.clone(),
+                            pane_index,
+                            pane_count,
+                            title: "Pane".to_owned(),
+                            folder_name: String::new(),
+                            branch: None,
+                            provider_label: String::new(),
+                            session_short_id: pane_id,
+                            status_label: "Empty".to_owned(),
+                            status_tone: "muted".to_owned(),
+                            preview_line: "Double-click header or Alt+Click for 1:1 Focus".to_owned(),
+                            is_widget: false,
+                            is_empty: true,
+                        };
+                    }
+                    let title = crate::safeshare::m(&entry.shown_name());
+                    let raw_folder = if entry.folder.name.is_empty() {
+                        super::widgets::folder_name(&entry.folder.path)
+                    } else {
+                        entry.folder.name.clone()
+                    };
+                    let folder_name = crate::safeshare::name(&entry.folder.path, &raw_folder, false);
+                    let branch = entry
+                        .folder
+                        .branch
+                        .clone()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| crate::safeshare::m(&b));
+                    let provider_label = crate::agents::who(entry.kind, entry.agent.0.as_ref()).to_owned();
+                    let draft_text = log.draft.read().text.trim().to_owned();
+                    let (status_label, status_tone) = match entry.state {
+                        SessionState::WaitingOnYou => ("Needs approval", "yellow"),
+                        SessionState::Working | SessionState::Starting => ("Streaming", "blue"),
+                        SessionState::Closed => ("Shut down", "muted"),
+                        _ if !draft_text.is_empty() => ("Unsent draft", "purple"),
+                        _ => ("Ready", "green"),
+                    };
+                    let preview_line = if !draft_text.is_empty() {
+                        format!("Draft: {}", crate::safeshare::m(&preview_one_line(&draft_text, 78)))
+                    } else if entry.state == SessionState::WaitingOnYou {
+                        "Waiting for your approval in the global Approval Tray".to_owned()
+                    } else {
+                        latest_log_preview(log)
+                            .map(|p| crate::safeshare::m(&p))
+                            .unwrap_or_else(|| "Double-click header or Alt+Click for 1:1 Focus".to_owned())
+                    };
+                    return crate::features::display_host::DisplayPaneInfo {
+                        pane_id,
+                        pane_index,
+                        pane_count,
+                        title,
+                        folder_name,
+                        branch,
+                        provider_label,
+                        session_short_id: short_id,
+                        status_label: status_label.to_owned(),
+                        status_tone: status_tone.to_owned(),
+                        preview_line,
+                        is_widget: false,
+                        is_empty: false,
+                    };
+                }
+                if let Some(e) = sessions.sessions.iter().find(|e| e.session_id.0.as_ref() == sid_str) {
+                    if crate::safeshare::absent(Some(&e.session_id.0), &[&e.folder.path]) {
+                        return crate::features::display_host::DisplayPaneInfo {
+                            pane_id: pane_id.clone(),
+                            pane_index,
+                            pane_count,
+                            title: "Pane".to_owned(),
+                            folder_name: String::new(),
+                            branch: None,
+                            provider_label: String::new(),
+                            session_short_id: pane_id,
+                            status_label: "Empty".to_owned(),
+                            status_tone: "muted".to_owned(),
+                            preview_line: "Double-click header or Alt+Click for 1:1 Focus".to_owned(),
+                            is_widget: false,
+                            is_empty: true,
+                        };
+                    }
+                    let provider_label = crate::agents::who(e.kind, e.agent.0.as_ref()).to_owned();
+                    let (status_label, status_tone) = match e.state {
+                        SessionState::WaitingOnYou => ("Needs approval", "yellow"),
+                        SessionState::Working | SessionState::Starting => ("Streaming", "blue"),
+                        SessionState::Closed => ("Shut down", "muted"),
+                        _ => ("Ready", "green"),
+                    };
+                    return crate::features::display_host::DisplayPaneInfo {
+                        pane_id,
+                        pane_index,
+                        pane_count,
+                        title: crate::safeshare::m(&e.shown_name()),
+                        folder_name: crate::safeshare::name(&e.folder.path, &e.folder.name, false),
+                        branch: e
+                            .folder
+                            .branch
+                            .clone()
+                            .filter(|b| !b.is_empty())
+                            .map(|b| crate::safeshare::m(&b)),
+                        provider_label,
+                        session_short_id: short_id,
+                        status_label: status_label.to_owned(),
+                        status_tone: status_tone.to_owned(),
+                        preview_line: "Double-click header or Alt+Click for 1:1 Focus".to_owned(),
+                        is_widget: false,
+                        is_empty: false,
+                    };
+                }
+            }
+            crate::features::display_host::DisplayPaneInfo {
+                pane_id: pane_id.clone(),
+                pane_index,
+                pane_count,
+                title: "Empty pane".to_owned(),
+                folder_name: String::new(),
+                branch: None,
+                provider_label: String::new(),
+                session_short_id: pane_id,
+                status_label: "Empty".to_owned(),
+                status_tone: "muted".to_owned(),
+                preview_line: "Double-click header or Alt+Click for 1:1 Focus".to_owned(),
+                is_widget: false,
+                is_empty: true,
+            }
+        })
+        .collect();
+
+    crate::features::display_host::DisplayContextSnapshot {
+        tab_id: tab.id.clone(),
+        area_px,
+        scroll_px,
+        layout: Some(summary),
+        panes,
+        active_flag,
+    }
+}
+
+/// Build narrow mutation callbacks exposed by core to an active [`DisplayModeAdapter`].
+pub(crate) fn build_display_host_ops(
+    ws_sig: Signal<wire::Workspace>,
+) -> crate::features::display_host::DisplayHostOps {
+    crate::features::display_host::DisplayHostOps {
+        set_tab_focus: Rc::new(move |tab_id: &str, pane_id: &str| {
+            let mut sig = ws_sig;
+            let mut w = sig.write();
+            if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab_id) {
+                if t.focused != pane_id {
+                    t.focused = pane_id.to_owned();
+                }
+            }
+        }),
+        scroll_pane_into_view: Rc::new(|tab_id: &str, pane_id: &str| {
+            crate::features::display_host::scroll_pane_into_view(tab_id, pane_id);
+        }),
+        focus_workspace_container: Rc::new(|| {
+            crate::features::display_host::focus_workspace_container();
+        }),
+        blur_active_element: Rc::new(|| {
+            crate::features::display_host::capture_and_blur_pre_shield_focus();
+        }),
+        capture_pre_shield_focus: Rc::new(|| {
+            crate::features::display_host::capture_and_blur_pre_shield_focus();
+        }),
+    }
+}
+
 /// One tab's panes, or, when the area is too small for them, tabs over one pane.
 #[component]
 pub fn PaneArea(tab: String, open: bool) -> Element {
     let ctx = use_context::<PaneCtx>();
     let mut ws_sig = ctx.ws;
+    let display_host = try_consume_context::<crate::features::display_host::DisplayMountHost>();
+    let host_ops = build_display_host_ops(ws_sig);
     // This tab alone: a change in another tab (a float dragged, a focus moved) does not draw this one again.
     let tab_id = tab.clone();
     let mine = use_memo(move || {
@@ -1276,7 +1751,29 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
     // Every pane, floats' too (their chats' logs); the layout's alone decide the tabs over one pane.
     let every = ws::panes(&tab);
     let all = ws::panes(&tab.layout);
-    let squeezed = ws::squeezed(&tab.layout, (ctx.area)());
+    let mut box_px = use_signal(|| (0.0f64, 0.0f64));
+    let mut pan_scroll = use_signal(|| (0.0f64, 0.0f64));
+    let (aw, ah) = box_px();
+    let area_ctx = (ctx.area)();
+    let eff_area = if aw > 1.0 && ah > 1.0 { (aw, ah) } else { area_ctx };
+    // Exact Flag-OFF parity: compute `ws::squeezed` using `(ctx.area)()` verbatim and skip
+    // display-adapter layout summary/reconciliation when no display adapter is active.
+    let active_display_adapter = display_host
+        .as_ref()
+        .and_then(|dh| dh.active_adapter_reactive());
+    let squeezed_raw = ws::squeezed(&tab.layout, area_ctx);
+    let pres = if let (Some(dh), Some(_)) = (display_host.as_ref(), active_display_adapter.as_ref()) {
+        let summary = layout_summary_for(&tab, eff_area);
+        dh.reconcile_workspace(&tab.id, &summary.pane_ids);
+        dh.viewport(&tab.id, &summary, eff_area)
+    } else {
+        crate::features::display_host::ViewportPresentation::normal(area_ctx, squeezed_raw)
+    };
+    let squeezed = pres.use_tabs;
+    let is_active_display = pres.active;
+    let is_scaled = pres.active && pres.scaled;
+    let elevated_pane = pres.elevated_pane.clone();
+    let (pan_sl, pan_st) = pan_scroll();
     // A pane a click opened or pointed at (a link's Browser pane, a file in Code, a fork, Open… to the right,
     // …) is shown, whoever placed it: squeezed, it becomes the one shown; in a float
     // behind another, its float comes to the front. Seen here, where every placement ends, once per change.
@@ -1294,12 +1791,16 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
             });
         }
     }
-    // Every pane's chat has its log (a chip needs its name even when its pane isn't drawn).
+    // Load chat logs for the visible tab's panes (including squeezed chips on the active tab);
+    // hidden tabs defer log fetching until the user opens them so startup stays light.
     {
         let sessions_in: Vec<String> = every.iter().filter_map(|(_, s)| s.clone()).collect();
         let on_intent = ctx.on_intent;
         let index = ctx.log_index;
-        use_effect(use_reactive!(|sessions_in| {
+        use_effect(use_reactive!(|open, sessions_in| {
+            if !open {
+                return;
+            }
             for s in sessions_in {
                 let sid = SessionId::new(s);
                 if !index.peek().contains_key(&sid) {
@@ -1308,7 +1809,7 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
             }
         }));
     }
-    // Every pane is drawn as one keyed child of the one area, placed by the layout (turn 63), so a
+    // Every pane is drawn as one keyed child of the one area, placed by the layout, so a
     // pane opened beside it, a split, a closed neighbour, a moved divider or the tabs over one pane
     // never put an open pane back on the page: it keeps its message box, caret and scroll. (Drawn as
     // nested splits, as before, a pane became the child of a new split each time one was opened
@@ -1337,17 +1838,22 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
     let alone = squeezed || all.len() == 1;
     // Floating panes: each float's frame, then its panes placed inside it as nested splits are,
     // back to front. Drawn in px on the area (measured below), or as shares before it is measured.
-    let mut box_px = use_signal(|| (0.0f64, 0.0f64));
-    let (aw, ah) = box_px();
     let mut stack: Vec<&wire::Float> = tab.floats.iter().collect();
     stack.sort_by_key(|f| f.z);
     let front = stack.last().map(|f| f.id.clone());
     // (float id, frame, z, holds the focus); each float pane: (its float, z, alone in it).
-    let mut frames: Vec<(String, Place, u32, bool, String)> = Vec::new();
+    let mut frames: Vec<(String, Place, u32, bool, String, u32)> = Vec::new();
     let mut in_float: HashMap<String, (String, u32, bool)> = HashMap::new();
     let mut float_shown: Vec<(String, Option<String>, Option<wire::PaneWidget>, Place)> = Vec::new();
     for (rank, f) in stack.iter().enumerate() {
-        let z = (3 + 2 * rank as u32).min(27);
+        // Clamp floating layers to z <= 23 while the viewport is actively scaled OR an elevated
+        // modal is open (even from a 100% baseline), preserving bring-to-front float z-order otherwise.
+        let (z_frame, z_pane, z_edge) = if is_scaled || elevated_pane.is_some() {
+            (21u32, 22u32, 23u32)
+        } else {
+            let z = (3 + 2 * rank as u32).min(27);
+            (z, z + 1, z + 2)
+        };
         let at = if aw > 1.0 && ah > 1.0 {
             let (x, y, w, h) = ws::float_px(f, aw, ah);
             Place { x: Lin { f: 0.0, px: x }, y: Lin { f: 0.0, px: y }, w: Lin { f: 0.0, px: w }, h: Lin { f: 0.0, px: h } }
@@ -1361,12 +1867,12 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
         let single = ps.len() == 1;
         let holds = ps.iter().any(|p| p.0 == focused);
         for p in ps.iter() {
-            in_float.insert(p.0.clone(), (f.id.clone(), z + 1, single));
+            in_float.insert(p.0.clone(), (f.id.clone(), z_pane, single));
         }
         float_shown.extend(ps);
-        dividers.extend(ds.into_iter().map(|d| Divider { z: Some(z + 1), ..d }));
-        let grip = format!("left: calc({} - 13px); top: calc({} - 13px); z-index: {}", at.x.plus(at.w).css(), at.y.plus(at.h).css(), z + 2);
-        frames.push((f.id.clone(), at, z, holds, grip));
+        dividers.extend(ds.into_iter().map(|d| Divider { z: Some(z_pane), ..d }));
+        let grip = format!("left: calc({} - 13px); top: calc({} - 13px); z-index: {z_edge}", at.x.plus(at.w).css(), at.y.plus(at.h).css());
+        frames.push((f.id.clone(), at, z_frame, holds, grip, z_edge));
     }
     // Floats are kept in the order floated; their panes are listed that way (Alt [ ]) and drawn in a
     // fixed place each (a moved element would load its web page again).
@@ -1381,31 +1887,287 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
         o
     };
     let has_floats = !tab.floats.is_empty();
+    let needs_pan = is_scaled && (pres.pan_x > 0.5 || pres.pan_y > 0.5);
     // Each pane as drawn, in that order: its chat, its view, its style, its float and whether it is alone there.
     let mut slots: HashMap<String, (Option<String>, Option<wire::PaneWidget>, Place)> = shown.into_iter().map(|(id, s, w, at)| (id, (s, w, at))).collect();
-    let drawn: Vec<(String, Option<String>, Option<wire::PaneWidget>, String, Option<String>, bool)> = order
+    struct DrawnSlot {
+        id: String,
+        session: Option<String>,
+        widget: Option<wire::PaneWidget>,
+        style: String,
+        slot_class: &'static str,
+        float: Option<String>,
+        single: bool,
+        shielded: bool,
+        elevated: bool,
+        elevated_exiting: bool,
+        highlighted: bool,
+        scale_pct: Option<u16>,
+    }
+    let mut elevated_flip_info: Option<(String, (f64, f64, f64, f64), Option<(f64, f64, f64, f64)>, bool)> = None;
+    let drawn: Vec<DrawnSlot> = order
         .into_iter()
         .filter_map(|id| {
             let (session, widget, at) = slots.remove(&id)?;
             let fl = in_float.get(&id).cloned();
-            let style = match &fl {
-                Some((_, z, _)) => format!("{}; z-index: {z}", at.style()),
-                None if has_floats => format!("{}; z-index: 0", at.style()),
-                None => at.style(),
+            let tile_mode = pres
+                .tile_modes
+                .get(&id)
+                .cloned()
+                .unwrap_or(crate::features::display_host::TileMode::Normal);
+            let (style, slot_class, shielded, elevated, elevated_exiting, highlighted, scale_pct) = match (&fl, tile_mode) {
+                (Some(_), crate::features::display_host::TileMode::ElevatedModal { rect: (rx, ry, rw, rh), origin_rect, exiting }) => {
+                    let target_rect = (pan_sl + rx, pan_st + ry, rw, rh);
+                    elevated_flip_info = Some((id.clone(), target_rect, origin_rect, exiting));
+                    (
+                        format!(
+                            "left: {:.1}px; top: {:.1}px; width: {:.1}px; height: {:.1}px; z-index: 25;",
+                            target_rect.0,
+                            target_rect.1,
+                            target_rect.2,
+                            target_rect.3
+                        ),
+                        "pane-slot float-slot display-elevated-slot absolute flex flex-col min-w-0 min-h-0 bg-bg rounded-[11px] border border-blue/75 shadow-[0_24px_64px_rgba(0,0,0,.72)] overflow-hidden",
+                        false,
+                        true,
+                        exiting,
+                        false,
+                        None,
+                    )
+                }
+                (Some((_, z, _)), crate::features::display_host::TileMode::InteractiveScaled { scale_pct, .. }) => {
+                    let clamped_pct = scale_pct.clamp(40, 150);
+                    (
+                        format!("{}; z-index: {z}", at.style()),
+                        "pane-slot float-slot absolute flex min-w-0 min-h-0 bg-bg rounded-[9px]",
+                        false,
+                        false,
+                        false,
+                        false,
+                        (clamped_pct != 100).then_some(clamped_pct),
+                    )
+                }
+                (Some((_, z, _)), _) => (
+                    format!("{}; z-index: {z}", at.style()),
+                    "pane-slot float-slot absolute flex min-w-0 min-h-0 bg-bg rounded-[9px]",
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                ),
+                (None, crate::features::display_host::TileMode::ElevatedModal { rect: (rx, ry, rw, rh), origin_rect, exiting }) => {
+                    let target_rect = (pan_sl + rx, pan_st + ry, rw, rh);
+                    elevated_flip_info = Some((id.clone(), target_rect, origin_rect, exiting));
+                    (
+                        format!(
+                            "left: {:.1}px; top: {:.1}px; width: {:.1}px; height: {:.1}px; z-index: 25;",
+                            target_rect.0,
+                            target_rect.1,
+                            target_rect.2,
+                            target_rect.3
+                        ),
+                        "pane-slot display-elevated-slot absolute flex flex-col min-w-0 min-h-0 bg-bg rounded-[11px] border border-blue/75 shadow-[0_24px_64px_rgba(0,0,0,.72)] overflow-hidden",
+                        false,
+                        true,
+                        exiting,
+                        false,
+                        None,
+                    )
+                }
+                (None, crate::features::display_host::TileMode::InteractiveScaled { slot_rect: (sx, sy, sw, sh), scale_pct, .. }) => {
+                    let clamped_pct = scale_pct.clamp(40, 150);
+                    let slot_style = if needs_pan {
+                        format!(
+                            "left: {:.2}px; top: {:.2}px; width: {:.2}px; height: {:.2}px; z-index: 0;",
+                            sx, sy, sw.max(0.0), sh.max(0.0)
+                        )
+                    } else if has_floats {
+                        format!("{}; z-index: 0", at.style())
+                    } else {
+                        at.style()
+                    };
+                    (
+                        slot_style,
+                        "pane-slot absolute flex min-w-0 min-h-0 bg-bg",
+                        false,
+                        false,
+                        false,
+                        false,
+                        (clamped_pct != 100).then_some(clamped_pct),
+                    )
+                }
+                (None, crate::features::display_host::TileMode::ShieldedCanvas { highlighted }) if is_scaled => {
+                    let s = pres.scale;
+                    let x = at.x.of(pres.virtual_w);
+                    let y = at.y.of(pres.virtual_h);
+                    let w = at.w.of(pres.virtual_w).max(0.0);
+                    let h = at.h.of(pres.virtual_h).max(0.0);
+                    (
+                        format!(
+                            "left: {:.2}px; top: {:.2}px; width: {:.2}px; height: {:.2}px; transform: scale({:.6}); transform-origin: top left; z-index: 0;",
+                            x * s,
+                            y * s,
+                            w,
+                            h,
+                            s
+                        ),
+                        if highlighted {
+                            "pane-slot display-shielded-slot absolute flex min-w-0 min-h-0 bg-bg ring-2 ring-blue"
+                        } else {
+                            "pane-slot display-shielded-slot absolute flex min-w-0 min-h-0 bg-bg"
+                        },
+                        true,
+                        false,
+                        false,
+                        highlighted,
+                        None,
+                    )
+                }
+                (None, _) => (
+                    if has_floats {
+                        format!("{}; z-index: 0", at.style())
+                    } else {
+                        at.style()
+                    },
+                    "pane-slot absolute flex min-w-0 min-h-0 bg-bg",
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                ),
             };
             let (float, single) = match fl {
                 Some((f, _, one)) => (Some(f), one),
                 None => (None, false),
             };
-            Some((id, session, widget, style, float, single))
+            Some(DrawnSlot {
+                id,
+                session,
+                widget,
+                style,
+                slot_class,
+                float,
+                single,
+                shielded,
+                elevated,
+                elevated_exiting,
+                highlighted,
+                scale_pct,
+            })
         })
         .collect();
+    let elevated_exiting = elevated_flip_info.as_ref().is_some_and(|(_, _, _, ex)| *ex);
+    let any_shielded = drawn.iter().any(|s| s.shielded);
     let float_drag = ctx.float_drag;
     let area_el: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
     let area_el2 = area_el.clone();
+    let area_el_scr = area_el.clone();
+    let area_el_sync = area_el.clone();
+    let mut area_mounted = use_signal(|| false);
+    let area_mounted_now = area_mounted();
+    let shield_obs: Rc<RefCell<crate::features::display_host::DisplayShieldObserver>> =
+        use_hook(|| Rc::new(RefCell::new(Default::default())));
+    let input_bus_guard: Rc<RefCell<crate::features::input_bus::ShellInputBusGuard>> =
+        use_hook(|| Rc::new(RefCell::new(Default::default())));
+    let flip_animator: Rc<RefCell<crate::features::display_host::ElevatedFlipAnimator>> =
+        use_hook(|| Rc::new(RefCell::new(Default::default())));
+    let slot_listeners_guard: Rc<RefCell<crate::features::display_host::SlotDisplayListenersGuard>> =
+        use_hook(|| Rc::new(RefCell::new(Default::default())));
+    let shield_hit_guard: Rc<RefCell<crate::features::display_host::ShieldHitListenersGuard>> =
+        use_hook(|| Rc::new(RefCell::new(Default::default())));
+    {
+        let drawn_len = drawn.len();
+        let scope_attr_opt = pres.scope_attr;
+        let elev_now = elevated_pane.clone();
+        let elev_flip_eff = elevated_flip_info.clone();
+        let shield_obs = shield_obs.clone();
+        let input_bus_guard = input_bus_guard.clone();
+        let flip_animator = flip_animator.clone();
+        let slot_listeners_guard = slot_listeners_guard.clone();
+        let shield_hit_guard = shield_hit_guard.clone();
+        let dh_eff = display_host.clone();
+        let ops_eff = host_ops.clone();
+        let tid_eff = tab.id.clone();
+        use_effect(use_reactive!(|is_active_display, is_scaled, any_shielded, elev_now, elevated_exiting, drawn_len, scope_attr_opt, area_mounted_now| {
+            let _ = (drawn_len, is_scaled, elevated_exiting, area_mounted_now);
+            let area_el_s = area_el_sync.clone();
+            let shield_obs = shield_obs.clone();
+            let input_bus_guard = input_bus_guard.clone();
+            let flip_animator = flip_animator.clone();
+            let slot_listeners_guard = slot_listeners_guard.clone();
+            let shield_hit_guard = shield_hit_guard.clone();
+            let dh_eff = dh_eff.clone();
+            let ops_eff = ops_eff.clone();
+            let tid_eff = tid_eff.clone();
+            let elev_flip_eff = elev_flip_eff.clone();
+            let shielded_on = any_shielded && elev_now.is_none();
+            let inert_obs_on = shielded_on || elev_now.is_some();
+            spawn(async move {
+                crate::clock::sleep_ms(0).await;
+                let a = area_el_s.borrow().clone();
+                if let Some(el) = a.as_ref() {
+                    crate::features::display_host::sync_element_scope_attr(el, scope_attr_opt);
+                    crate::features::display_host::sync_area_tile_inerts(el);
+                }
+                if let Ok(mut obs) = shield_obs.try_borrow_mut() {
+                    obs.set_active(a.as_ref(), inert_obs_on);
+                }
+                if let Some(ref dh) = dh_eff {
+                    if let Ok(mut g) = input_bus_guard.try_borrow_mut() {
+                        g.set_active(a.as_ref(), &tid_eff, dh, &ops_eff, is_active_display);
+                    }
+                    if let Ok(mut anim) = flip_animator.try_borrow_mut() {
+                        let arg = elev_flip_eff.as_ref().map(|(pid, tr, or, ex)| (pid.as_str(), *tr, *or, *ex));
+                        anim.sync(a.as_ref(), &tid_eff, dh, arg);
+                    }
+                    if let Ok(mut g) = slot_listeners_guard.try_borrow_mut() {
+                        g.sync(a.as_ref(), &tid_eff, dh, &ops_eff, shielded_on);
+                    }
+                    if let Ok(mut g) = shield_hit_guard.try_borrow_mut() {
+                        g.sync(a.as_ref(), &tid_eff, dh, &ops_eff, shielded_on);
+                    }
+                }
+            });
+        }));
+    }
     let mut resizing = ctx.resizing;
     let drag_standard = crate::panedrag::standard_untracked();
     let index = ctx.log_index.read().clone();
+    let area_class = match (has_floats, needs_pan, is_scaled) {
+        (true, true, _) => "pane-area has-floats display-pan-area relative flex-1 min-w-0 min-h-0 overflow-auto outline-none",
+        (false, true, _) => "pane-area display-pan-area relative flex-1 min-w-0 min-h-0 overflow-auto outline-none",
+        (true, false, true) => "pane-area has-floats relative flex-1 min-w-0 min-h-0 overflow-hidden outline-none",
+        (false, false, true) => "pane-area relative flex-1 min-w-0 min-h-0 overflow-hidden outline-none",
+        (true, false, false) => "pane-area has-floats relative flex-1 min-w-0 min-h-0",
+        (false, false, false) => "pane-area relative flex-1 min-w-0 min-h-0",
+    };
+    let overlay_snap = if open && is_scaled && elevated_pane.is_none() {
+        let active_flag = display_host
+            .as_ref()
+            .and_then(|dh| dh.active_adapter())
+            .map(|a| a.flag().to_owned());
+        let mut snap = build_display_snapshot(
+            &tab,
+            eff_area,
+            (pan_sl, pan_st),
+            &ctx.sessions.read(),
+            &index,
+            active_flag,
+        );
+        snap.layout = Some(layout_summary_for(&tab, (pres.virtual_w, pres.virtual_h)));
+        Some(snap)
+    } else {
+        None
+    };
+    let tid_area = tab.id.clone();
+    let tid_scrim = tab.id.clone();
+    let dh_scrim = display_host.clone();
+    let ops_scrim = host_ops.clone();
+    let dh_area = display_host.clone();
+    let ops_area = host_ops.clone();
+    let scope_on_mount = pres.scope_attr;
     rsx! {
         if squeezed {
             div { class: "pane-tabs h-[38px] shrink-0 flex items-center gap-1 px-2 border-b border-line bg-panel overflow-x-auto",
@@ -1413,7 +2175,7 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     {
                         let on = *pid == tab_focus;
                         let widget = ws::widget_of(&tab, pid).flatten();
-                        // The chip's name and icon come from the registry (turn 39).
+                        // The chip's name and icon come from the registry.
                         let def = super::registry::kind_of(s, &widget);
                         let title = match (def, &widget) {
                             (Some(d), Some(w)) => format!("{} · {}", super::registry::title_of(d, &super::registry::WidgetProps { pane: pid.clone(), folder: w.folder.clone(), session: None, widget: Some(w.clone()), alone: true, focused: on }), w.folder.rsplit('/').next().unwrap_or(&w.folder)),
@@ -1424,7 +2186,11 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                         let p = pid.clone();
                         rsx! {
                             div { key: "{pid}", class: if on { "pane-tab shrink-0 h-7 inline-flex items-center gap-1.5 px-2.5 rounded-[7px] bg-raised border border-line2 text-fg-strong text-[12.5px] font-semibold cursor-pointer" } else { "pane-tab shrink-0 h-7 inline-flex items-center gap-1.5 px-2.5 rounded-[7px] text-muted text-[12.5px] cursor-pointer hover:text-fg" },
-                                onclick: move |_| pane_tab_mut(&mut ws_sig.write(), &p).focused = p.clone(),
+                                onclick: move |_| {
+                                    if let Some(t) = pane_tab_mut(&mut ws_sig.write(), &p) {
+                                        t.focused = p.clone();
+                                    }
+                                },
                                 if let Some((k, ic, ag)) = kind { super::icon_picker::ChatMark { icon: ic, kind: k, size: 18, agent: ag } }
                                 if let Some((g, t)) = glyph { span { class: "{t}", Glyph { name: g } } }
                                 span { class: "max-w-[200px] truncate", "{title}" }
@@ -1434,8 +2200,40 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                 }
             }
         }
-        div { class: if has_floats { "pane-area has-floats relative flex-1 min-w-0 min-h-0" } else { "pane-area relative flex-1 min-w-0 min-h-0" },
-            onmounted: move |e: MountedEvent| { *area_el.borrow_mut() = e.data().downcast::<web_sys::Element>().cloned(); },
+        div { class: "{area_class}",
+            tabindex: if is_scaled { Some("-1") } else { None },
+            "data-display-active": if is_scaled { Some("yes") } else { None },
+            "data-display-scale": if is_scaled { Some(format!("{:.4}", pres.scale)) } else { None },
+            "data-display-elevated": elevated_pane.clone(),
+            "data-display-pan": if needs_pan { Some("yes") } else { None },
+            onmounted: move |e: MountedEvent| {
+                let elem = e.data().downcast::<web_sys::Element>().cloned();
+                if let Some(el) = elem.as_ref() {
+                    crate::features::display_host::sync_element_scope_attr(el, scope_on_mount);
+                    if is_active_display {
+                        if let Some(ref dh) = dh_area {
+                            if let Ok(mut g) = input_bus_guard.try_borrow_mut() {
+                                g.set_active(Some(el), &tid_area, dh, &ops_area, true);
+                            }
+                        }
+                    }
+                }
+                let mounted_now = elem.is_some();
+                *area_el.borrow_mut() = elem;
+                if mounted_now && !*area_mounted.peek() {
+                    area_mounted.set(true);
+                }
+            },
+            onscroll: move |_| {
+                if let Some(el) = area_el_scr.borrow().as_ref() {
+                    let sl = el.scroll_left() as f64;
+                    let st = el.scroll_top() as f64;
+                    let (sl0, st0) = *pan_scroll.peek();
+                    if (sl - sl0).abs() > 0.5 || (st - st0).abs() > 0.5 {
+                        pan_scroll.set((sl, st));
+                    }
+                }
+            },
             onresize: move |e: ResizeEvent| {
                 if let Ok(sz) = e.get_border_box_size() {
                     let (w0, h0) = *box_px.peek();
@@ -1444,14 +2242,106 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     }
                 }
             },
-            // Keyed by the pane, each the loop's own element, so a pane is never drawn again when another comes or goes.
-            for (id, session, widget, style, float, single) in drawn.into_iter() {
-                div { key: "{id}", class: if float.is_some() { "pane-slot float-slot absolute flex min-w-0 min-h-0 bg-bg rounded-[9px]" } else { "pane-slot absolute flex min-w-0 min-h-0 bg-bg" }, style: "{style}",
-                    PaneView { pane: id.clone(), session, widget, alone: alone && float.is_none(), float: float.clone(), float_single: single }
+            if needs_pan {
+                div {
+                    class: "display-pan-spacer pointer-events-none",
+                    style: "width: {pres.scaled_w:.1}px; height: {pres.scaled_h:.1}px;",
                 }
             }
+            if is_active_display && elevated_pane.is_some() {
+                div {
+                    class: "display-elevated-scrim absolute z-[24] bg-bg/65",
+                    "data-display-exiting": if elevated_exiting { Some("yes") } else { None },
+                    style: "left: {pan_sl:.1}px; top: {pan_st:.1}px; width: {eff_area.0:.1}px; height: {eff_area.1:.1}px;",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        if let Some(dh) = dh_scrim.as_ref() {
+                            if let Some(adapter) = dh.active_adapter() {
+                                adapter.exit_elevated(&tid_scrim, &ops_scrim);
+                            }
+                        }
+                    },
+                }
+            }
+            // Keyed by the pane, each the loop's own element, so a pane is never drawn again when another comes or goes.
+            for slot in drawn.into_iter() {
+                div { key: "{slot.id}",
+                    class: "{slot.slot_class}",
+                    style: "{slot.style}",
+                    "data-pane-slot": "{slot.id}",
+                    "data-display-shielded": if slot.shielded { Some("yes") } else { None },
+                    "data-display-elevated": if slot.elevated { Some("yes") } else { None },
+                    "data-display-exiting": if slot.elevated_exiting { Some("yes") } else { None },
+                    "data-display-highlighted": if slot.highlighted { Some("yes") } else { None },
+                    if slot.elevated {
+                        if let Some(ref dh) = display_host {
+                            {dh.render_elevated_header_slot(&tab.id, &slot.id, &host_ops)}
+                        }
+                    }
+                    // Invariant permanent content wrapper so crossing 100%, entering/exiting 1:1 Focus,
+                    // or toggling a display prototype NEVER remounts `PaneView` (draft, caret, scroll intact).
+                    div {
+                        class: "display-pane-content flex flex-1 w-full h-full min-w-0 min-h-0",
+                        "data-display-scale": slot.scale_pct.map(|p| p.to_string()),
+                        PaneView {
+                            pane: slot.id.clone(),
+                            tab_id: tab.id.clone(),
+                            session: slot.session,
+                            widget: slot.widget,
+                            alone: alone && slot.float.is_none(),
+                            float: slot.float.clone(),
+                            float_single: slot.single,
+                            shielded: slot.shielded,
+                        }
+                    }
+                    if slot.shielded {
+                        div {
+                            class: "display-shield-hit absolute inset-0 z-[5] bg-transparent cursor-pointer",
+                            "data-display-shield-hit": "yes",
+                            onpointermove: {
+                                let tid_h = tab.id.clone();
+                                let pid_h = slot.id.clone();
+                                let dh_h = display_host.clone();
+                                move |_| {
+                                    if let Some(dh) = dh_h.as_ref() {
+                                        if let Some(a) = dh.active_adapter() {
+                                            a.handle_tile_hover(&tid_h, Some(&pid_h));
+                                        }
+                                    }
+                                }
+                            },
+                            onpointerleave: {
+                                let tid_l = tab.id.clone();
+                                let dh_l = display_host.clone();
+                                move |_| {
+                                    if let Some(dh) = dh_l.as_ref() {
+                                        if let Some(a) = dh.active_adapter() {
+                                            a.handle_tile_hover(&tid_l, None);
+                                        }
+                                    }
+                                }
+                            },
+                            oncontextmenu: move |e: MouseEvent| {
+                                e.prevent_default();
+                                e.stop_propagation();
+                            },
+                            ondragover: move |e: DragEvent| {
+                                e.prevent_default();
+                                e.stop_propagation();
+                            },
+                            ondrop: move |e: DragEvent| {
+                                e.prevent_default();
+                                e.stop_propagation();
+                            },
+                        }
+                    }
+                }
+            }
+            if let (Some(dh), Some(snap)) = (&display_host, &overlay_snap) {
+                {dh.render_overlay_slot(snap)}
+            }
             // Each float's frame (behind its panes) and its edges and corners to resize it by.
-            for (fid, at, z, holds, grip) in frames.into_iter() {
+            for (fid, at, z, holds, grip, z_edge) in frames.into_iter() {
                 div { key: "float-{fid}", class: "float-parts contents",
                 div {
                     class: if holds { "float-frame absolute pointer-events-none rounded-[10px] border border-blue/70 bg-bg shadow-[0_18px_48px_rgba(0,0,0,.6),0_0_0_1px_rgba(122,162,247,.18)]" } else { "float-frame absolute pointer-events-none rounded-[10px] border border-line2 bg-bg shadow-[0_18px_48px_rgba(0,0,0,.6)]" },
@@ -1471,7 +2361,7 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     {
                         let fid2 = fid.clone();
                         let edges = edge_of(edge);
-                        let ez = z + 2;
+                        let ez = z_edge;
                         rsx! {
                             div { key: "edge-{fid}-{edge}",
                                 class: "float-edge absolute {cursor}",
@@ -1491,17 +2381,32 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                 }
                 }
             }
-            for d in dividers.into_iter() {
+            for d in dividers.into_iter().filter(|d| !any_shielded || d.z.is_some()) {
                 {
                     let row = d.dir == SplitDir::Row;
                     let el = area_el2.clone();
                     let (first, second, dir, split) = (d.first.clone(), d.second.clone(), d.dir, d.split);
                     let floating = d.z.is_some();
                     let key = crate::panedrag::divider_key(drag_standard, &d.first, &d.second, row);
+                    let scaled_w = pres.scaled_w;
+                    let scaled_h = pres.scaled_h;
+                    let div_style = if let Some(z) = d.z {
+                        format!("{}; z-index: {z}", d.at.style())
+                    } else if needs_pan {
+                        format!(
+                            "left: {:.2}px; top: {:.2}px; width: {:.2}px; height: {:.2}px;",
+                            d.at.x.of(scaled_w),
+                            d.at.y.of(scaled_h),
+                            d.at.w.of(scaled_w).max(0.0),
+                            d.at.h.of(scaled_h).max(0.0),
+                        )
+                    } else {
+                        d.at.style()
+                    };
                     rsx! {
                         div { key: "{key}",
                             class: if row { "divider absolute z-[1] cursor-col-resize bg-line hover:bg-blue/60" } else { "divider absolute z-[1] cursor-row-resize bg-line hover:bg-blue/60" },
-                            style: if let Some(z) = d.z { format!("{}; z-index: {z}", d.at.style()) } else { d.at.style() },
+                            style: "{div_style}",
                             "data-first": "{d.first}",
                             "data-second": if drag_standard { Some(d.second.clone()) } else { None },
                             "data-dir": if row { "row" } else { "column" },
@@ -1517,17 +2422,30 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                                 if let Some(x) = el.borrow().as_ref() {
                                     hold_pointer(&e);
                                     let r = x.get_bounding_client_rect();
-                                    let (start, size) = if row { (split.x.at(r.left(), r.width()), split.w.of(r.width())) } else { (split.y.at(r.top(), r.height()), split.h.of(r.height())) };
-                                    // A float's split is placed in layout px: on the screen, at the page's zoom.
                                     let (start, size) = if floating {
                                         let k = if row { r.width() / (x.client_width() as f64).max(1.0) } else { r.height() / (x.client_height() as f64).max(1.0) };
                                         if row { (r.left() + split.x.px * k, split.w.px * k) } else { (r.top() + split.y.px * k, split.h.px * k) }
+                                    } else if needs_pan {
+                                        let k = if row { r.width() / (x.client_width() as f64).max(1.0) } else { r.height() / (x.client_height() as f64).max(1.0) };
+                                        if row {
+                                            (r.left() + (split.x.of(scaled_w) - x.scroll_left() as f64) * k, split.w.of(scaled_w) * k)
+                                        } else {
+                                            (r.top() + (split.y.of(scaled_h) - x.scroll_top() as f64) * k, split.h.of(scaled_h) * k)
+                                        }
+                                    } else if row {
+                                        (split.x.at(r.left(), r.width()), split.w.of(r.width()))
                                     } else {
-                                        (start, size)
+                                        (split.y.at(r.top(), r.height()), split.h.of(r.height()))
                                     };
                                     // The least sizes are layout px, as the area's own size is.
-                                    let len = if row { split.w.of(x.client_width() as f64) } else { split.h.of(x.client_height() as f64) };
-                                    let (second, lo, hi) = crate::panedrag::begin(crate::panedrag::standard(), pane_tab(&ws_sig.peek(), &first), &first, &second, dir, len);
+                                    let len = if row {
+                                        split.w.of(if needs_pan && !floating { scaled_w } else { x.client_width() as f64 })
+                                    } else {
+                                        split.h.of(if needs_pan && !floating { scaled_h } else { x.client_height() as f64 })
+                                    };
+                                    let w_peek = ws_sig.peek();
+                                    let Some(pt) = pane_tab(&w_peek, &first) else { return };
+                                    let (second, lo, hi) = crate::panedrag::begin(crate::panedrag::standard(), pt, &first, &second, dir, len);
                                     resizing.set(Some(Resize { first: first.clone(), second, dir, start, size, lo, hi }));
                                 }
                             },
@@ -1671,9 +2589,50 @@ mod place_tests {
         assert_eq!(safe_zoom(0.0), 1.0);
         assert_eq!(safe_zoom(f64::NAN), 1.0);
     }
+
+    #[test]
+    fn shown_active_scans_left_then_right_and_returns_none_when_zero_visible_tabs() {
+        let mk = |id: &str, pid: Option<&str>| WorkspaceTab {
+            id: id.into(),
+            project: pid.map(str::to_owned),
+            layout: pane("p"),
+            focused: "p".into(),
+            floats: vec![],
+        };
+        // Empty workspace -> None.
+        let empty = Workspace { tabs: vec![], active: String::new(), projects: vec![], safe_share: false };
+        assert_eq!(shown_active(&empty, |_| false), None);
+
+        // Active private at index 0, public at index 1 -> scans right to Some(1).
+        let right_scan = Workspace {
+            tabs: vec![mk("t-priv", Some("priv")), mk("t-pub", Some("pub"))],
+            active: "t-priv".into(),
+            projects: vec![],
+            safe_share: true,
+        };
+        assert_eq!(shown_active(&right_scan, |p| p == Some("priv")), Some(1));
+
+        // Active private at index 2, public at index 1 and 3 -> scans left first to Some(1).
+        let left_scan = Workspace {
+            tabs: vec![mk("t0", Some("priv")), mk("t1", Some("pub1")), mk("t2", Some("priv")), mk("t3", Some("pub2"))],
+            active: "t2".into(),
+            projects: vec![],
+            safe_share: true,
+        };
+        assert_eq!(shown_active(&left_scan, |p| p == Some("priv")), Some(1));
+
+        // All tabs private -> None (never falls back to index 0).
+        let all_priv = Workspace {
+            tabs: vec![mk("t0", Some("priv1")), mk("t1", Some("priv2"))],
+            active: "t1".into(),
+            projects: vec![],
+            safe_share: true,
+        };
+        assert_eq!(shown_active(&all_priv, |_| true), None);
+    }
 }
 
-/// One pane (turn 39): the frame around whatever it holds. The frame owns every pane's chrome: the
+/// One pane: the frame around whatever it holds. The frame owns every pane's chrome: the
 /// header (icon, title, folder pill and branch, the widget's extras), the ⋯ and right-click menu
 /// (the widget's own items, Split right, Split down, Change to, Close pane), focus, drag-to-edge,
 /// the folder question, and the empty pane's chooser. What it holds comes from the registry.
@@ -1684,36 +2643,61 @@ mod place_tests {
 #[component]
 fn PaneView(
     pane: String,
+    #[props(default)] tab_id: String,
     session: Option<String>,
     #[props(default)] widget: Option<wire::PaneWidget>,
     alone: bool,
     #[props(default)] float: Option<String>,
     #[props(default)] float_single: bool,
+    #[props(default)] shielded: bool,
 ) -> Element {
     let ctx = use_context::<PaneCtx>();
+    let mut session_sig = use_signal(|| session.clone());
+    use_effect(use_reactive!(|session| {
+        if *session_sig.peek() != session {
+            session_sig.set(session);
+        }
+    }));
+    // Memoized per-pane folder lookup so unrelated `ctx.sessions` ticks never re-render every pane.
+    let session_folder = use_memo(move || {
+        let s = session_sig.read();
+        s.as_ref()
+            .and_then(|sid| {
+                ctx.sessions
+                    .read()
+                    .sessions
+                    .iter()
+                    .find(|e| e.session_id.0.as_ref() == sid.as_str())
+                    .map(|e| e.folder.path.clone())
+            })
+            .unwrap_or_default()
+    });
     let folder = match &widget {
         Some(w) => w.folder.clone(),
-        None => session.as_ref().and_then(|s| ctx.sessions.read().sessions.iter().find(|e| e.session_id.0.as_ref() == s.as_str()).map(|e| e.folder.path.clone())).unwrap_or_default(),
+        None => session_folder.read().clone(),
     };
     let gone = crate::safeshare::absent(session.as_deref(), &[&folder]);
     if gone {
-        return rsx! { PaneViewInner { pane, session: None, widget: None, alone, float, float_single } };
+        return rsx! { PaneViewInner { pane, tab_id, session: None, widget: None, alone, float, float_single, shielded } };
     }
-    rsx! { PaneViewInner { pane, session, widget, alone, float, float_single } }
+    rsx! { PaneViewInner { pane, tab_id, session, widget, alone, float, float_single, shielded } }
 }
 
 #[component]
 fn PaneViewInner(
     pane: String,
+    #[props(default)] tab_id: String,
     session: Option<String>,
     #[props(default)] widget: Option<wire::PaneWidget>,
     alone: bool,
     /// The float it is in, and whether it is that float's only pane.
     #[props(default)] float: Option<String>,
     #[props(default)] float_single: bool,
+    #[props(default)] shielded: bool,
 ) -> Element {
     use super::registry::{self as reg, WidgetPart, WidgetProps};
     let ctx = use_context::<PaneCtx>();
+    let display_host = try_consume_context::<crate::features::display_host::DisplayMountHost>();
     let mut ws_sig = ctx.ws;
     let mut dragging = ctx.dragging;
     let mut drop_zone = ctx.drop_zone;
@@ -1733,22 +2717,45 @@ fn PaneViewInner(
     };
     let focused_in_tab = {
         let p = pane.clone();
-        *use_memo(move || pane_tab(&ws_sig.read(), &p).focused == p).read()
+        *use_memo(move || pane_tab(&ws_sig.read(), &p).is_some_and(|t| t.focused == p)).read()
     };
     let sid = session.clone().map(SessionId::new);
-    let log = sid.as_ref().and_then(|s| ctx.log_index.read().get(s).copied());
-    // A restored pane asks for its chat's log, again once the host's list of chats is in.
+    let mut sid_sig = use_signal(|| sid.clone());
     {
-        let sid = sid.clone();
-        use_effect(use_reactive!(|sid| {
-            let _ = ctx.sessions.read();
-            if let Some(s) = sid {
-                if !ctx.log_index.peek().contains_key(&s) {
-                    on_intent.call(ChatIntent::EnsureLog { session_id: s });
-                }
+        let sid_r = sid.clone();
+        use_effect(use_reactive!(|sid_r| {
+            if *sid_sig.peek() != sid_r {
+                sid_sig.set(sid_r);
             }
         }));
     }
+    // Memoize this pane's log handle so adding another chat's log does not re-render unrelated panes.
+    let log = *use_memo(move || {
+        let s = sid_sig.read();
+        s.as_ref().and_then(|id| ctx.log_index.read().get(id).copied())
+    })
+    .read();
+    // A restored pane asks for its chat's log once its tab is open, re-checking as `ctx.sessions`
+    // arrives so both live and read-only restored panes load cleanly. Once loaded in `log_index`,
+    // this memo short-circuits before reading `ctx.sessions`.
+    let tab_open = try_consume_context::<TabOpen>().map(|t| t.0);
+    let needs_log = use_memo(move || {
+        let open = tab_open.map(|s| s()).unwrap_or(true);
+        if !open {
+            return None;
+        }
+        let s = sid_sig.read().clone()?;
+        if ctx.log_index.read().contains_key(&s) {
+            return None;
+        }
+        let sessions_len = ctx.sessions.read().sessions.len();
+        Some((s, sessions_len))
+    });
+    use_effect(move || {
+        if let Some((s, _)) = needs_log.read().clone() {
+            on_intent.call(ChatIntent::EnsureLog { session_id: s });
+        }
+    });
     let def = reg::kind_of(&session, &widget);
     let folder = match &widget {
         Some(w) => w.folder.clone(),
@@ -1784,18 +2791,17 @@ fn PaneViewInner(
     let branch = log.and_then(|l| l.entry.read().folder.branch.clone()).or_else(|| git_branch());
     let props = WidgetProps { pane: pane.clone(), folder: folder.clone(), session: session.clone(), widget: widget.clone(), alone, focused: focused_in_tab };
     let kind_id = def.map(|d| d.id).unwrap_or("");
-    // The pane's menu (turn 42): Pane, View, then the widget's own group.
+    // The pane's menu: Pane, View, then the widget's own group.
     let locked = {
         let p = pane.clone();
-        *use_memo(move || ws::locked(pane_tab(&ws_sig.read(), &p), &p)).read()
+        *use_memo(move || pane_tab(&ws_sig.read(), &p).is_some_and(|t| ws::locked(t, &p))).read()
     };
     let lock_shake = ctx.lock_shake;
-    // A pick started by this pane's own empty chooser (its Open…, a folder's Start new): in a locked pane, with
-    // `lock-explicit-change` on, its explicit choice (`panelock::explicit_choice`); otherwise nothing.
+    // A pick started by this pane's own empty chooser: in a locked pane, its explicit choice.
     let own_pick = {
         let choosing_for = ctx.choosing_for;
         move |p: &String| {
-            let mine = ws::locked(&active(&ws_sig.peek()), p);
+            let mine = active(&ws_sig.peek()).is_some_and(|t| ws::locked(t, p));
             let mut c = choosing_for;
             c.set(mine.then(|| p.clone()));
         }
@@ -1815,7 +2821,7 @@ fn PaneViewInner(
     let el_move = el.clone();
     let p_move = pane.clone();
     let p_click = pane.clone();
-    // The folder pill's menu (turn 40): a view of the folder beside this pane, a new chat in it, the
+    // The folder pill's menu: a view of the folder beside this pane, a new chat in it, the
     // list, its settings; on a view, another folder for it.
     let folder_pill = if folder == wire::PROJECT_FOLDERS { String::new() } else { folder.clone() };
     let shows_pill = def.is_some_and(|d| d.folder_pill);
@@ -1841,13 +2847,11 @@ fn PaneViewInner(
     let border = if (!alone || floating) && focused && !float_single { "border-blue/70" } else { "border-transparent" };
     let (p1, p2, p3, p4) = (pane.clone(), pane.clone(), pane.clone(), pane.clone());
     let el_over = el.clone();
-    let el_menu = el.clone();
-    let el_head = el.clone();
     // Panel Top Session Title (item 71, behind the `panel-top-title` flag): a chat pane's icon and name on a line of
     // their own above the folder, the badges and the buttons. Off (flag or setting), the header's one row as before:
     // the same parts, in the same order, straight in the header.
     let top_title = kind_id == "chat" && crate::prefs::top_title_here();
-    // A narrow pane's header gives way (item 75): × never moves; the other parts go into ⋯ in one order, only while
+    // A narrow pane's header gives way: × never moves; the other parts go into ⋯ in one order, only while
     // the row does not fit (`header_fit`). While nothing is out, the header is exactly as before. Behind the
     // `pane-crunch` flag: off, `hf::leave_out` always answers "nothing", so nothing below ever gives way.
     use super::header_fit::{self as hf, Part};
@@ -1989,7 +2993,7 @@ fn PaneViewInner(
               menu_items: Vec<super::chat_actions::MenuItem>,
               title: Option<(String, String)>,
               footer: Option<String>| {
-            let tab_id = pane_tab(&ws_sig.peek(), &pane).id.clone();
+            let tab_id = pane_tab(&ws_sig.peek(), &pane).map(|t| t.id.clone()).unwrap_or_default();
             OpenPaneMenu {
                 open_id: overlay.next_open_id(),
                 tab_id,
@@ -2047,7 +3051,7 @@ fn PaneViewInner(
         let rest_part = rsx! {
             if d.folder_pill && (!folder.is_empty() || d.needs_folder) && !out.has(Part::Folder) {
                 // The pill's two halves: the folder's menu, and the branch menu. While the header gives way
-                // (item 75) the folder keeps its least width and the pill is not held to half the row.
+                //  the folder keeps its least width and the pill is not held to half the row.
                 span { class: if top_title || crunched { "pill-pair shrink min-w-0 max-w-none inline-flex items-center h-6 rounded-xl bg-card border border-line text-fg-dim text-[11.5px] whitespace-nowrap overflow-hidden" } else { "pill-pair shrink min-w-0 max-w-[50%] inline-flex items-center h-6 rounded-xl bg-card border border-line text-fg-dim text-[11.5px] whitespace-nowrap overflow-hidden" },
                     "data-copy-of": copy_of().unwrap_or_default(),
                     style: crunched.then(|| format!("min-width: {pill_least}px")),
@@ -2099,7 +3103,7 @@ fn PaneViewInner(
                     span { class: "pill-copy-of shrink-0 text-faint text-[11.5px] whitespace-nowrap", title: "{crate::safeshare::path(&root, false)}", "worktree of {crate::safeshare::name(&root, &super::widgets::folder_name(&root), false)}" }
                 }
             }
-            // With the margins narrowed (× alone) the row ends at the right without the spacer (item 75).
+            // With the margins narrowed (× alone) the row ends at the right without the spacer.
             if !out.has(Part::Margins) {
                 span { class: "ml-auto" }
             }
@@ -2117,6 +3121,11 @@ fn PaneViewInner(
             }
             if !out.has(Part::Lock) {
                 PaneLock { pane: pane.clone(), locked }
+            }
+            if !out.has(Part::More) {
+                if let Some(ref dh) = display_host {
+                    {dh.render_pane_badge_slot(&tab_id, &pane)}
+                }
             }
             if !out.has(Part::More) {
                 div { class: "relative shrink-0",
@@ -2170,9 +3179,16 @@ fn PaneViewInner(
             "data-floating": if floating { "yes" } else { "no" },
             "data-float": float.clone(),
             onmounted: move |e: MountedEvent| { *el.borrow_mut() = e.data().downcast::<web_sys::Element>().cloned(); },
-            onmousedown: move |_| {
-                if active(&ws_sig.peek()).focused != p1 {
-                    active_mut(&mut ws_sig.write()).focused = p1.clone();
+            onmousedown: move |e: MouseEvent| {
+                if shielded {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    return;
+                }
+                if active(&ws_sig.peek()).is_some_and(|t| t.focused != p1) {
+                    if let Some(tab) = active_mut(&mut ws_sig.write()) {
+                        tab.focused = p1.clone();
+                    }
                 }
                 // A click in a float brings it to the front.
                 if floating {
@@ -2180,6 +3196,11 @@ fn PaneViewInner(
                 }
             },
             ondragover: move |e: DragEvent| {
+                if shielded {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    return;
+                }
                 match &*dragging.peek() {
                     Some(Drag::Chat(_)) => {}
                     Some(Drag::Pane(src)) if *src != p2 => {}
@@ -2200,17 +3221,23 @@ fn PaneViewInner(
             ondragleave: move |_| { let _ = &p3; },
             ondrop: move |e: DragEvent| {
                 e.prevent_default();
+                if shielded {
+                    e.stop_propagation();
+                    dragging.set(None);
+                    drop_zone.set(None);
+                    return;
+                }
                 let d = dragging.peek().clone();
                 let z = drop_zone.peek().clone();
                 dragging.set(None);
                 drop_zone.set(None);
                 // Pane lock: a chat or a pane dropped on a locked pane's middle would replace what it
                 // shows; it shakes the lock and nothing happens. Its edges still split.
-                if matches!(z, Some((_, Zone::Center))) && matches!(d, Some(Drag::Chat(_)) | Some(Drag::Pane(_))) && ws::locked(&active(&ws_sig.peek()), &p4) {
+                if matches!(z, Some((_, Zone::Center))) && matches!(d, Some(Drag::Chat(_)) | Some(Drag::Pane(_))) && active(&ws_sig.peek()).is_some_and(|t| ws::locked(t, &p4)) {
                     shake_lock(lock_shake, p4.clone());
                     return;
                 }
-                // A pane dropped here (turn 42): beside this one on that side, or the two swap.
+                // A pane dropped here: beside this one on that side, or the two swap.
                 if let (Some(Drag::Pane(src)), Some((_, z))) = (d.clone(), z.clone()) {
                     let side = match z {
                         Zone::Center => None,
@@ -2220,7 +3247,7 @@ fn PaneViewInner(
                         Zone::Bottom => Some((SplitDir::Column, false)),
                     };
                     let mut w = ws_sig.write();
-                    let tab = active_mut(&mut w);
+                    let Some(tab) = active_mut(&mut w) else { return };
                     if let Some(n) = ws::move_pane(tab, &src, &p4, side) {
                         tab.focused = n;
                     }
@@ -2228,7 +3255,7 @@ fn PaneViewInner(
                 }
                 let (Some(Drag::Chat(s)), Some((_, z))) = (d, z) else { return };
                 let mut w = ws_sig.write();
-                let tab = active_mut(&mut w);
+                let Some(tab) = active_mut(&mut w) else { return };
                 match z {
                     Zone::Center => {
                         ws::set_session(tab, &p4, Some(s.0.to_string()));
@@ -2264,12 +3291,17 @@ fn PaneViewInner(
                     drop_zone.set(Some((p_move.clone(), z)));
                 }
             },
-            // A right-click anywhere in the body opens the pane's menu (turn 48), with Copy first
+            // A right-click anywhere in the body opens the pane's menu, with Copy first
             // when text is selected; a link has its own (Open, Open to the right, Copy link). The
             // box, the header and menus keep theirs; Shift + right-click is the browser's own.
             oncontextmenu: {
                 let ctx_session = session.clone();
                 move |e: MouseEvent| {
+                    if shielded {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        return;
+                    }
                     if e.modifiers().shift() {
                         return;
                     }
@@ -2295,10 +3327,9 @@ fn PaneViewInner(
                             })
                         }
                     };
-                    let z = el_menu.borrow().as_ref().map(super::chat_actions::css_zoom).unwrap_or(zoom);
                     overlay.toggle_or_open(make_menu_body(
                         PaneMenuKind::Context,
-                        anchor_point(c.x, c.y, z),
+                        anchor_point(c.x, c.y, zoom),
                         over.unwrap_or_else(|| items_ctx.clone()),
                         None,
                         Some("Shift + right-click: the browser's own menu".to_owned()),
@@ -2315,17 +3346,17 @@ fn PaneViewInner(
                         // Item 75: at the very narrowest the side margins narrow so × stays whole.
                         (false, false, true, true) => "pane-header relative h-[46px] shrink-0 flex items-center gap-2 px-1 justify-end border-b border-raised cursor-move",
                         (false, false, false, true) => "pane-header relative h-[46px] shrink-0 flex items-center gap-2 px-1 justify-end border-b border-raised cursor-grab active:cursor-grabbing",
-                        // Panel Top Session Title (item 71): two lines, the name across the whole pane above the rest.
+                        // Panel Top Session Title: two lines, the name across the whole pane above the rest.
                         (true, false, true, _) => "pane-header top-title relative h-[74px] shrink-0 flex flex-col border-b border-raised cursor-move",
                         (true, false, false, _) => "pane-header top-title relative h-[74px] shrink-0 flex flex-col border-b border-raised cursor-grab active:cursor-grabbing",
                     },
                     "data-session": session.clone(),
-                    // What gave way (item 75), only while something did.
+                    // What gave way, only while something did.
                     "data-out": head_out.clone(),
                     style: head_style.clone(),
                     onmounted: { let h = head_el.clone(); move |e: MountedEvent| { *h.borrow_mut() = e.data().downcast::<web_sys::Element>().cloned(); } },
                     onresize: on_head_resize.clone(),
-                    // Drag the header onto another pane's edge to move this pane (turn 42); a float's header
+                    // Drag the header onto another pane's edge to move this pane; a float's header
                     // moves the float itself. Disabled while inline-renaming so click-drag selects text.
                     draggable: if floating || renaming_here { "false" } else { "true" },
                     onpointerdown: { let f = float.clone(); let p = pane.clone(); move |e: PointerEvent| header_down(&e, f.as_deref(), &p, float_drag, ws_sig) },
@@ -2344,10 +3375,9 @@ fn PaneViewInner(
                         e.prevent_default();
                         e.stop_propagation();
                         let c = e.client_coordinates();
-                        let z = el_head.borrow().as_ref().map(super::chat_actions::css_zoom).unwrap_or(zoom);
                         overlay.toggle_or_open(make_menu_head(
                             PaneMenuKind::Context,
-                            anchor_point(c.x, c.y, z),
+                            anchor_point(c.x, c.y, zoom),
                             items_head_ctx.clone(),
                             None,
                             Some("Shift + right-click: the browser's own menu".to_owned()),
@@ -2364,7 +3394,7 @@ fn PaneViewInner(
                     }
                 }
             }
-            // "Give this chat a mailbox?" from the menu, while the mail button is in it (item 75).
+            // "Give this chat a mailbox?" from the menu, while the mail button is in it.
             if mail_ask() {
                 if let Some(s) = session.clone() {
                     super::mail::MailboxDialog { session: s, on_close: move |_| mail_ask.set(false) }
@@ -2391,21 +3421,17 @@ fn PaneViewInner(
                     onpointerdown: { let f = float.clone(); let p = pane.clone(); move |e: PointerEvent| header_down(&e, f.as_deref(), &p, float_drag, ws_sig) },
                     ondragstart: { let p = pane.clone(); move |e: DragEvent| if floating { e.prevent_default() } else { dragging.set(Some(Drag::Pane(p.clone()))) } },
                     ondragend: move |_| { dragging.set(None); drop_zone.set(None); },
-                    oncontextmenu: {
-                        let el_head = el.clone();
-                        move |e: MouseEvent| {
-                            e.prevent_default();
-                            e.stop_propagation();
-                            let c = e.client_coordinates();
-                            let z = el_head.borrow().as_ref().map(super::chat_actions::css_zoom).unwrap_or(zoom);
-                            overlay.toggle_or_open(make_menu_empty_head(
-                                PaneMenuKind::Context,
-                                anchor_point(c.x, c.y, z),
-                                items_empty_ctx.clone(),
-                                None,
-                                Some("Shift + right-click: the browser's own menu".to_owned()),
-                            ));
-                        }
+                    oncontextmenu: move |e: MouseEvent| {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        let c = e.client_coordinates();
+                        overlay.toggle_or_open(make_menu_empty_head(
+                            PaneMenuKind::Context,
+                            anchor_point(c.x, c.y, zoom),
+                            items_empty_ctx.clone(),
+                            None,
+                            Some("Shift + right-click: the browser's own menu".to_owned()),
+                        ));
                     },
                     if !out.has(Part::Name) {
                         // Kept whole while the header can give way (it leaves as one part); flag off, as before.
@@ -2419,6 +3445,11 @@ fn PaneViewInner(
                     }
                     if !out.has(Part::Lock) {
                         PaneLock { pane: pane.clone(), locked }
+                    }
+                    if !out.has(Part::More) {
+                        if let Some(ref dh) = display_host {
+                            {dh.render_pane_badge_slot(&tab_id, &pane)}
+                        }
                     }
                     if !out.has(Part::More) {
                         div { class: "relative shrink-0",
@@ -2456,7 +3487,7 @@ fn PaneViewInner(
                 }
             }
             match def {
-                // A view with no folder asks with the one folder chooser (turn 40); nothing is bound
+                // A view with no folder asks with the one folder chooser; nothing is bound
                 // until a folder is picked.
                 Some(d) if d.needs_folder && folder.is_empty() => rsx! {
                     div { class: "flex-1 min-h-0 flex flex-col items-center justify-center gap-3 p-6",
@@ -2470,13 +3501,27 @@ fn PaneViewInner(
                 },
                 // Keyed by what it shows: another chat or folder is a fresh body (its hooks, its memo).
                 Some(d) => rsx! { WidgetPart { key: "{pane}-{d.id}-{session.clone().unwrap_or_default()}-{folder}", part: d.body, props: props.clone() } },
+                None if widget.as_ref().and_then(|w| super::registry::disabled_feature_pane_name(w.kind.id())).is_some() => {
+                    let view_name = widget
+                        .as_ref()
+                        .and_then(|w| super::registry::disabled_feature_pane_name(w.kind.id()))
+                        .unwrap_or("Prototype view");
+                    rsx! {
+                        div { class: "prototype-pane-off flex-1 min-h-0 flex flex-col items-center justify-center gap-2 p-6 text-center",
+                            div { class: "text-fg-strong font-semibold text-[14px]", "Prototype view turned off" }
+                            div { class: "text-muted text-[12.5px] max-w-[340px] leading-relaxed",
+                                "{view_name} is turned off in Settings -> Advanced -> Prototypes. Re-enable it there or use the pane menu to switch this slot."
+                            }
+                        }
+                    }
+                }
                 None => {
                     use super::widgets::folder_name;
                     let mut picking = ctx.picking;
                     let mut pick_folder = ctx.pick_folder;
                     let hint = ctx.pane_hint.read().get(&pane).cloned().filter(|h| !h.folder.is_empty());
                     let hint_folder = hint.as_ref().map(|h| h.folder.clone());
-                    // Changed to a chat (turn 38): the folder's chats, newest first, or a new one here.
+                    // Changed to a chat: the folder's chats, newest first, or a new one here.
                     let folder_chats: Vec<(SessionId, String, AgentKind, String, bool, Option<wire::icon::Icon>, String)> = match hint.as_ref().filter(|h| h.chat) {
                         Some(h) => {
                             let mut v: Vec<_> = ctx.sessions.read().sessions.iter()
@@ -2489,10 +3534,10 @@ fn PaneViewInner(
                         None => vec![],
                     };
                     let chat_choice = hint.as_ref().is_some_and(|h| h.chat);
-                    // This tab's empty folders (turn 41): each offers Start new and Get recent.
+                    // This tab's empty folders: each offers Start new and Get recent.
                     let empty_folders: Vec<String> = {
                         let w = ws_sig.read();
-                        let tab_project = project_of(&w, pane_tab(&w, &pane)).cloned();
+                        let tab_project = pane_tab(&w, &pane).and_then(|t| project_of(&w, t)).cloned();
                         let list = ctx.sessions.read();
                         let has = |f: &str| list.sessions.iter().any(|e| e.archived_at.is_none() && e.folder.path == f && ws::chat_in_view(tab_project.as_ref(), e));
                         let candidates: Vec<String> = match &tab_project {
@@ -2511,17 +3556,19 @@ fn PaneViewInner(
                             match (ctx.notice)() {
                                 Some(n) if focused => rsx! { div { class: "start-notice text-fg-dim", "{n}" } },
                                 _ if chat_choice => rsx! { div { class: "text-faint", "Pick a chat from this folder, or start a new one here." } },
-                                _ if { let w = ws_sig.read(); project_of(&w, pane_tab(&w, &pane)).is_some_and(|p| p.folders.is_empty()) } => rsx! {
+                                _ if { let w = ws_sig.read(); pane_tab(&w, &pane).and_then(|t| project_of(&w, t)).is_some_and(|p| p.folders.is_empty()) } => rsx! {
                                     div { class: "text-faint", "This project has no folders yet: add one, or start with a chat, Git or Code." }
                                 },
                                 _ => rsx! {},
                             }
-                            // One box to open anything (turn 42): Open…, for this pane.
+                            // One box to open anything: Open…, for this pane.
                             button { class: "empty-open h-8 w-[min(380px,90%)] inline-flex items-center gap-2 px-3 rounded-[8px] border border-line2 bg-bg text-faint text-[12.5px] cursor-text hover:border-blue/60",
                                 onclick: {
                                     let p = pane.clone();
                                     move |_| {
-                                        active_mut(&mut ws_sig.write()).focused = p.clone();
+                                        if let Some(tab) = active_mut(&mut ws_sig.write()) {
+                                            tab.focused = p.clone();
+                                        }
                                         own_pick(&p);
                                         on_intent.call(ChatIntent::OpenBox(Some(crate::model::OpenMode::Anything)));
                                     }
@@ -2546,7 +3593,9 @@ fn PaneViewInner(
                                                         onclick: {
                                                             let p = pane.clone();
                                                             move |_| {
-                                                                active_mut(&mut ws_sig.write()).focused = p.clone();
+                                                                if let Some(tab) = active_mut(&mut ws_sig.write()) {
+                                                                    tab.focused = p.clone();
+                                                                }
                                                                 own_pick(&p);
                                                                 on_intent.call(ChatIntent::NewChatIn { folder: f1.clone() });
                                                             }
@@ -2577,9 +3626,10 @@ fn PaneViewInner(
                                                         onclick: move |_| {
                                                             {
                                                                 let mut w = ws_sig.write();
-                                                                let tab = active_mut(&mut w);
-                                                                ws::set_session(tab, &p, Some(sid.0.to_string()));
-                                                                tab.focused = p.clone();
+                                                                if let Some(tab) = active_mut(&mut w) {
+                                                                    ws::set_session(tab, &p, Some(sid.0.to_string()));
+                                                                    tab.focused = p.clone();
+                                                                }
                                                             }
                                                             on_intent.call(ChatIntent::EnsureLog { session_id: sid.clone() });
                                                         },
@@ -2599,9 +3649,9 @@ fn PaneViewInner(
                                             let f = hint_folder.clone();
                                             let p = pane.clone();
                                             move |_| {
-                                                // A locked pane keeps what it shows: its lock shakes unless
-                                                // explicit choices in the pane are allowed (`lock-explicit-change`).
-                                                active_mut(&mut ws_sig.write()).focused = p.clone();
+                                                if let Some(tab) = active_mut(&mut ws_sig.write()) {
+                                                    tab.focused = p.clone();
+                                                }
                                                 own_pick(&p);
                                                 pick_folder.set(f.clone());
                                                 picking.set(true);
@@ -2611,8 +3661,7 @@ fn PaneViewInner(
                                     }
                                 }
                             }
-                            // What the pane can hold (turn 39): every kind in the registry.
-                            // Wrapping, so every kind stays reachable in a narrow pane (seven since Services).
+                            // What the pane can hold: every kind in the registry.
                             div { class: "widget-choices flex flex-wrap justify-center gap-2.5 mt-1 max-w-full px-3",
                                 for d in reg::registry() {
                                     {
@@ -2622,16 +3671,16 @@ fn PaneViewInner(
                                             button { key: "{d.id}", class: "widget-choice size-[78px] flex flex-col items-center justify-center gap-1.5 rounded-[10px] border border-line2 bg-card text-fg text-[12.5px] cursor-pointer hover:border-blue",
                                                 "data-kind": "{d.id}", "data-needs-folder": if d.needs_folder { "yes" } else { "no" }, title: "{d.blurb}",
                                                 onclick: move |_| {
-                                                    // A locked pane keeps what it shows: its lock shakes; unless
-                                                    // the kind chosen here is its explicit choice (`lock-explicit-change`).
-                                                    if ws::locked(&active(&ws_sig.peek()), &p)
+                                                    if active(&ws_sig.peek()).is_some_and(|t| ws::locked(t, &p))
                                                         && !crate::panelock::explicit_choice(&ChatIntent::ChangePane { pane: p.clone(), to: d.id.to_owned() }, &p,
                                                             true, None) {
                                                         shake_lock(lock_shake, p.clone());
                                                         return;
                                                     }
                                                     if d.id == "chat" {
-                                                        active_mut(&mut ws_sig.write()).focused = p.clone();
+                                                        if let Some(tab) = active_mut(&mut ws_sig.write()) {
+                                                            tab.focused = p.clone();
+                                                        }
                                                         own_pick(&p);
                                                         pick_folder.set(f.clone());
                                                         picking.set(true);
@@ -2663,7 +3712,7 @@ fn PaneViewInner(
                         if src == p_click {
                             return;
                         }
-                        if matches!(z, None | Some(Zone::Center)) && ws::locked(&active(&ws_sig.peek()), &p_click) {
+                        if matches!(z, None | Some(Zone::Center)) && active(&ws_sig.peek()).is_some_and(|t| ws::locked(t, &p_click)) {
                             shake_lock(lock_shake, p_click.clone());
                             return;
                         }
@@ -2675,7 +3724,7 @@ fn PaneViewInner(
                             Some(Zone::Bottom) => Some((SplitDir::Column, false)),
                         };
                         let mut w = ws_sig.write();
-                        let tab = active_mut(&mut w);
+                        let Some(tab) = active_mut(&mut w) else { return };
                         if let Some(n) = ws::move_pane(tab, &src, &p_click, side) {
                             tab.focused = n;
                         }
@@ -2698,7 +3747,7 @@ fn PaneViewInner(
     }
 }
 
-/// The dot on ⋯ (item 75) while something switched on has moved into it: amber, the pane is locked; blue, mail is
+/// The dot on ⋯ while something switched on has moved into it: amber, the pane is locked; blue, mail is
 /// waiting. Nothing while nothing switched on is inside.
 #[component]
 fn MoreDots(lock: bool, mail: bool) -> Element {
@@ -2714,7 +3763,7 @@ fn MoreDots(lock: bool, mail: bool) -> Element {
     }
 }
 
-/// Which parts a pane's header has (item 75), whatever is out of it now.
+/// Which parts a pane's header has, whatever is out of it now.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 struct HeadHas {
     icon: bool,
@@ -2727,7 +3776,7 @@ struct HeadHas {
     mail_name: bool,
 }
 
-/// The widths of a header's parts as last drawn (item 75), kept while a part is out so it can come back when there is
+/// The widths of a header's parts as last drawn, kept while a part is out so it can come back when there is
 /// room: each measured when it is in the row, in the element's own px.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 struct HeadSeen {
@@ -2869,7 +3918,7 @@ impl HeadSeen {
     }
 }
 
-/// Measures the header's row as drawn and works out what is out of it at its width (item 75), through the one seam
+/// Measures the header's row as drawn and works out what is out of it at its width, through the one seam
 /// (`header_fit::leave_out`): with `pane-crunch` off (`gives_way` false) nothing is measured and nothing is out.
 fn refit_header(gives_way: bool, head: &Option<web_sys::Element>, width: f64, has: HeadHas, seen: &mut HeadSeen, mut out: Signal<super::header_fit::Out>) {
     let o = super::header_fit::leave_out(gives_way, width, || {
@@ -2897,14 +3946,16 @@ fn header_down(e: &PointerEvent, float: Option<&str>, pane: &str, float_drag: Si
     if target.as_ref().is_some_and(|t| t.closest("button, a, input, textarea, select, .pill-pair, .chat-menu, [contenteditable]").ok().flatten().is_some()) {
         return;
     }
-    if active(&ws_sig.peek()).focused != pane {
-        active_mut(&mut ws_sig.write()).focused = pane.to_owned();
+    if active(&ws_sig.peek()).is_some_and(|t| t.focused != pane) {
+        if let Some(tab) = active_mut(&mut ws_sig.write()) {
+            tab.focused = pane.to_owned();
+        }
     }
     hold_pointer(e);
     begin_float_drag(float_drag, ws_sig, float, ws::MOVE, e);
 }
 
-/// A link's own menu (turn 48): a file the agent named opens as a click would, or in a Code view to
+/// A link's own menu: a file the agent named opens as a click would, or in a Code view to
 /// the right; a web address opens in a new tab. Copy link copies its full path or address.
 fn link_items(a: &web_sys::Element, session: Option<String>) -> Vec<super::chat_actions::MenuItem> {
     use super::chat_actions::{MenuAction, MenuItem};

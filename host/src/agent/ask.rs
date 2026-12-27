@@ -113,10 +113,11 @@ pub fn ask_with(
     let Some((program, args)) = prepared_argv.split_first() else { return cant("no command", None) };
     let _ = std::fs::create_dir_all(scratch);
     use std::os::unix::process::CommandExt;
+    let (nice_prog, nice_args) = super::wrap_with_nice(program, args.to_vec(), super::AGENT_CHILD_NICE_INCREMENT);
     // In a group of its own, so the whole agent (an adapter run by npx starts more than one process) is stopped.
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&nice_prog);
     cmd.process_group(0)
-        .args(args)
+        .args(&nice_args)
         .envs(prepared_env.iter().cloned())
         .current_dir(scratch)
         .stdin(Stdio::piped())

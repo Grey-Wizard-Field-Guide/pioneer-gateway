@@ -30,14 +30,15 @@ fi
 export PIONEER_HOME_SHORT=${PIONEER_HOME_SHORT-${HOME:-}}
 
 echo "== tailwind"
-( cd chat && npm install --no-audit --no-fund --silent && npx tailwindcss -i tailwind.input.css -o assets/tailwind.css --minify )
+( cd chat && { [[ -x node_modules/.bin/tailwindcss && ( ! -f package-lock.json || ! -f node_modules/.package-lock.json || ! package-lock.json -nt node_modules/.package-lock.json ) ]] || npm install --no-audit --no-fund --silent; } && ./node_modules/.bin/tailwindcss -i tailwind.input.css -o assets/tailwind.css --minify )
 
 echo "== page (dx bundle, web, release)"
 rm -rf chat/dist
 # dx keeps every earlier build's hashed assets in its staging folder and copies them all out; start
-# it clean so the page holds only this build's files (turn 35: releases had grown to ~300 MB).
+# it clean so the page holds only this build's files (releases had grown to ~300 MB).
 rm -rf target/dx/chat/release/web
 ( cd chat && dx bundle --platform web --release --out-dir dist )
+install -D -m 644 chat/assets/dictation-worklet.js chat/dist/public/assets/dictation-worklet.js
 
 echo "== page compressed (gzip, brotli)"
 # The Gateway serves each asset precompressed when the browser takes it (remote lag, item 65: the 15.8 MB

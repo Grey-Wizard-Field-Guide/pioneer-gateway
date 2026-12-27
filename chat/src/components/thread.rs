@@ -54,6 +54,12 @@ struct Geometry {
     window: (usize, usize),
     /// Scroll to add after an older page went in front.
     pending_shift: f64,
+    /// Subpixel fractional remainder from integer `set_scroll_top` rounding during scaled-viewport
+    /// resize anchoring (used ONLY when `DisplayMountHost::is_any_viewport_scaled_global()` is true).
+    scroll_frac: f64,
+    /// Last integer `scrollTop` written by scaled-viewport resize anchoring, so manual user scrolls
+    /// clear `scroll_frac`.
+    scroll_written: Option<i32>,
     /// Rows whose bodies were asked for and have not come back (one request each).
     asked: std::collections::HashSet<u64>,
 }
@@ -235,6 +241,12 @@ pub fn Thread(log: SessionLog, #[props(default)] pane: String, on_intent: EventH
             }
             // Rule 7, by the rows the window crossed: drop far bodies, fetch back near ones.
             let mut g = geom.borrow_mut();
+            if crate::features::display_host::DisplayMountHost::is_any_viewport_scaled_global()
+                && g.scroll_written.is_none_or(|w| (top - w as f64).abs() > 1.5)
+            {
+                g.scroll_frac = 0.0;
+                g.scroll_written = None;
+            }
             let first = g.heights.index_at(top);
             let last = g.heights.index_at(top + h);
             let (na, nb) = (first.saturating_sub(MARGIN), (last + MARGIN + 1).min(g.heights.len()));
@@ -462,6 +474,43 @@ pub fn Thread(log: SessionLog, #[props(default)] pane: String, on_intent: EventH
                                         let mut g = geom.borrow_mut();
                                         let old = g.heights.get(i);
                                         if (h - old).abs() < 0.5 {
+                                            return;
+                                        }
+                                        if crate::features::display_host::DisplayMountHost::is_any_viewport_scaled_global() {
+                                            use feature_slots::scroll_anchor::{
+                                                EARLIER_BANNER_PX, THREAD_TOP_PAD,
+                                                apply_scroll_delta, resize_scroll_delta,
+                                            };
+                                            let top_pad = THREAD_TOP_PAD
+                                                + if *log.has_more.peek() || *log.loading_older.peek() {
+                                                    EARLIER_BANNER_PX
+                                                } else {
+                                                    0.0
+                                                };
+                                            let row_top_before = top_pad + g.heights.prefix(i);
+                                            g.heights.set(i, h);
+                                            if let Some(x) = el.borrow().as_ref() {
+                                                if *follow.peek() {
+                                                    g.scroll_frac = 0.0;
+                                                    g.scroll_written = None;
+                                                    drop(g);
+                                                    x.set_scroll_top(x.scroll_height());
+                                                } else {
+                                                    let cur = x.scroll_top();
+                                                    let d = resize_scroll_delta(cur as f64, row_top_before, old, h);
+                                                    if d.abs() >= 0.5 {
+                                                        let (target, next_frac) = apply_scroll_delta(cur, g.scroll_frac, d);
+                                                        g.scroll_frac = next_frac;
+                                                        g.scroll_written = Some(target);
+                                                        drop(g);
+                                                        x.set_scroll_top(target);
+                                                    } else {
+                                                        drop(g);
+                                                    }
+                                                }
+                                            } else {
+                                                drop(g);
+                                            }
                                             return;
                                         }
                                         g.heights.set(i, h);

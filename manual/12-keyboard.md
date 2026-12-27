@@ -19,13 +19,13 @@ desktop already uses a key, it may take the key first.
 | Key | What it does | The click that does the same |
 |---|---|---|
 | `Ctrl K` | Open…: find a chat, folder, conversation or action | **Search chats, folders…** in the top bar |
-| `Ctrl N` | New chat | **+ New chat** in the top bar |
+| `Ctrl N` | New chat | **+ New chat** in the left sidebar |
 | `Ctrl ,` | Settings | **Settings** in the top bar |
 | `Ctrl +` / `Ctrl −` / `Ctrl 0` | All three text sizes larger, smaller, or back to the usual | Settings › Appearance |
 | `Ctrl B` | Hide or show the list on the left | the sidebar toggle beside the Pioneer mark |
 | `Ctrl Alt 1` … `Ctrl Alt 9` | Go to workspace tab 1 to 9 | a click on the tab |
 | `Alt ↑` / `Alt ↓` | The previous or next chat in the list (chats that are running) | a click on a chat in the list |
-| `Alt H` | Privacy mode for this window. It only turns it on; click the **Privacy mode on** badge to turn it off ([Panes and layout](04-panes-and-layout.md#privacy-mode)) | the eye in the top bar › **Privacy mode for this window** |
+| `Alt H` | Privacy mode for this window. It only turns it on; click the **Privacy mode** badge to turn it off ([Panes and layout](04-panes-and-layout.md#privacy-mode)) | the eye in the top bar › **Privacy mode for this window** |
 | `?` | The shortcut sheet (not while typing in a box) | **?** in the top bar |
 | `Esc` | Close what is open: a menu, a dialog, the picture viewer, the shortcut sheet, a pane being moved | the × of what is open |
 

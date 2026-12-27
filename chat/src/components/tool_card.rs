@@ -105,7 +105,7 @@ fn counts(t: &ToolInfo) -> Option<(usize, usize)> {
 
 #[component]
 pub fn ToolCard(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent: EventHandler<ChatIntent>) -> Element {
-    // A sub-agent's step (turn 33): its name on the card, the card's edge in its colour.
+    // A sub-agent's step: its name on the card, the card's edge in its colour.
     let who = try_use_context::<super::branches::WhoCtx>();
     let Row::Tool(t) = &*row.read() else { return rsx! {} };
     let t = t.clone();
@@ -698,16 +698,34 @@ pub fn PermissionGate(
     on_intent: EventHandler<ChatIntent>,
 ) -> Element {
     let mut chosen = use_signal(|| 0usize);
+    let shared_clock = try_use_context::<super::approval_tray::ApprovalClockCtx>().map(|c| c.0);
     let mut tick = use_signal(|| 0u32);
     use_future(move || async move {
+        if shared_clock.is_some() {
+            return;
+        }
         loop {
             crate::clock::sleep_ms(1000).await;
             tick += 1;
         }
     });
-    let _ = tick();
-    let secs = ((now_ms() - gate.since_ms) / 1000.0).max(0.0) as u64;
+    let now_u64 = shared_clock.map(|c| c()).unwrap_or_else(|| {
+        let _ = tick();
+        now_ms().max(0.0) as u64
+    });
+    let since_u64 = gate.since_ms.max(0.0) as u64;
+    let secs = now_u64.saturating_sub(since_u64) / 1000;
     let waited = format!("{}:{:02}", secs / 60, secs % 60);
+    let this_agent = log.entry.read().agent.clone();
+    let mcp_bounded = crate::agents::mcp_bounded_approval_of(&this_agent.0);
+    let gate_timer = super::approval_tray::gate_timer_state(
+        since_u64,
+        gate.deadline_ms,
+        gate.timeout_secs,
+        mcp_bounded,
+        now_u64,
+    );
+    let expired = gate_timer.expired;
     let folder_name = folder.rsplit('/').next().unwrap_or(&folder).to_owned();
     let (letter, _, tone) = kind_letter(info.kind);
     let plan_text = input(&info).as_ref().and_then(|i| i.get("plan")).and_then(|p| p.as_str()).map(str::to_owned);
@@ -728,7 +746,6 @@ pub fn PermissionGate(
     let request_id = gate.request_id.clone();
     // A card with Pioneer's answers (B; `pioneer-permission-overrides`): its Always allow carries the agents ticked on
     // the line under the answers, "just this agent" first. Off, or the agent's own card: as before.
-    let this_agent = log.entry.read().agent.clone();
     let pioneer = gate.pioneer;
     let has_always = pioneer && options.iter().any(|o| o.option_id.0.as_ref() == wire::perms::ALWAYS_ALLOW_ID);
     let risk = if pioneer { gate.risk.clone() } else { None };
@@ -841,9 +858,12 @@ pub fn PermissionGate(
         }
     };
     let mut answer_key = answer.clone();
+    let options_for_key = options.clone();
     let count = options.len();
     rsx! {
-        div { class: if dangerous { "gate outline-none border border-gate-edge border-l-[3px] border-l-red rounded-[9px] bg-gate overflow-hidden" } else { "gate outline-none border border-gate-edge border-l-[3px] border-l-yellow rounded-[9px] bg-gate overflow-hidden" },
+        div { class: if dangerous { "gate relative outline-none border border-gate-edge border-l-[3px] border-l-red rounded-[9px] bg-gate overflow-hidden" } else { "gate relative outline-none border border-gate-edge border-l-[3px] border-l-yellow rounded-[9px] bg-gate overflow-hidden" },
+            "data-display-unscaled": "yes",
+            "data-expired": if expired { "yes" } else { "no" },
             tabindex: "0",
             // Never steal focus on mount: a permission card arriving from any pane must not
             // blur an active composer (which stops voice dictation) or intercept Enter mid-typing.
@@ -860,7 +880,16 @@ pub fn PermissionGate(
                         let n = count.max(1);
                         chosen.set(if e.modifiers().shift() { (chosen() + n - 1) % n } else { (chosen() + 1) % n });
                     }
-                    Key::Enter => { e.prevent_default(); answer_key(chosen()); }
+                    Key::Enter => {
+                        e.prevent_default();
+                        let idx = chosen();
+                        let is_reject = options_for_key
+                            .get(idx)
+                            .is_some_and(|o| matches!(o.kind, PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways));
+                        if !expired || is_reject {
+                            answer_key(idx);
+                        }
+                    }
                     _ => {}
                 }
             },
@@ -893,9 +922,26 @@ pub fn PermissionGate(
                     span { class: "gate-risk ml-auto shrink-0 text-[10.5px] font-semibold px-1.5 py-px rounded-[4px] border {risk_tone(r.risk)}",
                         "data-risk": "{risk_id(r.risk)}", "{r.badge()}" }
                 }
-                span { class: if risk.is_some() || break_glass.is_some() { "flex items-center gap-1.5 text-yellow text-[11.5px] shrink-0" } else { "ml-auto flex items-center gap-1.5 text-yellow text-[11.5px] shrink-0" },
-                    span { class: "size-2 rounded-full bg-yellow" }
-                    "waiting on you · {waited}"
+                if gate_timer.server_timed {
+                    span {
+                        class: if risk.is_some() || break_glass.is_some() {
+                            format!("gate-timer font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-[5px] shrink-0 {}", gate_timer.tone_cls)
+                        } else {
+                            format!("gate-timer ml-auto font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-[5px] shrink-0 {}", gate_timer.tone_cls)
+                        },
+                        "data-expired": if expired { "yes" } else { "no" },
+                        "{gate_timer.text}"
+                    }
+                } else if mcp_bounded {
+                    span { class: if risk.is_some() || break_glass.is_some() { "gate-timer flex items-center gap-1.5 text-yellow text-[11.5px] shrink-0" } else { "gate-timer ml-auto flex items-center gap-1.5 text-yellow text-[11.5px] shrink-0" },
+                        span { class: "size-2 rounded-full bg-yellow" }
+                        "{gate_timer.text}"
+                    }
+                } else {
+                    span { class: if risk.is_some() || break_glass.is_some() { "gate-timer flex items-center gap-1.5 text-yellow text-[11.5px] shrink-0" } else { "gate-timer ml-auto flex items-center gap-1.5 text-yellow text-[11.5px] shrink-0" },
+                        span { class: "size-2 rounded-full bg-yellow" }
+                        "waiting on you · {waited}"
+                    }
                 }
             }
             if let Some(plan) = plan_text.clone() {
@@ -942,11 +988,12 @@ pub fn PermissionGate(
                             rsx! {
                                 div { class: "flex items-center gap-2 pt-0.5",
                                     input {
-                                        class: "gate-host-auth flex-1 min-w-0 h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px] placeholder:text-faint",
+                                        class: "gate-host-auth flex-1 min-w-0 h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px] placeholder:text-faint disabled:opacity-45 disabled:cursor-not-allowed",
                                         r#type: "password",
                                         autocomplete: "off",
+                                        disabled: expired,
                                         "data-name": "host-exec-password",
-                                        placeholder: "Host password (optional — only if sudo requires authentication)",
+                                        placeholder: if expired { "Approval expired" } else { "Host password (optional — only if sudo requires authentication)" },
                                         value: "{host_pw}",
                                         onclick: move |e| e.stop_propagation(),
                                         oninput: move |e| host_pw.set(e.value()),
@@ -954,7 +1001,9 @@ pub fn PermissionGate(
                                             e.stop_propagation();
                                             if e.key() == Key::Enter {
                                                 e.prevent_default();
-                                                answer_pw(bg_idx);
+                                                if !expired {
+                                                    answer_pw(bg_idx);
+                                                }
                                             }
                                         },
                                     }
@@ -1059,7 +1108,16 @@ pub fn PermissionGate(
                     {
                         let sel = chosen() == i;
                         let reject = matches!(o.kind, PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways);
-                        let cls = if sel { "gate-opt on" } else if reject { "gate-opt no" } else { "gate-opt" };
+                        let allow_disabled = expired && !reject;
+                        let cls = if allow_disabled {
+                            "gate-opt opacity-45 cursor-not-allowed"
+                        } else if sel {
+                            "gate-opt on"
+                        } else if reject {
+                            "gate-opt no"
+                        } else {
+                            "gate-opt"
+                        };
                         let ours = pioneer && wire::perms::is_pioneer_option(&o.option_id.0);
                         let sub = match (&risk, o.option_id.0.as_ref()) {
                             (_, wire::perms::BREAK_GLASS_ID) => "runs once outside the OS sandbox".to_owned(),
@@ -1075,7 +1133,12 @@ pub fn PermissionGate(
                         rsx! {
                             button { key: "{o.option_id.0}", class: "{cls}",
                                 "data-option": "{o.option_id.0}",
-                                onclick: move |_| answer(i),
+                                disabled: allow_disabled,
+                                onclick: move |_| {
+                                    if !allow_disabled {
+                                        answer(i);
+                                    }
+                                },
                                 span { class: if risk.is_some() { "flex flex-wrap items-center gap-x-2 gap-y-1 w-full" } else { "flex items-center gap-2 w-full" },
                                     span { class: "kbd", "{i + 1}" }
                                     span { class: if risk.is_some() { "font-semibold min-w-0" } else if pioneer { "font-semibold min-w-0 truncate" } else { "font-semibold" }, title: "{o.name}", "{o.name}" }
@@ -1144,6 +1207,13 @@ pub fn PermissionGate(
                 span { span { class: "kbd", "Tab" } " move" }
                 span { span { class: "kbd", "Enter" } " confirm" }
                 span { class: "ml-auto", span { class: "kbd", "Esc Esc" } " stop all" }
+            }
+            if gate_timer.server_timed {
+                if let Some(pct) = gate_timer.progress_pct {
+                    div { class: "absolute left-0 right-0 bottom-0 h-[2.5px] bg-white/5",
+                        span { class: "block h-full {gate_timer.progress_color}", style: "width: {pct}%" }
+                    }
+                }
             }
         }
     }

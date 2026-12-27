@@ -357,7 +357,9 @@ async fn post_chunk(
     if status.as_u16() == 409 {
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("parse 409 body: {e} ({text})"))?;
         let sc = v
-            .get("service_cursor")
+            .get("detail")
+            .and_then(|d| d.get("service_cursor"))
+            .or_else(|| v.get("service_cursor"))
             .and_then(|c| serde_json::from_value::<ServiceCursor>(c.clone()).ok())
             .ok_or_else(|| format!("409 Conflict missing service_cursor: {v}"))?;
         return Ok(PostChunkResult::Conflict(sc));
@@ -729,9 +731,11 @@ mod tests {
                 StatusCode::CONFLICT,
                 json!({
                     "error": "cursor_mismatch",
-                    "service_cursor": {
-                        "count": sess.messages.len(),
-                        "hash": sess.hash,
+                    "detail": {
+                        "service_cursor": {
+                            "count": sess.messages.len(),
+                            "hash": sess.hash,
+                        }
                     }
                 })
                 .to_string(),

@@ -1,4 +1,4 @@
-//! Who did what in the thread (turn 33): the branch line, sub-agent groups, the turn summary and the
+//! Who did what in the thread: the branch line, sub-agent groups, the turn summary and the
 //! filter. The layout itself is `crate::lanes` (pure); this draws it.
 //!
 //! - The supervisor's rows sit on the main line, drawn in its agent's colour, dimmed.
@@ -75,7 +75,7 @@ pub enum GeoKey {
 }
 
 /// The thread laid out: a slot per row, the sub-agents, where each turn's summary goes, and the
-/// lane graph (turn 36: the same component as the Git widget's history).
+/// lane graph (the same component as the Git widget's history).
 #[derive(Clone, PartialEq, Default)]
 pub struct Lay {
     pub slots: Vec<Slot>,

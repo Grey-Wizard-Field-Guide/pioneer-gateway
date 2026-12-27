@@ -79,7 +79,7 @@ pub enum Availability {
     /// Defined but cannot start on this machine; the reason is the host's words.
     Unavailable { reason: String },
     /// The person's own agent (Codex, Claude Code) is not on this machine; `needs` is the oldest
-    /// version the adapter in use supports (turn 100).
+    /// version the adapter in use supports.
     NotInstalled { needs: String },
     /// The person's own agent is older than the adapter in use supports; `has` is empty when its
     /// `--version` printed no version.

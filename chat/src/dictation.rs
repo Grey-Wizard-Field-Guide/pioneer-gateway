@@ -3,14 +3,15 @@
 //! from Rust (`web-sys`), and sent to the host as binary frames. The words come back as
 //! `host/dictation`.
 //!
-//! Under `dictation-fast-start` (
+//! Under `dictation-fast-start`:
 //!
-//! - One reusable 16 kHz `AudioContext` stays **`suspended` with ZERO connected `MediaStream` and
-//!   ZERO live tracks** between clips (0% mic access at rest).
+//! - One reusable 16 kHz `AudioContext` (configured with `latencyHint: "playback"` for resilient
+//!   capture buffering under heavy CPU load) stays **`suspended` with ZERO connected `MediaStream`
+//!   and ZERO live tracks** between clips (0% mic access at rest).
 //! - `getUserMedia` (raw mono: echoCancellation/noiseSuppression/autoGainControl disabled) runs in
-//!   parallel with `ctx.resume()`, feeding an off-main-thread `AudioWorkletNode` emitting 512-sample
-//!   (32 ms) mono chunks with zero speaker loopback (falls back to `ScriptProcessorNode(1024)` if
-//!   `AudioWorklet` is unavailable).
+//!   parallel with `ctx.resume()`, feeding an off-main-thread same-origin `AudioWorkletNode`
+//!   loaded from `/assets/dictation-worklet.js` emitting 1024-sample (64 ms) mono chunks with zero
+//!   speaker loopback (falls back to `ScriptProcessorNode(4096)` if `AudioWorklet` is unavailable).
 //! - **Zero hot-mic cooldown (non-negotiable):** `stop_tracks_now()` calls `MediaStreamTrack.stop()`
 //!   synchronously FIRST on every release, `Escape`, `blur`, or brief tap abort.
 //! - Generation-guarded `ctx.suspend()` ensures a late flush from clip `g - 1` can NEVER suspend
@@ -25,9 +26,9 @@ use futures::channel::mpsc::UnboundedSender;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AudioContext, AudioContextOptions, AudioContextState, AudioProcessingEvent, AudioWorkletNode,
-    AudioWorkletNodeOptions, Blob, BlobPropertyBag, GainNode, MediaStream,
-    MediaStreamAudioSourceNode, MediaStreamConstraints, MessageEvent, ScriptProcessorNode, Url,
+    AudioContext, AudioContextLatencyCategory, AudioContextOptions, AudioContextState,
+    AudioProcessingEvent, AudioWorkletNode, AudioWorkletNodeOptions, GainNode, MediaStream,
+    MediaStreamAudioSourceNode, MediaStreamConstraints, MessageEvent, ScriptProcessorNode,
 };
 
 use crate::link::HostLink;
@@ -62,6 +63,7 @@ impl Mic {
             .map_err(|_| "not a media stream")?;
         let opts = AudioContextOptions::new();
         opts.set_sample_rate(16_000.0);
+        opts.set_latency_hint_audio_context_latency_category(AudioContextLatencyCategory::Playback);
         let ctx = AudioContext::new_with_context_options(&opts).map_err(|e| format!("{e:?}"))?;
         let source = ctx.create_media_stream_source(&stream).map_err(|e| format!("{e:?}"))?;
         let node = ctx
@@ -97,49 +99,11 @@ pub fn stop_stream_tracks(stream: &MediaStream) {
     }
 }
 
-/// Inline AudioWorkletProcessor emitting 512-sample (32 ms @ 16 kHz) mono `Float32Array` chunks
-/// off the main thread. Never copies mic samples into `outputs` (zero speaker loopback).
-const WORKLET_JS: &str = r#"
-class PioneerDictationProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this._buf = new Float32Array(512);
-    this._pos = 0;
-    this._stopped = false;
-    this.port.onmessage = (ev) => {
-      if (ev.data === 'flush') {
-        if (this._pos > 0) {
-          const out = this._buf.slice(0, this._pos);
-          this._pos = 0;
-          this.port.postMessage(out, [out.buffer]);
-        }
-        this._stopped = true;
-      }
-    };
-  }
-  process(inputs, outputs) {
-    if (this._stopped) return false;
-    const ch = inputs[0] && inputs[0][0];
-    if (ch) {
-      let i = 0;
-      while (i < ch.length) {
-        const take = Math.min(ch.length - i, 512 - this._pos);
-        this._buf.set(ch.subarray(i, i + take), this._pos);
-        this._pos += take;
-        i += take;
-        if (this._pos === 512) {
-          const out = this._buf;
-          this._buf = new Float32Array(512);
-          this._pos = 0;
-          this.port.postMessage(out, [out.buffer]);
-        }
-      }
-    }
-    return true;
-  }
-}
-registerProcessor('pioneer-dictation-processor', PioneerDictationProcessor);
-"#;
+/// Same-origin URL of the static `AudioWorkletProcessor` module (served under strict `script-src 'self'`).
+pub const WORKLET_URL: &str = "/assets/dictation-worklet.js";
+
+/// Fallback `ScriptProcessorNode` buffer size (256 ms @ 16 kHz) when `AudioWorklet` is unavailable.
+pub const SCRIPT_FALLBACK_BUFFER_SIZE: u32 = 4096;
 
 /// Reusable suspended `AudioContext` engine for `dictation-fast-start`.
 /// Holds ZERO `MediaStream`s and ZERO tracks at rest.
@@ -168,6 +132,7 @@ impl FastMicEngine {
         }
         let opts = AudioContextOptions::new();
         opts.set_sample_rate(16_000.0);
+        opts.set_latency_hint_audio_context_latency_category(AudioContextLatencyCategory::Playback);
         let ctx = AudioContext::new_with_context_options(&opts).map_err(|e| format!("{e:?}"))?;
         self.ctx = Some(ctx.clone());
         self.worklet_ready = false;
@@ -210,7 +175,7 @@ pub struct FastMic {
 }
 
 /// Handle returned by [`FastMic::begin_stop_flush`] AFTER all `MediaStreamTrack`s have ALREADY been
-/// synchronously stopped. Holds the worklet port briefly (~25 ms) to drain the final partial `< 512`
+/// synchronously stopped. Holds the worklet port briefly (~25 ms) to drain the final partial `< 1024`
 /// sample tail before sending `DictationStop`, or is cancelled synchronously if a back-to-back
 /// `StartDictation` arrives first.
 pub struct PendingStopFlush {
@@ -308,22 +273,10 @@ async fn ensure_worklet_loaded(ctx: &AudioContext, engine: &Rc<RefCell<FastMicEn
         engine.borrow_mut().worklet_failed = true;
         return false;
     };
-    let parts = js_sys::Array::of1(&JsValue::from_str(WORKLET_JS));
-    let bag = BlobPropertyBag::new();
-    bag.set_type("application/javascript");
-    let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &bag) else {
-        engine.borrow_mut().worklet_failed = true;
-        return false;
-    };
-    let Ok(url) = Url::create_object_url_with_blob(&blob) else {
-        engine.borrow_mut().worklet_failed = true;
-        return false;
-    };
-    let res = match worklet.add_module(&url) {
+    let res = match worklet.add_module(WORKLET_URL) {
         Ok(promise) => JsFuture::from(promise).await.is_ok(),
         Err(_) => false,
     };
-    let _ = Url::revoke_object_url(&url);
     let mut e = engine.borrow_mut();
     if res {
         e.worklet_ready = true;
@@ -335,7 +288,7 @@ async fn ensure_worklet_loaded(ctx: &AudioContext, engine: &Rc<RefCell<FastMicEn
 
 impl FastMic {
     /// Open raw mono mic in parallel with resuming the reusable suspended `AudioContext` and
-    /// loading the inline `AudioWorklet` module once per page.
+    /// loading the same-origin `AudioWorklet` module once per page.
     pub async fn open(
         engine: Rc<RefCell<FastMicEngine>>,
         engine_gen: u64,
@@ -458,7 +411,7 @@ impl FastMic {
         Ok(FastMic { generation, engine_gen, stream, source, silent_gain, node, alive })
     }
 
-    /// Synchronously stop every `MediaStreamTrack` FIRST, then request a final `< 512`-sample flush
+    /// Synchronously stop every `MediaStreamTrack` FIRST, then request a final `< 1024`-sample flush
     /// from the worklet. Zero hot-mic cooldown.
     pub fn begin_stop_flush(self, token: u64) -> PendingStopFlush {
         stop_stream_tracks(&self.stream);
@@ -499,7 +452,11 @@ fn build_script_fallback(
     levels: UnboundedSender<LevelFrame>,
 ) -> Result<FastNode, String> {
     let node = ctx
-        .create_script_processor_with_buffer_size_and_number_of_input_channels_and_number_of_output_channels(1024, 1, 1)
+        .create_script_processor_with_buffer_size_and_number_of_input_channels_and_number_of_output_channels(
+            SCRIPT_FALLBACK_BUFFER_SIZE,
+            1,
+            1,
+        )
         .map_err(|e| {
             stop_stream_tracks(stream);
             format!("{e:?}")
@@ -567,5 +524,12 @@ mod tests {
 
         let busy = format_open_error("NotReadableError: Device in use", "Ctrl + Space");
         assert!(busy.contains("Could not open the microphone"), "{busy}");
+    }
+
+    #[test]
+    fn worklet_uses_same_origin_asset_and_fallback_buffer_is_resilient() {
+        assert_eq!(WORKLET_URL, "/assets/dictation-worklet.js");
+        assert!(!WORKLET_URL.starts_with("blob:"));
+        assert_eq!(SCRIPT_FALLBACK_BUFFER_SIZE, 4096);
     }
 }

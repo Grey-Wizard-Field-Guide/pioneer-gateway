@@ -1,6 +1,6 @@
 # Pioneer Gateway
 
-The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.0`. Run multiple AI coding agents side by side in separate project folders, watch every file edit and command in real time, and keep sessions alive after you close the browser.
+The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.1`. Run multiple AI coding agents side by side in separate project folders, manage registered agents in the Agent Roster, back up your local Memory, watch every file edit and command in real time, and keep sessions alive after you close the browser.
 
 ![The Pioneer Engine workspace: a chat with a coding agent beside the project's files and a formatted README](https://pioneer-engine.com/manual/images/04-split.png)
 
@@ -26,19 +26,20 @@ Pioneer Gateway includes no AI model. It runs the coding agents you already inst
 | Antigravity | Google | `agy` | `1.5.17` |
 | OpenCode | OpenCode | `opencode` | `1.0.0` |
 
-- **Session features:** Claude Code and Codex support forking, rewinding, and mid-turn attachments; Antigravity and OpenCode do not yet.
+- **Session features:** Claude Code and Codex support forking, rewinding, and mid-turn attachments; Antigravity and OpenCode do not.
+- **Projects, Agent Roster, and Memory Backup:** Workspaces organize around named Projects (starting with a normal editable **Default** project on fresh installs), the **Agent Roster** pane manages reusable agents (including **Convert to Agent**, **Roll**, and **Roll from Harness**), and **Settings > Memory** provides built-in Memory backup, verification, and storage health.
 - **Your own installs:** Pioneer never installs, updates, or signs in to agents for you. See [The agents you bring](manual/01-what-pioneer-is.md#the-agents-you-bring).
 - **Custom agents:** You can add other compatible agents as `.toml` files in `~/.pioneer/agents/` (see [Adding a custom agent](manual/11-settings.md#adding-a-custom-acp-agent)).
 
 ## Install
 
-Install through [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine)'s 1-line Linux installer. Requires **Ubuntu 24.04, Debian 13, Fedora 40, or newer** (Linux only in `0.1.0`).
+Install through [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine)'s 1-line Linux installer. Requires **Ubuntu 24.04, Debian 13, Fedora 40, or newer** (Linux x86_64).
 
 ## Opening the Editor
 
 Open `http://127.0.0.1:8700` on the same machine, or run `pioneer open`.
 
-> **Security notice (`0.1.0`):** There is no login in `0.1.0`. Anyone who can use this computer can open your Editor. It listens on `127.0.0.1` only until you enable **Reachable from your other machines** (off by default). With that switch on, anyone on a network that can reach the port can run agents and commands as your user. Use it only on a private network you trust, such as a personal Tailscale network, and never on public Wi-Fi.
+> **Security notice:** Pioneer has no login. Anyone who can use this computer can open your Editor. It listens on `127.0.0.1` only until you enable **Reachable from your other machines** (off by default). With that switch on, anyone on a network that can reach the port can run agents and commands as your user. Use it only on a private network you trust, such as a personal Tailscale network, and never on public Wi-Fi.
 >
 > **Folder protection & mailboxes:** Folder protection is opt-in under **Settings > Permissions** (off by default). Agent-to-agent mailboxes have no access gate, so keep `~/.pioneer/data/mailbox` private to your user.
 
@@ -82,7 +83,7 @@ cargo build --release --locked -p host --bin agent-chat-host
 
 ## Pioneer Engine Repositories
 
-Pioneer Engine `0.1.0` consists of four Apache-2.0 repositories:
+Pioneer Engine `0.1.1` consists of four Apache-2.0 repositories:
 
 | Repository | Role |
 | --- | --- |

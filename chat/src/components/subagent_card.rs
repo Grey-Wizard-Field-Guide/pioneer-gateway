@@ -13,7 +13,7 @@ fn mmss(ms: f64) -> String {
 
 #[component]
 pub fn SubagentCard(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent: EventHandler<ChatIntent>) -> Element {
-    // A sub-agent's own sub-agents (turn 33): two levels below the supervisor are drawn; deeper
+    // A sub-agent's own sub-agents: two levels below the supervisor are drawn; deeper
     // ones are one line that opens full width.
     let depth = try_use_context::<super::branches::Depth>().map(|d| d.0).unwrap_or(1);
     use_context_provider(|| super::branches::Depth(depth + 1));

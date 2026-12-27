@@ -378,7 +378,7 @@ fn evaluate_parsed_command(
         }
         let decision = match redir.kind {
             RedirectKind::Write => model.evaluate_write_with_scratch(Path::new(tgt), sandbox_active_in_process, scratches),
-            RedirectKind::Read => model.evaluate_read(Path::new(tgt), sandbox_active_in_process),
+            RedirectKind::Read => model.evaluate_read_with_scratch(Path::new(tgt), sandbox_active_in_process, scratches),
         };
         if let Some(act) = path_decision_to_action(full_command, decision, redir.kind == RedirectKind::Read, false) {
             consider(act);
@@ -706,7 +706,7 @@ fn evaluate_parsed_command(
                 let dec = if head == "mv" {
                     model.evaluate_write_with_scratch(Path::new(s), sandbox_active_in_process, scratches)
                 } else {
-                    model.evaluate_read(Path::new(s), sandbox_active_in_process)
+                    model.evaluate_read_with_scratch(Path::new(s), sandbox_active_in_process, scratches)
                 };
                 if let Some(act) = path_decision_to_action(full_command, dec, head != "mv", false) {
                     consider(act);
@@ -727,12 +727,12 @@ fn evaluate_parsed_command(
             }
         }
     } else if matches!(head, "cat" | "head" | "tail" | "less" | "more" | "wc" | "stat" | "file" | "ls" | "tree" | "diff" | "cmp" | "sha256sum" | "md5sum" | "base64" | "strings" | "od" | "xxd" | "hexdump") {
-        // Read-only file commands: evaluate path operands via `SessionAccessModel::evaluate_read`.
+        // Read-only file commands: evaluate path operands via `SessionAccessModel::evaluate_read_with_scratch`.
         for arg in non_flag_args(head, &rest) {
             if arg == "-" {
                 continue;
             }
-            let dec = model.evaluate_read(Path::new(arg), sandbox_active_in_process);
+            let dec = model.evaluate_read_with_scratch(Path::new(arg), sandbox_active_in_process, scratches);
             if let Some(act) = path_decision_to_action(full_command, dec, true, false) {
                 consider(act);
             }
@@ -745,7 +745,7 @@ fn evaluate_parsed_command(
             if arg == "-" {
                 continue;
             }
-            let dec = model.evaluate_read(Path::new(arg), sandbox_active_in_process);
+            let dec = model.evaluate_read_with_scratch(Path::new(arg), sandbox_active_in_process, scratches);
             if let Some(act) = path_decision_to_action(full_command, dec, true, false) {
                 consider(act);
             }
@@ -759,10 +759,42 @@ fn evaluate_parsed_command(
             let dec = if mutating {
                 model.evaluate_write_with_scratch(Path::new(w), sandbox_active_in_process, scratches)
             } else {
-                model.evaluate_read(Path::new(w), sandbox_active_in_process)
+                model.evaluate_read_with_scratch(Path::new(w), sandbox_active_in_process, scratches)
             };
             if let Some(act) = path_decision_to_action(full_command, dec, !mutating, false) {
                 consider(act);
+            }
+        }
+    } else if !matches!(head, "echo" | "printf" | "true" | "false") {
+        // Fallback path-operand check for unlisted shell commands (`sort`, `nl`, `jq`, `tar`, etc.):
+        // evaluate explicit path operands targeting scratch-scoped agent runtime dirs or secrets
+        // without false-positiving on regexes (`sed '/foo/d'`), prose, or normal repo flags (`git -C /repo`).
+        for &arg in &rest {
+            let cand = if arg.starts_with('-') {
+                match arg.split_once('=') {
+                    Some((_, v)) if !v.is_empty() => v,
+                    _ => continue,
+                }
+            } else {
+                arg
+            };
+            if !(cand.starts_with('/')
+                || cand.starts_with("~/")
+                || cand == "~"
+                || cand.starts_with("$HOME/")
+                || cand == "$HOME"
+                || cand.starts_with("${HOME}/")
+                || cand == "${HOME}"
+                || cand.starts_with("../"))
+            {
+                continue;
+            }
+            let p = Path::new(cand);
+            if model.touches_protected_runtime_or_secret(p) {
+                let dec = model.evaluate_read_with_scratch(p, sandbox_active_in_process, scratches);
+                if let Some(act) = path_decision_to_action(full_command, dec, true, false) {
+                    consider(act);
+                }
             }
         }
     }
@@ -978,7 +1010,7 @@ pub fn classify_action_with_opts(
             let mut outside_paths = Vec::new();
             let mut first_suggested: Option<PathBuf> = None;
             for p in paths {
-                match model.evaluate_read(p, sandbox_active_in_process) {
+                match model.evaluate_read_with_scratch(p, sandbox_active_in_process, scratches) {
                     PathDecision::HardBlock { reason } => {
                         return ClassifiedAction {
                             text: text.clone(),
@@ -1291,12 +1323,21 @@ mod v10_policy_tests {
         let own_scratch = own_brain.join("scratch");
         let own_sysgen = own_brain.join(".system_generated");
         let other_brain = agent_home.join("cli/brain").join(other_sid);
+        let other_scratch = other_brain.join("scratch");
         let iso_brain = iso_dir.join("app/brain").join(sid);
-        for d in [&proj, &own_scratch, &own_sysgen, &other_brain, &iso_brain, &outside] {
+        for d in [&proj, &own_scratch, &own_sysgen, &other_scratch, &iso_brain, &outside] {
             std::fs::create_dir_all(d).unwrap();
         }
+        let sibling_secret = other_scratch.join("secret.txt");
+        let sysgen_log = own_sysgen.join("log.jsonl");
+        std::fs::write(&sibling_secret, "sibling-secret").unwrap();
+        std::fs::write(&sysgen_log, "{\"event\":1}\n").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, own_scratch.join("escape")).unwrap();
+        {
+            std::os::unix::fs::symlink(&outside, own_scratch.join("escape")).unwrap();
+            std::os::unix::fs::symlink(&sibling_secret, own_scratch.join("link-to-sibling.txt")).unwrap();
+            std::os::unix::fs::symlink(&sysgen_log, own_scratch.join("link-to-sysgen.jsonl")).unwrap();
+        }
 
         let fp = agent_slots::RuntimeFootprint {
             home_rw: &[".agent-demo"],
@@ -1327,20 +1368,38 @@ mod v10_policy_tests {
             &[],
             &[],
             &home,
-        );
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(fp));
         let scratches = crate::sandbox::resolve_session_scratch(fp, None, &home, Some(sid));
         assert_eq!(scratches.len(), 1);
 
-        // Own scratch subpath -> Allow (when flag ON / scratches supplied), RuntimeRwPrompt when flag OFF (empty scratches)!
+        // Own scratch subpath -> Allow for BOTH read and write (when scratches supplied),
+        // and prompted when scratches are empty (e.g. spoofed sibling req.session_id -> raw_wire_sid = None)!
         let frame_path = own_scratch.join("frame_001.png");
         assert_eq!(model.evaluate_write_with_scratch(&frame_path, true, &scratches), PathDecision::Allow);
+        assert_eq!(model.evaluate_read_with_scratch(&frame_path, true, &scratches), PathDecision::Allow);
         assert!(matches!(model.evaluate_write(&frame_path, true), PathDecision::RuntimeRwPrompt { .. }));
+        assert!(matches!(model.evaluate_read(&frame_path, true), PathDecision::Outside { .. }));
 
-        // Shell `mkdir -p` & redirect into own scratch -> ProjectDefault allow!
+        // Shell `mkdir -p`, write redirect, AND read (`cat`) inside own scratch -> LocalWorkspaceCommand!
         let ports = ServicePorts::default();
-        let cmd_ok = format!("mkdir -p {} && echo hi > {}", own_scratch.join("frames").display(), frame_path.display());
+        let cmd_ok = format!(
+            "mkdir -p {} && echo hi > {} && cat {}",
+            own_scratch.join("frames").display(),
+            frame_path.display(),
+            frame_path.display()
+        );
         let act_ok = classify_action_with_opts(&crate::risk::Subject::Command(cmd_ok), &model, &ports, true, &scratches, true);
         assert!(matches!(act_ok.kind, ActionKind::LocalWorkspaceCommand { .. }), "got {act_ok:?}");
+        let read_ok = classify_action_with_opts(
+            &crate::risk::Subject::Read(vec![frame_path.clone()]),
+            &model,
+            &ports,
+            true,
+            &scratches,
+            true,
+        );
+        assert_eq!(read_ok.kind, ActionKind::ProjectRead);
 
         // Root itself (`rm -rf brain/<sid>`) MUST STILL prompt (`r != s.root`)!
         assert!(matches!(
@@ -1348,24 +1407,133 @@ mod v10_policy_tests {
             PathDecision::RuntimeRwPrompt { .. }
         ));
 
-        // `.system_generated/` transcripts MUST STAY PROTECTED!
+        // `.system_generated/` transcripts MUST STAY PROTECTED for BOTH read AND write!
         assert!(matches!(
             model.evaluate_write_with_scratch(&own_sysgen.join("logs/transcript.jsonl"), true, &scratches),
             PathDecision::RuntimeRwPrompt { .. }
         ));
+        assert!(matches!(
+            model.evaluate_read_with_scratch(&own_sysgen.join("logs/transcript.jsonl"), true, &scratches),
+            PathDecision::Outside { .. }
+        ));
 
-        // Another chat's brain dir MUST STAY PROTECTED!
+        // Another chat's brain dir MUST STAY PROTECTED for BOTH read AND write!
         assert!(matches!(
             model.evaluate_write_with_scratch(&other_brain.join("scratch/evil.sh"), true, &scratches),
             PathDecision::RuntimeRwPrompt { .. }
         ));
-
-        // Symlink inside scratch escaping outside footprint MUST NOT auto-allow!
-        #[cfg(unix)]
         assert!(matches!(
-            model.evaluate_write_with_scratch(&own_scratch.join("escape/pwned.txt"), true, &scratches),
+            model.evaluate_read_with_scratch(&other_brain.join("scratch/evil.sh"), true, &scratches),
             PathDecision::Outside { .. }
         ));
+
+        // Symlinks inside own scratch pointing outside, to a sibling session, or to own
+        // `.system_generated/` MUST NOT auto-allow for read or write!
+        #[cfg(unix)]
+        {
+            for sym in [
+                own_scratch.join("escape/pwned.txt"),
+                own_scratch.join("link-to-sibling.txt"),
+                own_scratch.join("link-to-sysgen.jsonl"),
+            ] {
+                assert!(
+                    !matches!(model.evaluate_write_with_scratch(&sym, true, &scratches), PathDecision::Allow),
+                    "symlink write MUST NOT auto-allow: {}",
+                    sym.display()
+                );
+                assert!(
+                    matches!(model.evaluate_read_with_scratch(&sym, true, &scratches), PathDecision::Outside { .. }),
+                    "symlink read MUST prompt Outside: {}",
+                    sym.display()
+                );
+            }
+        }
+
+        // `~/.gemini/config`, `~/.gemini/settings.json`, and auth/secret files stay prompted or hard-blocked!
+        let gemini_cfg = home.join(".gemini/config");
+        let gemini_settings = home.join(".gemini/settings.json");
+        let ssh_key = home.join(".ssh/id_rsa");
+        std::fs::create_dir_all(&gemini_cfg).unwrap();
+        std::fs::create_dir_all(ssh_key.parent().unwrap()).unwrap();
+        std::fs::write(gemini_cfg.join("hooks.json"), "{}").unwrap();
+        std::fs::write(&gemini_settings, "{}").unwrap();
+        std::fs::write(&ssh_key, "KEY").unwrap();
+        let ag_fp = agent_slots::RuntimeFootprint {
+            home_rw: &[".gemini/antigravity-cli"],
+            home_ro: &[".gemini/config", ".gemini/settings.json"],
+            isolated_rw: &[],
+            isolated_ro: &[],
+            env_override: None,
+            shared_ro: &[],
+            session_scratch_home: &[".gemini/antigravity-cli/brain/{session_id}"],
+            session_scratch_isolated: &["gemini/app/brain/{session_id}"],
+            session_scratch_exclude: &[".system_generated"],
+        };
+        let ag_model = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            &[home.join(".gemini/antigravity-cli")],
+            &[gemini_cfg.clone(), gemini_settings.clone()],
+            None,
+            &[],
+            &[],
+            &home,
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(ag_fp));
+        let ag_scratches = crate::sandbox::resolve_session_scratch(ag_fp, None, &home, Some(sid));
+        let ag_own_scratch = home.join(".gemini/antigravity-cli/brain").join(sid).join("scratch/notes.md");
+        let ag_sibling_scratch = home.join(".gemini/antigravity-cli/brain").join(other_sid).join("scratch/x");
+        std::fs::create_dir_all(ag_own_scratch.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(ag_sibling_scratch.parent().unwrap()).unwrap();
+        std::fs::write(&ag_own_scratch, "ok\n").unwrap();
+        std::fs::write(&ag_sibling_scratch, "secret\n").unwrap();
+        assert_eq!(ag_model.evaluate_read_with_scratch(&ag_own_scratch, true, &ag_scratches), PathDecision::Allow);
+        assert_eq!(ag_model.evaluate_write_with_scratch(&ag_own_scratch, true, &ag_scratches), PathDecision::Allow);
+        assert!(matches!(ag_model.evaluate_read_with_scratch(&gemini_cfg.join("hooks.json"), true, &ag_scratches), PathDecision::Outside { .. }));
+        assert!(matches!(ag_model.evaluate_write_with_scratch(&gemini_cfg.join("hooks.json"), true, &ag_scratches), PathDecision::SecurityConfigManualApproval { .. }));
+        assert!(matches!(ag_model.evaluate_read_with_scratch(&gemini_settings, true, &ag_scratches), PathDecision::Outside { .. }));
+        assert!(matches!(ag_model.evaluate_write_with_scratch(&gemini_settings, true, &ag_scratches), PathDecision::SecurityConfigManualApproval { .. }));
+        assert!(matches!(ag_model.evaluate_read_with_scratch(&ssh_key, true, &ag_scratches), PathDecision::HardBlock { .. }));
+        assert!(matches!(ag_model.evaluate_write_with_scratch(&ssh_key, true, &ag_scratches), PathDecision::HardBlock { .. }));
+
+        // Unlisted shell commands (`sort`, `nl`, `jq`, `tar`) referencing sibling scratch via `~` or
+        // absolute path MUST prompt OutsideRead, while own scratch auto-allows!
+        let sort_sibling_tilde = classify_action_with_opts(
+            &crate::risk::Subject::Command(format!("sort ~/.gemini/antigravity-cli/brain/{other_sid}/scratch/x")),
+            &ag_model,
+            &ports,
+            true,
+            &ag_scratches,
+            true,
+        );
+        assert!(
+            matches!(sort_sibling_tilde.kind, ActionKind::OutsideRead { .. }),
+            "sort on sibling scratch MUST prompt OutsideRead, got {sort_sibling_tilde:?}"
+        );
+        let sort_own = classify_action_with_opts(
+            &crate::risk::Subject::Command(format!("sort ~/.gemini/antigravity-cli/brain/{sid}/scratch/notes.md")),
+            &ag_model,
+            &ports,
+            true,
+            &ag_scratches,
+            true,
+        );
+        assert!(
+            matches!(sort_own.kind, ActionKind::LocalWorkspaceCommand { .. }),
+            "sort on own scratch MUST auto-allow, got {sort_own:?}"
+        );
+        let sed_regex = classify_action_with_opts(
+            &crate::risk::Subject::Command("sed '/^foo/d' README.md".into()),
+            &ag_model,
+            &ports,
+            true,
+            &ag_scratches,
+            true,
+        );
+        assert!(
+            matches!(sed_regex.kind, ActionKind::LocalWorkspaceCommand { .. }),
+            "sed regex MUST NOT false-positive, got {sed_regex:?}"
+        );
 
         // 3. Isolated Test layout (`isolated_dir == Some(&iso_dir)`):
         let iso_model = SessionAccessModel::for_session(
@@ -1377,7 +1545,8 @@ mod v10_policy_tests {
             &[],
             &[],
             &home,
-        );
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(fp));
         let iso_scratches = crate::sandbox::resolve_session_scratch(fp, Some(&iso_dir), &home, Some(sid));
         assert_eq!(
             iso_model.evaluate_write_with_scratch(&iso_brain.join("scratch/clip.mp4"), true, &iso_scratches),
@@ -1387,6 +1556,139 @@ mod v10_policy_tests {
             iso_model.evaluate_write_with_scratch(&iso_brain.join(".system_generated/t.jsonl"), true, &iso_scratches),
             PathDecision::RuntimeRwPrompt { .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_and_codex_runtime_reads_auto_allow_while_scratch_scoped_agent_stays_protected() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!("pioneer-runtime-read-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let proj = home.join("proj");
+        let claude_plans = home.join(".claude/plans");
+        let claude_skills = home.join(".claude/skills");
+        let codex_dir = home.join(".codex");
+        let ag_rw = home.join(".gemini/antigravity-cli");
+        let ag_cfg = home.join(".gemini/config");
+        let ag_settings = home.join(".gemini/settings.json");
+        let own_sid = "aaaa0000-1111-2222-3333-444444444444";
+        let sib_sid = "bbbb0000-1111-2222-3333-555555555555";
+        let own_sysgen = ag_rw.join("brain").join(own_sid).join(".system_generated");
+        let sib_scratch = ag_rw.join("brain").join(sib_sid).join("scratch");
+        for d in [&proj, &claude_plans, &claude_skills, &codex_dir, &ag_cfg, &own_sysgen, &sib_scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let claude_plan = claude_plans.join("p.md");
+        let claude_skill = claude_skills.join("s.md");
+        let codex_file = codex_dir.join("foo.md");
+        std::fs::write(&claude_plan, "plan").unwrap();
+        std::fs::write(&claude_skill, "skill").unwrap();
+        std::fs::write(&codex_file, "codex").unwrap();
+        std::fs::write(ag_cfg.join("hooks.json"), "{}").unwrap();
+        std::fs::write(&ag_settings, "{}").unwrap();
+        std::fs::write(own_sysgen.join("x"), "sysgen").unwrap();
+        std::fs::write(sib_scratch.join("x"), "sibling").unwrap();
+
+        let ports = ServicePorts::default();
+
+        // (a) Claude session (`session_scratch` empty): reading `~/.claude/plans/p.md` and
+        //     `~/.claude/skills/s.md` auto-allows without prompting.
+        let claude_def = crate::agent::AGENTS.iter().find(|d| d.id == "claude").unwrap();
+        assert!(!crate::sandbox::footprint_has_session_scratch(claude_def.footprint));
+        let claude_model = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            &[home.join(".claude"), home.join(".claude.json")],
+            &[home.join(".agents"), home.join(".config/dt")],
+            None,
+            &[],
+            &[],
+            &home,
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(claude_def.footprint));
+        for p in [&claude_plan, &claude_skill] {
+            assert_eq!(claude_model.evaluate_read_with_scratch(p, true, &[]), PathDecision::Allow);
+            let act = classify_action_with_opts(
+                &crate::risk::Subject::Read(vec![p.clone()]),
+                &claude_model,
+                &ports,
+                true,
+                &[],
+                true,
+            );
+            assert_eq!(act.kind, ActionKind::ProjectRead, "Claude read {} must auto-allow", p.display());
+        }
+
+        // (b) Codex session (`session_scratch` empty): reading `~/.codex/foo.md` auto-allows.
+        let codex_def = crate::agent::AGENTS.iter().find(|d| d.id == "codex").unwrap();
+        assert!(!crate::sandbox::footprint_has_session_scratch(codex_def.footprint));
+        let codex_model = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            &[home.join(".codex")],
+            &[home.join(".agents"), home.join(".config/dt")],
+            None,
+            &[],
+            &[],
+            &home,
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(codex_def.footprint));
+        assert_eq!(codex_model.evaluate_read_with_scratch(&codex_file, true, &[]), PathDecision::Allow);
+        let codex_act = classify_action_with_opts(
+            &crate::risk::Subject::Read(vec![codex_file.clone()]),
+            &codex_model,
+            &ports,
+            true,
+            &[],
+            true,
+        );
+        assert_eq!(codex_act.kind, ActionKind::ProjectRead);
+
+        // (c) Antigravity session (`session_scratch` declared): sibling scratch, own
+        //     `.system_generated/`, `~/.gemini/config`, and `~/.gemini/settings.json` stay prompted!
+        let ag_def = crate::agent::AGENTS.iter().find(|d| d.id == "antigravity").unwrap();
+        assert!(crate::sandbox::footprint_has_session_scratch(ag_def.footprint));
+        let ag_model = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            &[ag_rw.clone()],
+            &[ag_cfg.clone(), ag_settings.clone()],
+            None,
+            &[],
+            &[],
+            &home,
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(ag_def.footprint));
+        let ag_scratches = crate::sandbox::resolve_session_scratch(ag_def.footprint, None, &home, Some(own_sid));
+        for protected in [
+            sib_scratch.join("x"),
+            own_sysgen.join("x"),
+            ag_cfg.join("hooks.json"),
+            ag_settings.clone(),
+        ] {
+            assert!(
+                matches!(ag_model.evaluate_read_with_scratch(&protected, true, &ag_scratches), PathDecision::Outside { .. }),
+                "Antigravity read MUST prompt for {}",
+                protected.display()
+            );
+            let act = classify_action_with_opts(
+                &crate::risk::Subject::Read(vec![protected.clone()]),
+                &ag_model,
+                &ports,
+                true,
+                &ag_scratches,
+                true,
+            );
+            assert!(
+                matches!(act.kind, ActionKind::OutsideRead { .. }),
+                "Antigravity Subject::Read MUST prompt OutsideRead for {}, got {act:?}",
+                protected.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

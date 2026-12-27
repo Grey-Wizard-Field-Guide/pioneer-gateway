@@ -1,12 +1,12 @@
 //! The composer: the prompt box and its bar (agent pill, mode, hints, microphone, send or stop).
 //!
 //! - Enter sends; while a turn runs, Enter queues the message as a chip (edit, drop, stop and send);
-//!   Enter on an empty box, or Tell it now, tells the queued messages to the running turn (turn 46),
+//!   Enter on an empty box, or Tell it now, tells the queued messages to the running turn,
 //!   and queued messages go in order when the turn ends.
 //! - `/` at the start lists the agent's own commands and the chat's (new, stop, review).
 //! - `@` completes a path in the session's folder segment by segment (`@src/` lists src; the segment
 //!   matches fuzzily; Tab or Enter or a click picks); a picked file stays in the text as
-//!   `@src/a.py` and goes as a resource link (turn 47).
+//!   `@src/a.py` and goes as a resource link.
 //! - Images pasted (a screenshot), dropped or picked with the paperclip (`Alt U`) go to the tray
 //!   above the text as thumbnails, with `[image1]`, `[image2]`… put in at the cursor; files pasted
 //!   from a file manager or dropped become chips. See `crate::attach`. An image is kept by the host
@@ -41,7 +41,7 @@ use wire::PathEntry;
 struct Incoming {
     files: Vec<web_sys::File>,
     uris: Vec<String>,
-    /// A file picked by `@` outside the folder (turn 48): the `@` word's place, and the full path.
+    /// A file picked by `@` outside the folder: the `@` word's place, and the full path.
     at_pick: Option<(usize, usize, String)>,
     /// From the paperclip's file picker: an image is attached full size, not rescaled.
     picked: bool,
@@ -255,9 +255,10 @@ enum Phase {
 /// A run of spaces typed at one place, for hold-to-talk.
 #[derive(Clone, PartialEq, Debug)]
 struct Run {
-    /// The box before the first space, and where it went.
+    /// The box before the first space, and the UTF-8 byte selection span `[pos..end]`.
     orig: String,
     pos: usize,
+    end: usize,
     count: usize,
     last: f64,
     started_at: f64,
@@ -271,6 +272,89 @@ struct Run {
     /// share a millisecond).
     downs: u32,
     trigger: TriggerKind,
+    /// True when bare `Space` was prevented over a non-empty selection so Hold Space never clobbers
+    /// the highlight; a short tap (< 220 ms) applies the deferred single-space replacement on keyup.
+    deferred_space_replace: bool,
+}
+
+/// Capture the composer's current selection range `[start..end]` as UTF-8 byte offsets in `orig`.
+/// Whether the composer can safely skip forced-layout height re-measurement on this keystroke.
+///
+/// While the box is already sized for a single line, its icon state has not changed, and the draft
+/// is plain ASCII with no newline well inside the conservative single-line character cap, its height
+/// cannot change — skipping the `getBoundingClientRect` / `height: auto` / `scrollHeight` round-trip
+/// avoids 3 synchronous layout reflows per keystroke.
+pub(crate) fn can_skip_resize_measure(
+    text: &str,
+    was_single_line: bool,
+    icon_changed: bool,
+    safe_ascii_cap: usize,
+) -> bool {
+    was_single_line
+        && !icon_changed
+        && safe_ascii_cap > 0
+        && !text.contains('\n')
+        && text.is_ascii()
+        && text.len() <= safe_ascii_cap
+}
+
+/// Conservative ASCII character budget that fits on one line for a textarea of `width_px` pixels.
+pub(crate) fn single_line_ascii_cap(width_px: f64) -> usize {
+    if width_px < 120.0 {
+        return 0;
+    }
+    // ~10.5 px per wide character plus horizontal padding margin.
+    (((width_px - 28.0).max(0.0) / 10.5).floor() as usize).clamp(16, 128)
+}
+
+#[derive(Clone, Copy, Default)]
+struct ComposerResizeState {
+    measured: bool,
+    single_line: bool,
+    single_line_h: f64,
+    safe_ascii_cap: usize,
+    last_width_px: i32,
+    last_icon_on: bool,
+}
+
+fn capture_selection(
+    area: &Rc<RefCell<Option<web_sys::HtmlTextAreaElement>>>,
+    orig: &str,
+    use_dom: bool,
+) -> crate::dictation_queue::DictationAnchor {
+    if !use_dom {
+        return crate::dictation_queue::DictationAnchor::caret(orig.to_owned(), orig.len());
+    }
+    let Some(a) = area.borrow().clone() else {
+        return crate::dictation_queue::DictationAnchor::caret(orig.to_owned(), orig.len());
+    };
+    let start = a
+        .selection_start()
+        .ok()
+        .flatten()
+        .map(|u| crate::dictation_queue::utf16_to_byte_offset(orig, u as usize))
+        .unwrap_or(orig.len());
+    let end = a
+        .selection_end()
+        .ok()
+        .flatten()
+        .map(|u| crate::dictation_queue::utf16_to_byte_offset(orig, u as usize))
+        .unwrap_or(start);
+    let is_focused = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .is_some_and(|el| {
+            let node_a: &web_sys::Node = a.as_ref();
+            let node_el: &web_sys::Node = el.as_ref();
+            node_a == node_el
+        });
+    if !is_focused {
+        // An unfocused textarea keeps an invisible selection range in the DOM; collapse to a
+        // caret so starting dictation from outside the box never deletes text the user cannot see
+        // highlighted.
+        return crate::dictation_queue::DictationAnchor::caret(orig.to_owned(), end);
+    }
+    crate::dictation_queue::DictationAnchor::range(orig.to_owned(), start, end)
 }
 
 use super::hold_space::DocKey;
@@ -366,9 +450,9 @@ pub fn Composer(
     /// The turn is held open only by background agents it started: `turn` says idle, so
     /// Enter sends; Stop is offered too, and stops the turn and its agents.
     #[props(default)] held_open: bool,
-    /// Its turn over, its sub-agents or background commands still working (turn 127): Enter sends, and Stop
+    /// Its turn over, its sub-agents or background commands still working: Enter sends, and Stop
     /// is offered too, as for a held turn. Stop leaves background commands running (ACP v1 has no way to
-    /// stop one; turn 126).
+    /// stop one).
     #[props(default)] others_working: bool,
     #[props(default)] modes: Option<SessionModeState>,
     #[props(default)] options: Option<Vec<SessionConfigOption>>,
@@ -377,7 +461,7 @@ pub fn Composer(
     #[props(default)] reviews: bool,
     /// Messages waiting for the turn to end.
     #[props(default)] queue: Vec<String>,
-    /// Which of them were told to the running turn already (turn 46), parallel to `queue`.
+    /// Which of them were told to the running turn already, parallel to `queue`.
     #[props(default)] queue_mid: Vec<bool>,
     /// Which of them are mail, by sender, parallel to `queue`: a chip of its own, never the
     /// design rule to edit.
@@ -388,7 +472,7 @@ pub fn Composer(
     #[props(default)] steering: bool,
     /// The agent's own slash commands.
     #[props(default)] commands: Vec<CommandInfo>,
-    /// The session's folder: `@` completes paths in it (turn 47).
+    /// The session's folder: `@` completes paths in it.
     #[props(default)] folder: String,
     /// What the agent takes besides text (images, embedded files); `None` before it has run here.
     #[props(default)] caps: Option<PromptCapabilities>,
@@ -400,14 +484,14 @@ pub fn Composer(
     #[props(default)] pane: String,
     /// The chat's log, for Up in an empty box: its earlier prompts.
     #[props(default)] log: Option<SessionLog>,
-    /// The chat's icon (turn 108): in the box's upper-left corner, the first line pushed in past it.
+    /// The chat's icon: in the box's upper-left corner, the first line pushed in past it.
     /// Until one is chosen, the corner shows the chat's agent icon.
     #[props(default)] icon: Option<wire::icon::Icon>,
     /// The chat the corner icon belongs to: a click (or right-click) on it opens the icon picker.
     #[props(default)] icon_chat: Option<SessionId>,
     on_intent: EventHandler<ChatIntent>,
 ) -> Element {
-    // The unsent message is the chat's (turn 63), and the box holds no copy of it: its text, the
+    // The unsent message is the chat's, and the box holds no copy of it: its text, the
     // tray's images and file chips and the `@` paths picked are read from and written to the chat's
     // log (`SessionLog::draft`, through `drafts::Field`), so every box showing the chat shows the one
     // message, and it outlives any box. `bound_to` is the chat the box writes to now: none while it can't
@@ -441,7 +525,7 @@ pub fn Composer(
         }
     };
     let base_get = move || bound_to.peek().and_then(|l| l.dictation_base.peek().clone());
-    let base_set = move |v: Option<(String, usize, u32)>| {
+    let base_set = move |v: Option<(crate::dictation_queue::DictationAnchor, u32)>| {
         if let Some(l) = *bound_to.peek() {
             let mut b = l.dictation_base;
             if *b.peek() != v {
@@ -458,8 +542,8 @@ pub fn Composer(
     let mut att_note = use_signal(|| None::<String>);
     let mut drag_over = use_signal(|| false);
     let area: Rc<RefCell<Option<web_sys::HtmlTextAreaElement>>> = use_hook(|| Rc::new(RefCell::new(None)));
-    // Where the next dictation goes in (the box and cursor as they were when Space went down).
-    let mut anchor = use_signal(|| None::<(String, usize)>);
+    // Where the next dictation goes in (the box and selection range as they were when dictation started).
+    let mut anchor = use_signal(|| None::<crate::dictation_queue::DictationAnchor>);
     // Hold to talk: the run of spaces being typed, and whether it turned into dictation.
     let mut run = use_signal(|| None::<Run>);
     let mut hold_talking = use_signal(|| false);
@@ -469,6 +553,8 @@ pub fn Composer(
     let mut box_focused = use_signal(|| false);
     // Where the caret should sit after dictated words went in (bytes), so the box shows that line.
     let caret = use_signal(|| None::<usize>);
+    // Optional selection range `(start_byte, end_byte)` to restore after cancelling dictation over a highlight.
+    let sel_restore = use_signal(|| None::<(usize, usize)>);
     // Last committed `SessionLog::dictation_caret.seq` applied by this composer instance
     let mut last_applied_seq = use_signal(|| 0u64);
     // Last user-observed `(sel_start_utf16, sel_end_utf16, text_utf16_len)` captured BEFORE Dioxus's
@@ -489,7 +575,7 @@ pub fn Composer(
     // The same, read live by the page's hold-Space listeners and their coroutine. Those are made once,
     // when the composer mounts, so a plain `enabled` there stays what it was then: a pane restored
     // with a shut-down chat and then started kept "disabled" there, and holding Space over it stopped
-    // at "keep holding…" (turn 26).
+    // at "keep holding…".
     let live_enabled = use_hook(|| Rc::new(std::cell::Cell::new(enabled)));
     live_enabled.set(enabled);
     // The most the agent takes of one image (Claude's 10 MB), read by the attachments' coroutine.
@@ -524,8 +610,47 @@ pub fn Composer(
     let esc_again = (matches!(turn, TurnState::Running) || held_open || others_working)
         && esc_armed.is_some_and(|e| e.0.read().as_ref().is_some_and(|a| Some(&a.session) == session.as_ref()));
 
+    // Restore original text and selection after cancelling or discarding dictation. When `text`
+    // already equals `anc.orig`, calling `text.set(...)` is a reactive no-op that would leave a
+    // pending `sel_restore` behind until the user's next edit; apply the DOM range directly in
+    // that case and clear pending selection state.
+    let restore_selection_text = {
+        let area_r = area.clone();
+        move |anc: crate::dictation_queue::DictationAnchor| {
+            let start = crate::dictation_queue::clamp_char_boundary(&anc.orig, anc.start);
+            let end = crate::dictation_queue::clamp_char_boundary(&anc.orig, anc.end).max(start);
+            if text.peek() != anc.orig {
+                let mut sr = sel_restore;
+                sr.set(Some((start, end)));
+                text.set(anc.orig);
+            } else {
+                let mut sr = sel_restore;
+                if sr.peek().is_some() {
+                    sr.set(None);
+                }
+                let mut c = caret;
+                if c.peek().is_some() {
+                    c.set(None);
+                }
+                let masked = crate::safeshare::on() && !*box_focused.peek();
+                if !masked {
+                    if let Some(a) = area_r.borrow().as_ref() {
+                        let u_start = anc.orig[..start].encode_utf16().count() as u32;
+                        let u_end = anc.orig[..end].encode_utf16().count() as u32;
+                        let total_utf16 = anc.orig.encode_utf16().count() as u32;
+                        let _ = a.set_selection_range(u_start, u_end);
+                        let mut cur = cursor;
+                        cur.set(start);
+                        let mut lus = last_user_sel;
+                        lus.set(Some((u_start, u_end, total_utf16)));
+                    }
+                }
+            }
+        }
+    };
+
     // The words so far go in at the cursor, replacing the last ones. Finished words are taken once
-    // (`DictationTaken`), so a box put on the page later never sees them (turn 63: a box put back
+    // (`DictationTaken`), so a box put on the page later never sees them (a box put back
     // after another tab put a dictated prompt already sent in again).
     // Under `dictation-queue`: strict single-writer separation:
     // - `composer.rs` handles ONLY live interim preview while `d.listening && !d.done`, and reverts
@@ -534,29 +659,27 @@ pub fn Composer(
     {
         let d = dictation.clone();
         let area = area.clone();
+        let restore_selection_text = restore_selection_text.clone();
         use_effect(use_reactive!(|d| {
             let queue_on = crate::dictation_queue::dictation_queue_flag();
             if queue_on {
                 if d.listening && !d.done {
                     if !d.text.is_empty() {
-                        if let Some((orig, pos, g)) = base_get() {
+                        if let Some((anc, g)) = base_get() {
                             if g == d.generation {
-                                let pos = if orig.is_char_boundary(pos) { pos } else { orig.len() };
-                                let sep_before = if pos > 0 && !orig[..pos].ends_with(' ') { " " } else { "" };
-                                let head = format!("{}{}{}", &orig[..pos], sep_before, d.text);
+                                let (next_text, next_caret) = crate::dictation_queue::splice_range(
+                                    &anc.orig, anc.start, anc.end, &d.text,
+                                );
                                 let mut c = caret;
-                                c.set(Some(head.len()));
-                                text.set(format!("{}{}", head, &orig[pos..]));
+                                c.set(Some(next_caret));
+                                text.set(next_text);
                             }
                         }
                     }
                 } else if d.discarded {
-                    if let Some((orig, pos, g)) = base_get() {
+                    if let Some((anc, g)) = base_get() {
                         if g == d.generation {
-                            let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                            let mut c = caret;
-                            c.set(Some(pos));
-                            text.set(orig);
+                            restore_selection_text(anc);
                             base_set(None);
                         }
                     }
@@ -564,34 +687,32 @@ pub fn Composer(
                 return;
             }
             if d.listening || d.done {
-                let (orig, pos) = match base_get() {
-                    Some((orig, pos, g)) if g == d.generation => (orig, pos),
+                let anc = match base_get() {
+                    Some((anc, g)) if g == d.generation => anc,
                     _ => {
                         let mut an = anchor;
-                        let (orig, pos) = match an.peek().clone() {
+                        let anc = match an.peek().clone() {
                             Some(a) => a,
                             None => {
                                 let orig = text.peek();
-                                let pos = area
-                                    .borrow()
-                                    .as_ref()
-                                    .and_then(|a| a.selection_start().ok().flatten())
-                                    .map(|p| crate::dictation_queue::utf16_to_byte_offset(&orig, p as usize))
-                                    .unwrap_or(orig.len());
-                                (orig, pos)
+                                capture_selection(&area, &orig, true)
                             }
                         };
                         an.set(None);
-                        let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                        base_set(Some((orig.clone(), pos, d.generation)));
-                        (orig, pos)
+                        base_set(Some((anc.clone(), d.generation)));
+                        anc
                     }
                 };
-                let sep_before = if pos > 0 && !orig[..pos].ends_with(' ') && !d.text.is_empty() { " " } else { "" };
-                let head = format!("{}{}{}", &orig[..pos], sep_before, d.text);
-                let mut c = caret;
-                c.set(Some(head.len()));
-                text.set(format!("{}{}", head, &orig[pos..]));
+                if d.text.trim().is_empty() {
+                    restore_selection_text(anc);
+                } else {
+                    let (next_text, next_caret) = crate::dictation_queue::splice_range(
+                        &anc.orig, anc.start, anc.end, &d.text,
+                    );
+                    let mut c = caret;
+                    c.set(Some(next_caret));
+                    text.set(next_text);
+                }
                 if d.done {
                     base_set(None);
                     // Taken: the words are in the chat's draft now, and nowhere else.
@@ -599,12 +720,9 @@ pub fn Composer(
                 }
             } else {
                 // Thrown away (Esc, from anywhere): the box goes back to what it held.
-                if let Some((orig, pos, g)) = base_get() {
+                if let Some((anc, g)) = base_get() {
                     if g == d.generation {
-                        let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                        let mut c = caret;
-                        c.set(Some(pos));
-                        text.set(orig);
+                        restore_selection_text(anc);
                         base_set(None);
                     }
                 }
@@ -614,7 +732,7 @@ pub fn Composer(
 
     // The box's corner always shows the chat's icon: the one chosen, else its agent's.
     let agent_kind = agent.as_ref().map(|a| a.0);
-    // Whether the box shows an icon (turn 108): the box is measured again when it comes or goes.
+    // Whether the box shows an icon: the box is measured again when it comes or goes.
     let has_icon = icon.is_some() || agent_kind.is_some();
     let mut icon_on = use_signal(|| has_icon);
     use_effect(use_reactive!(|has_icon| {
@@ -623,11 +741,15 @@ pub fn Composer(
         }
     }));
     // The box grows with its text, up to 40% of the window, then scrolls inside; the dictated line
-    // stays in view.
+    // stays in view. Normal single-line typing skips the 3-reflow measurement round-trip completely;
+    // any pane width resize invalidates the cached cap via `onresize` on the textarea.
+    let mut resize_state = use_hook(|| CopyValue::new(ComposerResizeState::default()));
+    let mut resize_epoch = use_signal(|| 0u32);
     {
         let area = area.clone();
         use_effect(move || {
-            let _ = icon_on();
+            let icon_now = icon_on();
+            let _ = resize_epoch();
             let t = text.get();
             let committed = bound_to.read().and_then(|l| (l.dictation_caret)());
             let Some(a) = area.borrow().clone() else { return };
@@ -636,21 +758,48 @@ pub fn Composer(
             if !masked && a.value() != t {
                 a.set_value(&t);
             }
-            let max = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0) * 0.4;
-            // Measured with the box's frame held at its current height, so the page above never
-            // sees it collapse (that would move the thread's scroll for a moment).
-            let frame = a.parent_element();
-            if let Some(f) = &frame {
-                let _ = f.set_attribute("style", &format!("min-height: {}px", f.get_bounding_client_rect().height()));
-            }
-            let _ = a.set_attribute("style", "height: auto");
-            let h = (a.scroll_height() as f64).min(max);
-            let _ = a.set_attribute("style", &format!("height: {h}px"));
-            if let Some(f) = &frame {
-                let _ = f.remove_attribute("style");
+            let st = *resize_state.peek();
+            let icon_changed = !st.measured || st.last_icon_on != icon_now;
+            let skip_measure = st.measured
+                && can_skip_resize_measure(&t, st.single_line, icon_changed, st.safe_ascii_cap);
+            if !skip_measure {
+                let max = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0) * 0.4;
+                // Measured with the box's frame held at its current height, so the page above never
+                // sees it collapse (that would move the thread's scroll for a moment).
+                let frame = a.parent_element();
+                if let Some(f) = &frame {
+                    let _ = f.set_attribute("style", &format!("min-height: {}px", f.get_bounding_client_rect().height()));
+                }
+                let _ = a.set_attribute("style", "height: auto");
+                let h = (a.scroll_height() as f64).min(max);
+                let _ = a.set_attribute("style", &format!("height: {h}px"));
+                if let Some(f) = &frame {
+                    let _ = f.remove_attribute("style");
+                }
+                let width_px = a.client_width() as f64;
+                let cap = single_line_ascii_cap(width_px);
+                let mut next = st;
+                next.measured = true;
+                next.last_icon_on = icon_now;
+                next.last_width_px = width_px.round() as i32;
+                if cap > 0 {
+                    next.safe_ascii_cap = cap;
+                }
+                // Record the baseline single-line height when empty or clearly single-line.
+                if !t.contains('\n') && (t.is_empty() || (t.is_ascii() && t.len() <= next.safe_ascii_cap)) {
+                    if next.single_line_h <= 0.0 || icon_changed || h <= next.single_line_h + 1.0 {
+                        next.single_line_h = h;
+                    }
+                    next.single_line = h <= next.single_line_h + 1.0;
+                } else {
+                    next.single_line = next.single_line_h > 0.0 && h <= next.single_line_h + 1.0;
+                }
+                resize_state.set(next);
             }
             let mut c = caret;
+            let mut sr = sel_restore;
             let local_pending = *c.peek();
+            let local_sel_restore = *sr.peek();
             let mut committed_to_apply: Option<crate::model::DictationCaret> = None;
             if let Some(dc) = committed {
                 if dc.seq > *last_applied_seq.peek() {
@@ -662,29 +811,36 @@ pub fn Composer(
                 if local_pending.is_some() {
                     c.set(None);
                 }
+                if local_sel_restore.is_some() {
+                    sr.set(None);
+                }
                 return;
             }
             let total_utf16 = t.encode_utf16().count() as u32;
-            let apply_at = |at_raw: usize| {
-                let at = crate::dictation_queue::clamp_char_boundary(&t, at_raw);
-                let units = t[..at].encode_utf16().count() as u32;
-                let _ = a.set_selection_range(units, units);
+            let apply_sel = |start_raw: usize, end_raw: usize| {
+                let start = crate::dictation_queue::clamp_char_boundary(&t, start_raw);
+                let end = crate::dictation_queue::clamp_char_boundary(&t, end_raw).max(start);
+                let u_start = t[..start].encode_utf16().count() as u32;
+                let u_end = t[..end].encode_utf16().count() as u32;
+                let _ = a.set_selection_range(u_start, u_end);
                 let mut cur = cursor;
-                cur.set(at);
+                cur.set(start);
                 let mut lus = last_user_sel;
-                lus.set(Some((units, units, total_utf16)));
+                lus.set(Some((u_start, u_end, total_utf16)));
                 // Scroll so the line holding the caret is near the bottom of the box.
-                let lines_before = t[..at].matches('\n').count() as f64 + (t[..at].len() as f64 / 90.0);
+                let lines_before = t[..end].matches('\n').count() as f64 + (t[..end].len() as f64 / 90.0);
                 let total = t.matches('\n').count() as f64 + (t.len() as f64 / 90.0) + 1.0;
-                let target = if at >= t.len() { a.scroll_height() as f64 } else { (a.scroll_height() as f64 * (lines_before + 1.0) / total) - a.client_height() as f64 + 24.0 };
+                let target = if end >= t.len() { a.scroll_height() as f64 } else { (a.scroll_height() as f64 * (lines_before + 1.0) / total) - a.client_height() as f64 + 24.0 };
                 a.set_scroll_top(target.max(0.0) as i32);
             };
             // Prioritize a freshly committed dictation caret (`committed_to_apply`) over any stale
-            // interim `local_pending` so a same-flush partial+final commit never drops the final offset
-            // (review Pre-Test Audit BLOCK #2).
+            // interim `local_pending` so a same-flush partial+final commit never drops the final offset.
             if let Some(dc) = committed_to_apply {
                 if local_pending.is_some() {
                     c.set(None);
+                }
+                if local_sel_restore.is_some() {
+                    sr.set(None);
                 }
                 let is_focused = web_sys::window()
                     .and_then(|w| w.document())
@@ -711,10 +867,16 @@ pub fn Composer(
                         }
                     }
                 }
-                apply_at(dc.byte_offset);
+                apply_sel(dc.byte_offset, dc.selection_end);
+            } else if let Some((s, e)) = local_sel_restore {
+                sr.set(None);
+                if local_pending.is_some() {
+                    c.set(None);
+                }
+                apply_sel(s, e);
             } else if let Some(at) = local_pending {
                 c.set(None);
-                apply_at(at);
+                apply_sel(at, at);
             }
         });
     }
@@ -809,7 +971,7 @@ pub fn Composer(
         let t = text.get().trim().to_owned();
         let Some(s) = sid.clone() else { return };
         if t.is_empty() {
-            // An empty box with messages queued: tell the running turn now (turn 46). The host tells
+            // An empty box with messages queued: tell the running turn now. The host tells
             // the supervisor, or says why it can't; nothing is stopped.
             if running && untold > 0 {
                 on_intent.call(ChatIntent::TellNow { session_id: s });
@@ -908,7 +1070,7 @@ pub fn Composer(
         }
     });
 
-    // What came in by paste, drop or the picker (turn 47): images go to the tray with their token
+    // What came in by paste, drop or the picker: images go to the tray with their token
     // at the cursor; other files become chips; files given only by path are asked of the host.
     let incoming = {
         let call = try_use_context::<super::widgets::GitCall>();
@@ -940,7 +1102,7 @@ pub fn Composer(
                     let mut notes: Vec<String> = Vec::new();
                     let mut by_path: Vec<String> = Vec::new();
                     // `@` picked a file by its full path: in the folder it is an `@` reference;
-                    // elsewhere a chip that asks (turn 48).
+                    // elsewhere a chip that asks.
                     if let (Some((start, end, path)), Some(call)) = (inc.at_pick.clone(), call.as_ref()) {
                         match super::widgets::ask::<Vec<wire::AttachFile>>(call, wire::GitRequest::Attach { folder: folder.clone(), paths: vec![path.clone()] }).await {
                             Ok(found) => {
@@ -1013,7 +1175,7 @@ pub fn Composer(
                             notes.push(format!("{name} is over {} MB: copy it into the folder yourself and point at it with @", wire::MAX_UPLOAD / 1024 / 1024));
                         } else {
                             // No path (the usual drop under Wayland): its bytes go to the host, kept
-                            // with the chat; the chip asks Attach or Copy into this folder (turn 48).
+                            // with the chat; the chip asks Attach or Copy into this folder.
                             let text_of = if size <= wire::MAX_EMBED && (mime.is_empty() || mime.starts_with("text/") || mime == "application/json") { file_text(f).await } else { None };
                             let data = data_url(f).await.and_then(|d| d.split_once(',').map(|(_, b)| b.to_owned()));
                             let mime = if mime.is_empty() { if text_of.is_some() { "text/plain".to_owned() } else { "application/octet-stream".to_owned() } } else { mime };
@@ -1164,10 +1326,12 @@ pub fn Composer(
         let flag = doc_holding.clone();
         let rx_area = area.clone();
         let rx_enabled = live_enabled.clone();
+        let rx_instant_space = live_instant_space.clone();
         let doc_rx = use_coroutine(move |mut rx: UnboundedReceiver<DocKey>| {
             let area = rx_area.clone();
             let flag = flag.clone();
             let enabled = rx_enabled.clone();
+            let instant_space = rx_instant_space.clone();
             async move {
                 use futures::StreamExt;
                 let mut end = {
@@ -1216,23 +1380,15 @@ pub fn Composer(
                                 continue;
                             }
                             let orig = text.peek();
-                            let pos = if in_box || *focused_once.peek() {
-                                area.borrow()
-                                    .as_ref()
-                                    .and_then(|a| a.selection_start().ok().flatten())
-                                    .map(|p| crate::dictation_queue::utf16_to_byte_offset(&orig, p as usize))
-                                    .unwrap_or(orig.len())
-                            } else {
-                                orig.len()
-                            };
-                            let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                            anchor.set(Some((orig.clone(), pos)));
+                            let anc = capture_selection(&area, &orig, in_box || *focused_once.peek());
+                            anchor.set(Some(anc.clone()));
                             if crate::dictation_queue::dictation_queue_flag() {
-                                base_set(Some((orig.clone(), pos, 0)));
+                                base_set(Some((anc.clone(), 0)));
                             }
                             run.set(Some(Run {
-                                orig,
-                                pos,
+                                orig: anc.orig,
+                                pos: anc.start,
+                                end: anc.end,
                                 count: 1,
                                 last: now,
                                 started_at: now,
@@ -1241,6 +1397,7 @@ pub fn Composer(
                                 ups: false,
                                 downs: 1,
                                 trigger: TriggerKind::Chord,
+                                deferred_space_replace: false,
                             }));
                             hold_talking.set(true);
                             flag.set(true);
@@ -1295,28 +1452,20 @@ pub fn Composer(
                             }
                         }
                         DocKey::InstantSpaceStart(now) => {
-                            if !enabled.get() || *hold_talking.peek() {
+                            if !enabled.get() || !instant_space.get() || *hold_talking.peek() {
                                 flag.set(false);
                                 continue;
                             }
                             let orig = text.peek();
-                            let pos = if *focused_once.peek() {
-                                area.borrow()
-                                    .as_ref()
-                                    .and_then(|a| a.selection_start().ok().flatten())
-                                    .map(|p| crate::dictation_queue::utf16_to_byte_offset(&orig, p as usize))
-                                    .unwrap_or(orig.len())
-                            } else {
-                                orig.len()
-                            };
-                            let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                            anchor.set(Some((orig.clone(), pos)));
+                            let anc = capture_selection(&area, &orig, *focused_once.peek());
+                            anchor.set(Some(anc.clone()));
                             if crate::dictation_queue::dictation_queue_flag() {
-                                base_set(Some((orig.clone(), pos, 0)));
+                                base_set(Some((anc.clone(), 0)));
                             }
                             run.set(Some(Run {
-                                orig,
-                                pos,
+                                orig: anc.orig,
+                                pos: anc.start,
+                                end: anc.end,
                                 count: 1,
                                 last: now,
                                 started_at: now,
@@ -1325,6 +1474,7 @@ pub fn Composer(
                                 ups: false,
                                 downs: 1,
                                 trigger: TriggerKind::InstantSpace,
+                                deferred_space_replace: false,
                             }));
                             hold_talking.set(true);
                             flag.set(true);
@@ -1341,15 +1491,16 @@ pub fn Composer(
                                     r.downs += 1;
                                     run.set(Some(r));
                                 }
-                                Some(mut r) if r.doc && now - r.last <= FIRST_REPEAT_MS => {
+                                Some(mut r) if r.doc && instant_space.get() && now - r.last <= FIRST_REPEAT_MS => {
                                     let gap = now - r.last;
                                     r.count += 1;
                                     r.last = now;
                                     r.downs += 1;
-                                    if r.count >= 3 && gap <= REPEAT_MS && enabled.get() && !*hold_talking.peek() {
-                                        anchor.set(Some((r.orig.clone(), r.pos)));
+                                    if r.count >= 3 && gap <= REPEAT_MS && enabled.get() && instant_space.get() && !*hold_talking.peek() {
+                                        let anc = crate::dictation_queue::DictationAnchor::range(r.orig.clone(), r.pos, r.end);
+                                        anchor.set(Some(anc.clone()));
                                         if crate::dictation_queue::dictation_queue_flag() {
-                                            base_set(Some((r.orig.clone(), r.pos, 0)));
+                                            base_set(Some((anc, 0)));
                                         }
                                         r.phase = Phase::Listening;
                                         run.set(Some(r));
@@ -1383,20 +1534,16 @@ pub fn Composer(
                                     }
                                 }
                                 _ => {
-                                    // A new press: the words will go at the box's cursor, or at its end
+                                    if !instant_space.get() {
+                                        run.set(None);
+                                        flag.set(false);
+                                        continue;
+                                    }
+                                    // A new press: the words will go at the box's cursor/selection, or at its end
                                     // if it never had focus.
                                     let orig = text.peek();
-                                    let pos = if *focused_once.peek() {
-                                        area.borrow()
-                                            .as_ref()
-                                            .and_then(|a| a.selection_start().ok().flatten())
-                                            .map(|p| crate::dictation_queue::utf16_to_byte_offset(&orig, p as usize))
-                                            .unwrap_or(orig.len())
-                                    } else {
-                                        orig.len()
-                                    };
-                                    let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                                    run.set(Some(Run { orig, pos, count: 1, last: now, started_at: now, phase: Phase::Tap, doc: true, ups: false, downs: 1, trigger: TriggerKind::Legacy }));
+                                    let anc = capture_selection(&area, &orig, *focused_once.peek());
+                                    run.set(Some(Run { orig: anc.orig, pos: anc.start, end: anc.end, count: 1, last: now, started_at: now, phase: Phase::Tap, doc: true, ups: false, downs: 1, trigger: TriggerKind::Legacy, deferred_space_replace: false }));
                                 }
                             }
                         }
@@ -1444,7 +1591,7 @@ pub fn Composer(
         });
         use_drop(move || super::hold_space::unregister(registered));
     }
-    // The box's own paste, drop and picker listeners, made once when it mounts (turn 47).
+    // The box's own paste, drop and picker listeners, made once when it mounts.
     let listen_box = move |el: web_sys::Element| {
         use wasm_bindgen::closure::Closure;
         let paste = Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |ev: web_sys::ClipboardEvent| {
@@ -1610,29 +1757,21 @@ pub fn Composer(
                         }
                     }
                 }
-                // Queued messages, and attached files.
-                if !queue.is_empty() {
+                // Queued messages (untold only; injected mid-turn messages go directly into the thread).
+                if untold > 0 || (running && queue_note.is_some()) {
                     div { class: "flex flex-wrap items-center gap-2 mb-2",
-                        for (i, q) in queue.iter().enumerate() {
+                        for (i, q) in queue.iter().enumerate().filter(|(i, _)| !queue_mid.get(*i).copied().unwrap_or(false)) {
                             {
                                 let (s1, s2, s3) = (session.clone(), session.clone(), session.clone());
                                 let q2 = q.clone();
-                                let told = queue_mid.get(i).copied().unwrap_or(false);
                                 let from = queue_mail.get(i).cloned().flatten();
                                 rsx! {
                                     if let Some(from) = from {
                                         span { key: "q{i}", class: "queue-chip inline-flex items-center gap-1.5 h-6 px-2.5 rounded-xl bg-cyan/5 border border-dashed border-cyan/60 text-cyan text-[12px] max-w-[460px]",
-                                            "data-told": if told { "yes" } else { "no" }, "data-mail": "{from}",
-                                            title: if told { "Mail told to the running turn" } else { "Mail: it goes in when the turn ends, or now with Tell it now" },
+                                            "data-told": "no", "data-mail": "{from}",
+                                            title: "Mail: it goes in when the turn ends, or now with Tell it now",
                                             super::mail::Envelope { size: 12 }
-                                            span { class: "truncate", if told { "mail · {from} · sent mid-turn" } else { "mail · {from}" } }
-                                        }
-                                    } else if told {
-                                        span { key: "q{i}", class: "queue-chip inline-flex items-center gap-1.5 h-6 px-2 rounded-xl bg-blue/10 border border-blue/40 text-fg-dim text-[12px] max-w-[460px]",
-                                            "data-told": "yes",
-                                            title: "Told to the running turn as new information; running sub-agents go on",
-                                            span { class: "text-blue font-semibold whitespace-nowrap", "sent mid-turn ·" }
-                                            span { class: "truncate", "{q}" }
+                                            span { class: "truncate", "mail · {from}" }
                                         }
                                     } else {
                                         span { key: "q{i}", class: "queue-chip inline-flex items-center gap-1.5 h-6 pl-2 pr-1 rounded-xl bg-card border border-dashed border-ghost text-fg-dim text-[12px] max-w-[460px]",
@@ -1653,7 +1792,7 @@ pub fn Composer(
                                 }
                             }
                         }
-                        // Tell it now (turn 46): what is queued goes to the supervisor as new
+                        // Tell it now: what is queued goes to the supervisor as new
                         // information at its next step; running sub-agents go on.
                         if running && untold > 0 {
                             if steering {
@@ -1672,7 +1811,7 @@ pub fn Composer(
                                 }
                             }
                         }
-                        if let Some(n) = queue_note.clone().filter(|_| untold > 0) {
+                        if let Some(n) = queue_note.clone().filter(|_| untold > 0 || running) {
                             span { class: "queue-note text-yellow text-[11.5px]", "{n}" }
                         }
                         if running && untold > 0 && (!steering || queue_note.is_some()) {
@@ -1688,7 +1827,7 @@ pub fn Composer(
                         }
                     }
                 }
-                // The tray (turn 47): directly above the text.
+                // The tray: directly above the text.
                 super::attachments::Tray {
                     images: images.get(),
                     files: files.get(),
@@ -1848,11 +1987,23 @@ pub fn Composer(
                             }
                         }
                     },
+                    onresize: move |e| {
+                        let new_w = e.get_border_box_size().map(|s| s.width.round() as i32).unwrap_or(0);
+                        let st = *resize_state.peek();
+                        if new_w > 0 && st.measured && (new_w - st.last_width_px).abs() >= 4 {
+                            let mut next = st;
+                            next.measured = false;
+                            resize_state.set(next);
+                            let cur = *resize_epoch.peek();
+                            resize_epoch.set(cur.wrapping_add(1));
+                        }
+                    },
                     oninput: {
                         let box_hold_seq_in = box_hold_seq.clone();
                         let area_hold = area.clone();
                         let live_enabled_hold = live_enabled.clone();
                         let live_dictation_hold = live_dictation.clone();
+                        let live_instant_hold = live_instant_space.clone();
                         move |e| {
                         let v = e.value();
                         let now = js_sys::Date::now();
@@ -1860,9 +2011,16 @@ pub fn Composer(
                         // Hold to talk, from what lands in the box (as Claude Code does): a space,
                         // then the key's repeat spaces arriving fast, is a hold, whatever the key
                         // events said (an input method may send them as "Process" or not at all).
+                        // Gate all Space-hold triggers reactively on "Hold Space to talk" (`live_instant_hold`),
+                        // while still allowing an already-listening hold to absorb repeat spaces cleanly.
                         if let Some(at) = one_space_inserted(&cur, &v).filter(|_| dictation_on) {
                             let r = run.peek().clone();
-                            if fast_start {
+                            let hold_space_enabled = live_instant_hold.get();
+                            if !hold_space_enabled && !r.as_ref().is_some_and(|x| x.phase == Phase::Listening) {
+                                let next = box_hold_seq_in.get().wrapping_add(1);
+                                box_hold_seq_in.set(next);
+                                run.set(None);
+                            } else if fast_start {
                                 match r {
                                     Some(mut r) if r.phase == Phase::Listening => {
                                         // Repeat spaces while listening: taken back out, and they keep the hold alive.
@@ -1891,6 +2049,7 @@ pub fn Composer(
                                         run.set(Some(Run {
                                             orig: cur.clone(),
                                             pos: at,
+                                            end: at,
                                             count: 1,
                                             last: now,
                                             started_at: now,
@@ -1899,11 +2058,13 @@ pub fn Composer(
                                             ups: false,
                                             downs: 1,
                                             trigger: TriggerKind::BoxHold220,
+                                            deferred_space_replace: false,
                                         }));
                                         let seq_ref = box_hold_seq_in.clone();
                                         let area_t = area_hold.clone();
                                         let enabled_t = live_enabled_hold.clone();
                                         let dict_t = live_dictation_hold.clone();
+                                        let instant_t = live_instant_hold.clone();
                                         spawn(async move {
                                             crate::clock::sleep_ms(FAST_HOLD_BOX_MS).await;
                                             if seq_ref.get() != seq {
@@ -1911,18 +2072,26 @@ pub fn Composer(
                                             }
                                             let r = run.peek().clone();
                                             let Some(mut r) = r else { return };
-                                            if r.doc || r.phase == Phase::Listening || !enabled_t.get() || !dict_t.get() || *hold_talking.peek() {
+                                            if r.doc
+                                                || r.phase == Phase::Listening
+                                                || !enabled_t.get()
+                                                || !dict_t.get()
+                                                || !instant_t.get()
+                                                || *hold_talking.peek()
+                                            {
                                                 return;
                                             }
                                             if let Some(a) = area_t.borrow().as_ref() {
                                                 a.set_value(&r.orig);
-                                                let units = r.orig[..r.pos.min(r.orig.len())].encode_utf16().count() as u32;
-                                                let _ = a.set_selection_range(units, units);
+                                                let u_s = r.orig[..r.pos.min(r.orig.len())].encode_utf16().count() as u32;
+                                                let u_e = r.orig[..r.end.min(r.orig.len())].encode_utf16().count() as u32;
+                                                let _ = a.set_selection_range(u_s, u_e);
                                             }
+                                            let anc = crate::dictation_queue::DictationAnchor::range(r.orig.clone(), r.pos, r.end);
                                             text.set(r.orig.clone());
-                                            anchor.set(Some((r.orig.clone(), r.pos)));
+                                            anchor.set(Some(anc.clone()));
                                             if crate::dictation_queue::dictation_queue_flag() {
-                                                base_set(Some((r.orig.clone(), r.pos, 0)));
+                                                base_set(Some((anc, 0)));
                                             }
                                             r.phase = Phase::Listening;
                                             r.started_at = js_sys::Date::now();
@@ -1956,10 +2125,11 @@ pub fn Composer(
                                         if let Some(a) = area_in.borrow().as_ref() {
                                             a.set_value(&r.orig);
                                         }
+                                        let anc = crate::dictation_queue::DictationAnchor::range(r.orig.clone(), r.pos, r.end);
                                         text.set(r.orig.clone());
-                                        anchor.set(Some((r.orig.clone(), r.pos)));
+                                        anchor.set(Some(anc.clone()));
                                         if crate::dictation_queue::dictation_queue_flag() {
-                                            base_set(Some((r.orig.clone(), r.pos, 0)));
+                                            base_set(Some((anc, 0)));
                                         }
                                         r.phase = Phase::Listening;
                                         run.set(Some(r));
@@ -2003,7 +2173,7 @@ pub fn Composer(
                                     }
                                     run.set(Some(r));
                                 }
-                                _ => run.set(Some(Run { orig: cur.clone(), pos: at, count: 1, last: now, started_at: now, phase: Phase::Tap, doc: false, ups: false, downs: 1, trigger: TriggerKind::Legacy })),
+                                _ => run.set(Some(Run { orig: cur.clone(), pos: at, end: at, count: 1, last: now, started_at: now, phase: Phase::Tap, doc: false, ups: false, downs: 1, trigger: TriggerKind::Legacy, deferred_space_replace: false })),
                             }
                             }
                         } else if run.peek().as_ref().is_some_and(|r| r.phase != Phase::Listening) {
@@ -2025,6 +2195,14 @@ pub fn Composer(
                             if has_dc {
                                 dc.set(None);
                             }
+                        }
+                        if sel_restore.peek().is_some() {
+                            let mut sr = sel_restore;
+                            sr.set(None);
+                        }
+                        if caret.peek().is_some() {
+                            let mut c = caret;
+                            c.set(None);
                         }
                         last_user_sel.set(Some((units, sel_end, v_utf16_len)));
                         cursor.set(pos);
@@ -2081,6 +2259,26 @@ pub fn Composer(
                         }
                         if e.key() == Key::Character(" ".into()) || e.code() == Code::Space {
                             let r = run.peek().clone();
+                            // If bare Space was intercepted over a highlighted selection and released
+                            // before hold-to-talk engaged, apply the deferred single-space replacement
+                            // cleanly so short Space taps still replace highlighted text like normal.
+                            if let Some(r0) = r.as_ref().filter(|r| !r.doc && r.deferred_space_replace && r.phase != Phase::Listening) {
+                                box_hold_seq_up.set(box_hold_seq_up.get().wrapping_add(1));
+                                let start = crate::dictation_queue::clamp_char_boundary(&r0.orig, r0.pos);
+                                let end = crate::dictation_queue::clamp_char_boundary(&r0.orig, r0.end).max(start);
+                                let replaced = format!("{} {}", &r0.orig[..start], &r0.orig[end..]);
+                                let new_caret = start + 1;
+                                run.set(None);
+                                if let Some(a) = area_caret.borrow().as_ref() {
+                                    a.set_value(&replaced);
+                                    let u = replaced[..new_caret].encode_utf16().count() as u32;
+                                    let _ = a.set_selection_range(u, u);
+                                    last_user_sel.set(Some((u, u, replaced.encode_utf16().count() as u32)));
+                                }
+                                cursor.set(new_caret);
+                                text.set(replaced);
+                                return;
+                            }
                             if fast_start {
                                 if let Some(r0) = r.as_ref().filter(|r| !r.doc) {
                                     if r0.phase != Phase::Listening && js_sys::Date::now() - r0.started_at < 180.0 {
@@ -2137,6 +2335,11 @@ pub fn Composer(
                     },
                     onkeydown: {
                         let box_hold_seq_kd = box_hold_seq.clone();
+                        let area_kd = area.clone();
+                        let live_enabled_kd = live_enabled.clone();
+                        let live_dictation_kd = live_dictation.clone();
+                        let live_instant_kd = live_instant_space.clone();
+                        let restore_selection_kd = restore_selection_text.clone();
                         move |e| {
                         let k = e.key();
                         // While a hold is listening, the key's repeats type nothing (the ones an input
@@ -2152,10 +2355,157 @@ pub fn Composer(
                             }
                             return;
                         }
-                        if fast_start && !space_key && run.peek().as_ref().is_some_and(|r| !r.doc && r.phase != Phase::Listening) {
-                            // Key rollover onto another key cancels the 220 ms hold-Space warmup immediately.
+                        // Hold Space over highlighted text: prevent bare Space from clobbering the
+                        // highlighted selection before hold-to-talk starts. If released early (< 220 ms
+                        // or before repeat threshold), `onkeyup` applies the normal single-space replace.
+                        let bare_space = space_key
+                            && !e.is_composing()
+                            && !e.modifiers().ctrl()
+                            && !e.modifiers().alt()
+                            && !e.modifiers().meta()
+                            && !e.modifiers().shift()
+                            && enabled
+                            && dictation_on
+                            && live_instant_kd.get();
+                        if bare_space {
+                            let existing = run.peek().clone();
+                            let existing_is_none = existing.is_none();
+                            if let Some(mut r) = existing.filter(|r| !r.doc && r.deferred_space_replace && r.phase != Phase::Listening) {
+                                e.prevent_default();
+                                let now = js_sys::Date::now();
+                                let gap = now - r.last;
+                                r.count += 1;
+                                r.last = now;
+                                r.downs += 1;
+                                if !fast_start && r.count >= 3 && gap <= REPEAT_MS && enabled && !listening {
+                                    let anc = crate::dictation_queue::DictationAnchor::range(r.orig.clone(), r.pos, r.end);
+                                    anchor.set(Some(anc.clone()));
+                                    if crate::dictation_queue::dictation_queue_flag() {
+                                        base_set(Some((anc, 0)));
+                                    }
+                                    r.phase = Phase::Listening;
+                                    r.started_at = now;
+                                    run.set(Some(r));
+                                    hold_talking.set(true);
+                                    on_intent.call(ChatIntent::StartDictation);
+                                    spawn(async move {
+                                        loop {
+                                            crate::clock::sleep_ms(50).await;
+                                            let r = run.peek().clone();
+                                            match r {
+                                                Some(r) if r.phase == Phase::Listening => {
+                                                    if !r.ups && js_sys::Date::now() - r.last > RELEASE_MS {
+                                                        run.set(None);
+                                                        if *hold_talking.peek() {
+                                                            hold_talking.set(false);
+                                                            on_intent.call(ChatIntent::StopDictation { discard: false });
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    if !fast_start && r.count == 2 {
+                                        r.phase = Phase::Warm;
+                                    }
+                                    run.set(Some(r));
+                                }
+                                return;
+                            } else if existing_is_none {
+                                let cur = text.peek();
+                                let anc = capture_selection(&area_kd, &cur, true);
+                                if anc.has_selection() {
+                                    e.prevent_default();
+                                    let now = js_sys::Date::now();
+                                    let seq = box_hold_seq_kd.get().wrapping_add(1);
+                                    box_hold_seq_kd.set(seq);
+                                    run.set(Some(Run {
+                                        orig: anc.orig,
+                                        pos: anc.start,
+                                        end: anc.end,
+                                        count: 1,
+                                        last: now,
+                                        started_at: now,
+                                        phase: Phase::Tap,
+                                        doc: false,
+                                        ups: false,
+                                        downs: 1,
+                                        trigger: if fast_start { TriggerKind::BoxHold220 } else { TriggerKind::Legacy },
+                                        deferred_space_replace: true,
+                                    }));
+                                    if fast_start {
+                                        let seq_ref = box_hold_seq_kd.clone();
+                                        let enabled_t = live_enabled_kd.clone();
+                                        let dict_t = live_dictation_kd.clone();
+                                        let instant_t = live_instant_kd.clone();
+                                        spawn(async move {
+                                            crate::clock::sleep_ms(FAST_HOLD_BOX_MS).await;
+                                            if seq_ref.get() != seq {
+                                                return;
+                                            }
+                                            let r = run.peek().clone();
+                                            let Some(mut r) = r else { return };
+                                            if r.doc
+                                                || r.phase == Phase::Listening
+                                                || !enabled_t.get()
+                                                || !dict_t.get()
+                                                || !instant_t.get()
+                                                || *hold_talking.peek()
+                                            {
+                                                return;
+                                            }
+                                            let anc = crate::dictation_queue::DictationAnchor::range(r.orig.clone(), r.pos, r.end);
+                                            anchor.set(Some(anc.clone()));
+                                            if crate::dictation_queue::dictation_queue_flag() {
+                                                base_set(Some((anc, 0)));
+                                            }
+                                            r.phase = Phase::Listening;
+                                            r.started_at = js_sys::Date::now();
+                                            run.set(Some(r));
+                                            hold_talking.set(true);
+                                            on_intent.call(ChatIntent::StartDictation);
+                                        });
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        if !space_key
+                            && run
+                                .peek()
+                                .as_ref()
+                                .is_some_and(|r| !r.doc && r.phase != Phase::Listening && (fast_start || r.deferred_space_replace))
+                        {
+                            // Key rollover onto another key cancels hold-Space warmup immediately.
+                            // If a bare Space over a highlighted selection was deferred and the next
+                            // key is a printable character (or Enter/Tab), apply that Space first so
+                            // fast typing (`Space` then `a`) does not drop the Space.
+                            let cancelled = run.peek().clone();
                             box_hold_seq_kd.set(box_hold_seq_kd.get().wrapping_add(1));
                             run.set(None);
+                            let apply_space = matches!(k, Key::Character(_) | Key::Enter | Key::Tab)
+                                && !e.modifiers().ctrl()
+                                && !e.modifiers().alt()
+                                && !e.modifiers().meta();
+                            if apply_space {
+                                if let Some(r0) = cancelled.filter(|r| r.deferred_space_replace) {
+                                    let start = crate::dictation_queue::clamp_char_boundary(&r0.orig, r0.pos);
+                                    let end = crate::dictation_queue::clamp_char_boundary(&r0.orig, r0.end).max(start);
+                                    let replaced = format!("{} {}", &r0.orig[..start], &r0.orig[end..]);
+                                    let new_caret = start + 1;
+                                    if let Some(a) = area_kd.borrow().as_ref() {
+                                        a.set_value(&replaced);
+                                        let u = replaced[..new_caret].encode_utf16().count() as u32;
+                                        let _ = a.set_selection_range(u, u);
+                                        last_user_sel.set(Some((u, u, replaced.encode_utf16().count() as u32)));
+                                    }
+                                    cursor.set(new_caret);
+                                    text.set(replaced);
+                                }
+                            }
                         }
                         if (listening || run.peek().is_some()) && k == Key::Escape && (listening || run.peek().as_ref().is_some_and(|r| r.phase != Phase::Tap)) {
                             box_hold_seq_kd.set(box_hold_seq_kd.get().wrapping_add(1));
@@ -2163,11 +2513,8 @@ pub fn Composer(
                             hold_talking.set(false);
                             e.prevent_default();
                             e.stop_propagation();
-                            if let Some((orig, pos, _)) = base_get() {
-                                let pos = crate::dictation_queue::clamp_char_boundary(&orig, pos);
-                                let mut c = caret;
-                                c.set(Some(pos));
-                                text.set(orig);
+                            if let Some((anc, _)) = base_get() {
+                                restore_selection_kd(anc);
                             }
                             base_set(None);
                             on_intent.call(ChatIntent::StopDictation { discard: true });
@@ -2180,7 +2527,7 @@ pub fn Composer(
                             pending_send_note.set(None);
                             return;
                         }
-                        // The paperclip's key (turn 47).
+                        // The paperclip's key.
                         if e.modifiers().alt() && (k == Key::Character("u".into()) || e.code() == Code::KeyU) {
                             e.prevent_default();
                             e.stop_propagation();
@@ -2191,7 +2538,7 @@ pub fn Composer(
                             match k {
                                 Key::ArrowDown if menu_len > 0 => { e.prevent_default(); picked.set((picked() + 1) % menu_len); return; }
                                 Key::ArrowUp if menu_len > 0 => { e.prevent_default(); picked.set((picked() + menu_len - 1) % menu_len); return; }
-                                Key::Tab | Key::Enter if menu_len > 0 && !e.modifiers().shift() => { e.prevent_default(); choose(picked()); return; }
+                                Key::Tab | Key::Enter if menu_len > 0 && !e.modifiers().shift() && !(e.modifiers().ctrl() && e.modifiers().alt()) => { e.prevent_default(); choose(picked()); return; }
                                 Key::Escape => {
                                     e.prevent_default();
                                     e.stop_propagation();
@@ -2245,7 +2592,7 @@ pub fn Composer(
                             }
                             return;
                         }
-                        if k == Key::Enter && !e.modifiers().shift() {
+                        if k == Key::Enter && !e.modifiers().shift() && !(e.modifiers().ctrl() && e.modifiers().alt()) {
                             e.prevent_default();
                             send(());
                         }
@@ -2411,7 +2758,7 @@ pub fn Composer(
                     }
                     }
                     div { class: "ml-auto flex items-center gap-2 shrink-0",
-                    // The paperclip (turn 47): images or files from a dialog; paste and drop do the same.
+                    // The paperclip: images or files from a dialog; paste and drop do the same.
                     button {
                         class: "attach-btn h-[30px] inline-flex items-center gap-[7px] pl-2 pr-1.5 rounded-lg border border-line2 bg-card text-fg-dim cursor-pointer hover:text-fg hover:border-blue/60",
                         disabled: !enabled,
@@ -2466,18 +2813,18 @@ pub fn Composer(
                                 "data-state": "{mic_state}",
                                 disabled: !enabled || (!dictation_on && !listening),
                                 title: "{mic_title}",
+                                onmousedown: move |e| {
+                                    // Keep the textarea's focus and highlighted selection intact through the mic click.
+                                    e.prevent_default();
+                                },
                                 onclick: {
                                     let area_mic = area.clone();
                                     move |_| {
                                         if !listening && crate::dictation_queue::dictation_queue_flag() {
                                             let orig = text.peek();
-                                            let pos = area_mic
-                                                .borrow()
-                                                .as_ref()
-                                                .and_then(|a| a.selection_start().ok().flatten())
-                                                .map(|p| crate::dictation_queue::utf16_to_byte_offset(&orig, p as usize))
-                                                .unwrap_or(orig.len());
-                                            base_set(Some((orig, pos, 0)));
+                                            let anc = capture_selection(&area_mic, &orig, true);
+                                            anchor.set(Some(anc.clone()));
+                                            base_set(Some((anc, 0)));
                                         }
                                         on_intent.call(if listening { ChatIntent::StopDictation { discard: false } } else { ChatIntent::StartDictation });
                                     }
@@ -2548,5 +2895,26 @@ fn AcceptAllChip(session: String) -> Element {
                 "Off"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod resize_fast_path_tests {
+    use super::{can_skip_resize_measure, single_line_ascii_cap};
+
+    #[test]
+    fn skips_reflow_for_short_single_line_ascii_and_falls_back_when_needed() {
+        let cap = single_line_ascii_cap(600.0);
+        assert!(cap >= 50 && cap <= 80, "cap={cap}");
+        assert!(can_skip_resize_measure("hello world", true, false, cap));
+        assert!(can_skip_resize_measure("", true, false, cap));
+        // Must measure on newline, non-ASCII, icon toggle, multiline shrink, or overflow past cap.
+        assert!(!can_skip_resize_measure("line1\nline2", true, false, cap));
+        assert!(!can_skip_resize_measure("hello 😀", true, false, cap));
+        assert!(!can_skip_resize_measure("hello", true, true, cap));
+        assert!(!can_skip_resize_measure("hello", false, false, cap));
+        assert!(!can_skip_resize_measure(&"a".repeat(cap + 1), true, false, cap));
+        assert!(!can_skip_resize_measure("hello", true, false, 0));
+        assert_eq!(single_line_ascii_cap(80.0), 0);
     }
 }

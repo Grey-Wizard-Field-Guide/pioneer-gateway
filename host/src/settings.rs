@@ -298,10 +298,36 @@ impl Settings {
         }
     }
 
-    /// One setting; a key not in the list: `NoSetting`.
+    /// Validate `prototype.<flag>` keys strictly against `FlagTier::Prototype` entries only.
+    /// Graduated flags and unknown names are refused so prototype toggles can never flip core flags.
+    fn validate_prototype_key(&self, key: &str) -> Result<(), Refusal> {
+        if let Some(flag) = key.strip_prefix("prototype.")
+            && !wire::devflags::is_prototype(flag)
+        {
+            return Err(Refusal::NoSetting { key: key.into(), list: self.list.version });
+        }
+        Ok(())
+    }
+
+    /// One setting; a key not in the list (or a non-prototype `prototype.*` key): `NoSetting`.
     pub fn entry(&self, key: &str) -> Result<Entry, Refusal> {
+        self.validate_prototype_key(key)?;
         let spec = self.list.spec(key).ok_or_else(|| Refusal::NoSetting { key: key.into(), list: self.list.version })?;
         Ok(self.entry_of(spec, key))
+    }
+
+    /// Persisted `prototype.<flag>` boolean overrides stored in `settings.json`.
+    pub fn prototype_overrides(&self) -> Vec<(String, bool)> {
+        self.values
+            .iter()
+            .filter_map(|(k, v)| {
+                let flag = k.strip_prefix("prototype.")?;
+                if !wire::devflags::is_prototype(flag) {
+                    return None;
+                }
+                Some((flag.to_owned(), v.as_bool()?))
+            })
+            .collect()
     }
 
     /// Every setting: the list's plain keys, and each pattern's keys that are set (an agent's four
@@ -316,6 +342,11 @@ impl Settings {
         for key in self.values.keys() {
             let Some(spec) = self.list.spec(key) else { continue };
             if spec.pattern().is_none() {
+                continue;
+            }
+            if let Some(flag) = key.strip_prefix("prototype.")
+                && !wire::devflags::is_prototype(flag)
+            {
                 continue;
             }
             if let Some(rest) = key.strip_prefix("agents.")
@@ -351,7 +382,9 @@ impl Settings {
             return Err(Refusal::BadRequest(format!("by is {by:?}; it must be one of {}", WRITERS.join(", "))));
         }
         let mut next = self.values.clone();
+        let mut applied_keys: Vec<String> = Vec::with_capacity(changes.len());
         for (key, value) in changes {
+            self.validate_prototype_key(key)?;
             let spec = self.list.spec(key).ok_or_else(|| Refusal::NoSetting { key: key.clone(), list: self.list.version })?;
             let normalized = if let Some(v) = value {
                 check_value(spec, key, v)?;
@@ -372,9 +405,29 @@ impl Settings {
                 }
             }
             match normalized {
-                Some(v) => next.insert(key.clone(), v),
-                None => next.remove(key),
+                Some(v) => {
+                    if let Some(flag) = key.strip_prefix("prototype.")
+                        && v.as_bool() == Some(true)
+                    {
+                        for conflict in wire::devflags::conflicts_of(flag) {
+                            let ck = format!("prototype.{conflict}");
+                            if next.get(&ck).and_then(Value::as_bool) == Some(true) {
+                                next.insert(ck.clone(), Value::Bool(false));
+                                if !applied_keys.contains(&ck) {
+                                    applied_keys.push(ck);
+                                }
+                            }
+                        }
+                    }
+                    next.insert(key.clone(), v);
+                }
+                None => {
+                    next.remove(key);
+                }
             };
+            if !applied_keys.contains(key) {
+                applied_keys.push(key.clone());
+            }
         }
         // Keys that must be at least another's, on the settings as they would be.
         for spec in self.list.specs.iter().filter(|s| s.at_least.is_some()) {
@@ -392,7 +445,7 @@ impl Settings {
         let app = self.build_app(&next).map_err(|m| Refusal::BadValue { key: changes.first().map(|c| c.0.clone()).unwrap_or_default(), message: m })?;
         self.values = next;
         self.app = app;
-        for (key, _) in changes {
+        for key in &applied_keys {
             self.rev += 1;
             self.changed.insert(key.clone(), (self.rev, writer, by.to_owned()));
             let e = self.entry(key).expect("checked above");
@@ -760,7 +813,7 @@ fn is_list_file(text: &str) -> bool {
 /// over unset; dictation's choice always comes over once recorded (it marks the carry-over as done).
 /// Both old files are kept beside the new one (`*.before-list`); `folders.json` keeps the folder list.
 /// One setting's value as the state folder's settings file holds it, if set (read before the Gateway
-/// Service's settings are loaded: the agents are found first, turn 100).
+/// Service's settings are loaded: the agents are found first).
 pub fn read_value(dir: &Path, key: &str) -> Option<Value> {
     let f: File = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).ok()?).ok()?;
     f.settings.get(key).cloned().filter(|v| !v.is_null())

@@ -1,4 +1,4 @@
-//! The widget registry (turn 39): one declared list of what a pane can hold. The pane frame
+//! The widget registry: one declared list of what a pane can hold. The pane frame
 //! (`workspace_view::PaneView`) draws every pane's chrome (header, folder pill, ⋯ and right-click
 //! menu with Split, Change to and Close, focus, drag-to-edge, the folder question) and asks the
 //! entry only for its parts. Adding a widget is adding one `WidgetDef` here: the frame, the menus,
@@ -62,7 +62,7 @@ pub struct WidgetDef {
     pub on_rename: Option<fn(&WidgetProps)>,
     /// The header's extras slot.
     pub extras: Option<fn(WidgetProps) -> Element>,
-    /// What the extras slot shows, as entries of the pane's menu (item 75): the badges, when the header is too
+    /// What the extras slot shows, as entries of the pane's menu: the badges, when the header is too
     /// narrow for them. Empty when the slot shows nothing.
     pub badges: Option<fn(&WidgetProps) -> Vec<MenuItem>>,
     /// Its own menu items, before the pane's.
@@ -222,7 +222,7 @@ pub static WIDGETS: &[WidgetDef] = &[
         menu: None,
         body: super::services::ServicesBody,
     },
-    // The proof that a new widget needs only its entry (turn 39): behind the test flag.
+    // The proof that a new widget needs only its entry: behind the test flag.
     WidgetDef {
         id: "about",
         name: "About",
@@ -254,15 +254,95 @@ pub fn test_widgets() -> bool {
         .is_some_and(|v| v == "1")
 }
 
+static FEATURE_WIDGETS: std::sync::LazyLock<Vec<(&'static str, WidgetDef)>> =
+    std::sync::LazyLock::new(|| {
+        crate::features::registered_feature_panes()
+            .iter()
+            .map(|fp| {
+                (
+                    fp.flag,
+                    WidgetDef {
+                        id: fp.id,
+                        name: fp.name,
+                        glyph: fp.glyph,
+                        tint: fp.tint,
+                        change_label: fp.change_label,
+                        beside_label: fp.beside_label,
+                        blurb: fp.blurb,
+                        needs_folder: fp.needs_folder,
+                        folder_pill: fp.folder_pill,
+                        beside: fp.beside,
+                        test_only: false,
+                        head_icon: None,
+                        title: None,
+                        title_view: None,
+                        on_rename: None,
+                        extras: None,
+                        badges: None,
+                        menu: None,
+                        body: FeaturePaneBridgeBody,
+                    },
+                )
+            })
+            .collect()
+    });
+
+/// Reactive prototype flag lookup subscribing callers to live `DevFlags` updates.
+fn flag_on(flag: &str) -> bool {
+    try_consume_context::<super::open_box::OpenCtx>()
+        .is_some_and(|o| o.registry.read().dev_flags.on(flag))
+}
+
+/// Generic bridge from `&'static WidgetDef` into a registered [`crate::features::display_host::FeaturePaneDef`].
+#[allow(non_snake_case)]
+fn FeaturePaneBridgeBody(props: WidgetProps) -> Element {
+    let kind_id = props.widget.as_ref().map(|w| w.kind.id()).unwrap_or("");
+    let Some(fp) = crate::features::registered_feature_panes()
+        .iter()
+        .copied()
+        .find(|p| p.id == kind_id && flag_on(p.flag))
+    else {
+        return rsx! {};
+    };
+    let folder = fp.needs_folder.then(|| props.folder.clone());
+    (fp.render_body)(crate::features::display_host::FeaturePaneProps {
+        pane: props.pane,
+        folder,
+        alone: props.alone,
+        focused: props.focused,
+    })
+}
+
 /// The widgets offered on this page, in order.
 pub fn registry() -> Vec<&'static WidgetDef> {
     let test = test_widgets();
-    WIDGETS.iter().filter(|d| test || !d.test_only).collect()
+    let mut out: Vec<&'static WidgetDef> = WIDGETS.iter().filter(|d| test || !d.test_only).collect();
+    for (flag, def) in FEATURE_WIDGETS.iter() {
+        if flag_on(flag) {
+            out.push(def);
+        }
+    }
+    out
 }
 
-/// A kind by id (test-only kinds too: a saved layout keeps them).
+/// A kind by id (test-only kinds too: a saved layout keeps them; prototype panes require their flag ON).
 pub fn def_of(id: &str) -> Option<&'static WidgetDef> {
-    WIDGETS.iter().find(|d| d.id == id)
+    if let Some(d) = WIDGETS.iter().find(|d| d.id == id) {
+        return Some(d);
+    }
+    FEATURE_WIDGETS
+        .iter()
+        .find(|(flag, d)| d.id == id && flag_on(flag))
+        .map(|(_, d)| d)
+}
+
+/// If `id` belongs to a registered feature-pane prototype whose flag is currently OFF, return its
+/// display name so `PaneView` can render a calm placeholder without losing the split slot.
+pub fn disabled_feature_pane_name(id: &str) -> Option<&'static str> {
+    FEATURE_WIDGETS
+        .iter()
+        .find(|(flag, d)| d.id == id && !flag_on(flag))
+        .map(|(_, d)| d.name)
 }
 
 /// What a pane holds: its widget's kind, Chat for a chat, `None` when empty.
@@ -274,7 +354,7 @@ pub fn kind_of(session: &Option<String>, widget: &Option<PaneWidget>) -> Option<
     }
 }
 
-/// The least width of a pane's name while the header gives way (item 75): about one word ("the name needs to be
+/// The least width of a pane's name while the header gives way: about one word ("the name needs to be
 /// seen in most cases"). A shorter name keeps its own width; a title that never shortens (Services,
 /// Settings) keeps all of it.
 pub const NAME_LEAST: f64 = 64.0;
@@ -347,7 +427,7 @@ fn chat_menu(p: &WidgetProps) -> Vec<MenuItem> {
                 pid.and_then(|id| w.projects.iter().find(|p| p.id == id).cloned())
             };
             let mut v: Vec<MenuItem> = chat_items(&e, project.as_ref()).into_iter().filter(|m| !matches!(m.intent, MenuAction::Intent(ChatIntent::OpenIn { .. }))).collect();
-            // Icon… opens the picker above this pane's box (turn 108).
+            // Icon… opens the picker above this pane's box.
             for m in v.iter_mut() {
                 if let MenuAction::Intent(ChatIntent::PickIcon { pane, .. }) = &mut m.intent {
                     *pane = Some(p.pane.clone());
@@ -454,7 +534,7 @@ fn ChatExtras(props: WidgetProps) -> Element {
     }
 }
 
-/// The badges [`ChatExtras`] shows, as the pane menu's entries when the header has no room for them (item 75):
+/// The badges [`ChatExtras`] shows, as the pane menu's entries when the header has no room for them:
 /// Archived and read-only say what the chat is; Review changes opens the review, as its button does.
 fn chat_badges(props: &WidgetProps) -> Vec<MenuItem> {
     use super::chat_actions::{HeaderAct, HeaderEntry};
@@ -572,7 +652,7 @@ fn ChatBody(props: WidgetProps) -> Element {
                         }
                     }
                 } else if let Some(app) = entry.elsewhere.clone().filter(|_| shut) {
-                    // Live in another program (turn 43): its thread follows that program's own record
+                    // Live in another program: its thread follows that program's own record
                     // as it grows, read only. Start comes back when the program lets it go.
                     div { class: "px-3 @[640px]:px-5 pb-2 shrink-0",
                         div { class: "live-bar w-full flex items-center gap-2.5 min-h-10 py-1.5 pl-3.5 pr-1.5 rounded-[10px] border border-green/40 bg-green/5 text-fg-dim text-[12.5px]",
@@ -617,7 +697,7 @@ fn ChatBody(props: WidgetProps) -> Element {
                         }
                     }
                 }
-                // The chat's icon picker (turn 108), above this pane's box, when its ⋯ → Icon… was here.
+                // The chat's icon picker, above this pane's box, when its ⋯ → Icon… was here.
                 if picking_here {
                     div { class: "icon-picker-place shrink-0 px-3 @[640px]:px-5 pb-1.5",
                         super::icon_picker::IconPicker { session: entry.session_id.0.to_string(), icon: entry.icon.clone(),

@@ -1,4 +1,4 @@
-//! Where a path in a folder may lead (turn 44), for the Code view's file tree, its reads and saves
+//! Where a path in a folder may lead, for the Code view's file tree, its reads and saves
 //! (`git::inside`), and the files a chat links to (`files::resolve`).
 //!
 //! A path is resolved by hand, one name at a time, following each link where the system would, so
@@ -180,7 +180,7 @@ pub fn resolve(folder: &Path, rel: &Path, roots: &Roots) -> Result<PathBuf, Stri
     Ok(cur)
 }
 
-/// An absolute path anywhere on the machine (turn 48: `@/…` and `@~/…`), resolved by hand as
+/// An absolute path anywhere on the machine (`@/…` and `@~/…`), resolved by hand as
 /// `resolve` does: no `..`, and every place it passes (link names and targets included) is under a
 /// home root with nothing hidden below it (rules 2 and 3), or a folder above a root on the way down
 /// to one (`/`, `/mnt`). The real path it names; it must exist.

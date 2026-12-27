@@ -440,7 +440,7 @@ pub fn BranchMenu(pane: String, folder: String, on_close: EventHandler<()>, on_c
                 rsx! {
                     super::top_layer::TopLayer {
                         div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-                        div { "data-dialog": "switch-branch", class: "switch-dialog fixed left-1/2 top-[22%] -translate-x-1/2 z-40 w-[560px] max-w-[calc(100vw-40px)] rounded-[12px] border border-line2 bg-card p-[18px] flex flex-col gap-3 shadow-[0_18px_50px_rgba(0,0,0,.35)] outline-none",
+                        div { "data-dialog": "switch-branch", "data-display-unscaled": "yes", class: "switch-dialog fixed left-1/2 top-[22%] -translate-x-1/2 z-40 w-[560px] max-w-[calc(100vw-40px)] rounded-[12px] border border-line2 bg-card p-[18px] flex flex-col gap-3 shadow-[0_18px_50px_rgba(0,0,0,.35)] outline-none",
                             tabindex: "0",
                             onmounted: super::chat_actions::focus_on_mount,
                             onkeydown: move |e: KeyboardEvent| { e.stop_propagation(); if e.key() == Key::Escape { on_close.call(()) } },
@@ -575,7 +575,7 @@ fn BusyAsk(pane: String, folder: String, branch: String, agent: String, chat: St
     if waiting {
         return rsx! {
             super::top_layer::TopLayer {
-                div { "data-dialog": "switch-busy", class: "busy-bar fixed left-1/2 top-[64px] -translate-x-1/2 z-40 flex items-center gap-2.5 h-10 pl-3.5 pr-1.5 rounded-[10px] border border-line2 bg-card shadow-[0_14px_40px_rgba(0,0,0,.35)] text-[12.5px] text-fg whitespace-nowrap",
+                div { "data-dialog": "switch-busy", "data-display-unscaled": "yes", class: "busy-bar fixed left-1/2 top-[64px] -translate-x-1/2 z-40 flex items-center gap-2.5 h-10 pl-3.5 pr-1.5 rounded-[10px] border border-line2 bg-card shadow-[0_14px_40px_rgba(0,0,0,.35)] text-[12.5px] text-fg whitespace-nowrap",
                     span { class: "busy-waiting work-ring-host inline-flex items-center gap-2",
                         super::WorkRing { colour: "var(--color-blue)".to_owned() }
                         "Waiting for {agent} to finish in {folder_n}, then switching to {branch}"
@@ -590,7 +590,7 @@ fn BusyAsk(pane: String, folder: String, branch: String, agent: String, chat: St
     rsx! {
         super::top_layer::TopLayer {
             div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-            div { "data-dialog": "switch-busy", class: "busy-dialog fixed left-1/2 top-[22%] -translate-x-1/2 z-40 w-[560px] max-w-[calc(100vw-40px)] rounded-[12px] border border-line2 bg-card p-[18px] flex flex-col gap-3 shadow-[0_18px_50px_rgba(0,0,0,.35)] outline-none",
+            div { "data-dialog": "switch-busy", "data-display-unscaled": "yes", class: "busy-dialog fixed left-1/2 top-[22%] -translate-x-1/2 z-40 w-[560px] max-w-[calc(100vw-40px)] rounded-[12px] border border-line2 bg-card p-[18px] flex flex-col gap-3 shadow-[0_18px_50px_rgba(0,0,0,.35)] outline-none",
                 tabindex: "0",
                 onmounted: super::chat_actions::focus_on_mount,
                 onkeydown: move |e: KeyboardEvent| { e.stop_propagation(); if e.key() == Key::Escape { on_close.call(()) } },
@@ -679,7 +679,7 @@ fn NewCopyAsk(pane: String, folder: String, current: Option<String>, branches: V
     rsx! {
         super::top_layer::TopLayer {
             div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-            div { "data-dialog": "new-copy", class: "new-copy-dialog fixed left-1/2 top-[22%] -translate-x-1/2 z-40 w-[600px] max-w-[calc(100vw-40px)] rounded-[12px] border border-line2 bg-card p-[18px] flex flex-col gap-3 shadow-[0_18px_50px_rgba(0,0,0,.35)]",
+            div { "data-dialog": "new-copy", "data-display-unscaled": "yes", class: "new-copy-dialog fixed left-1/2 top-[22%] -translate-x-1/2 z-40 w-[600px] max-w-[calc(100vw-40px)] rounded-[12px] border border-line2 bg-card p-[18px] flex flex-col gap-3 shadow-[0_18px_50px_rgba(0,0,0,.35)]",
                 onkeydown: move |e: KeyboardEvent| { e.stop_propagation(); if e.key() == Key::Escape { on_close.call(()) } },
                 div { class: "flex items-center gap-2",
                     span { class: "text-purple", CopyIcon { size: 15 } }

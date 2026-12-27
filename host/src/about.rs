@@ -148,6 +148,7 @@ pub fn detect(instance: Option<&str>, state_dir: &Path, root: &Path, exe: Option
         state_dir: crate::home_relative(state_dir),
         dictation,
         gateway: Default::default(),
+        governance: Default::default(),
         memory: MemoryInfo {
             launch_on: memory,
             store: match store {

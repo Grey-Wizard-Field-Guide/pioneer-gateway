@@ -14,7 +14,6 @@
 # `$SHELL -lc 'command -v <program>'`; then `<path> --version`; the version is the first \d+\.\d+\.\d+ in
 # that output, compared numerically with `minimum`.
 
-# `download`: the maker's own install page, shown by the install and the Editor as a link; Pioneer does not install or
-# update agents ("offer a link to the agent to download and install themselves. I don't want the
-# responsibility of maintaining versions for the user"). Pages checked.
+# `download`: the maker's own install page, shown by the installer and the Editor as a link; Pioneer does not
+# install or update agents itself, leaving version management to the user. Pages checked.
 

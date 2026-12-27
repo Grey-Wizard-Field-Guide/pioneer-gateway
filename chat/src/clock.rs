@@ -17,6 +17,21 @@ pub async fn sleep_ms(ms: i32) {
     let _ = JsFuture::from(promise).await;
 }
 
+/// Resolve on the next animation frame when the page is visible, or after `fallback_ms`
+/// milliseconds if the window is backgrounded/hidden so background updates never stall.
+pub async fn next_frame_or_ms(fallback_ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(w) = web_sys::window() {
+            let hidden = w.document().is_some_and(|d| d.hidden());
+            if !hidden {
+                let _ = w.request_animation_frame(&resolve);
+            }
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, fallback_ms);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
 /// `2026-10-10T14:03:09Z` → seconds since the epoch (UTC only, as the host writes it).
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
@@ -87,6 +102,25 @@ mod tests {
         assert_eq!(super::parse_rfc3339("2026-10-10T00:00:00Z"), Some(1_791_590_400));
         assert_eq!(super::ago(0, 125), "2 min");
     }
+}
+
+/// Format an RFC 3339 UTC timestamp (`2026-10-10T14:03:09Z`) as local `HH:MM` in the browser
+/// (falling back to the UTC `HH:MM` slice in native unit tests where `js_sys::Date` is unavailable).
+pub fn local_hhmm(ts: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(secs) = parse_rfc3339(ts) {
+            let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
+            return format!("{:02}:{:02}", d.get_hours(), d.get_minutes());
+        }
+    }
+    if let Some((_, t)) = ts.split_once('T') {
+        let hm: String = t.chars().take(5).collect();
+        if hm.len() == 5 {
+            return hm;
+        }
+    }
+    ts.to_owned()
 }
 
 /// Now as RFC 3339 UTC, to the second (`2026-10-14T10:00:00Z`), as the host writes it.

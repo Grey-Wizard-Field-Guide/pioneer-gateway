@@ -139,5 +139,5 @@ github.com, google.com and a few others; you can change it ([Settings](11-settin
 
 Codex supports inline HTML visualizations. When Codex shows an HTML page it made, a chip appears in its reply ("Codex
 showed: *name* · Open beside"). When the turn ends, the page opens by itself in the browser pane beside the chat. A
-page in the chat's folder always may; **Settings › Agents › Codex › Details › Pages outside the chat's folder** decides
+page in the chat's folder always may; **Settings › Harnesses › Codex › Details › Pages outside the chat's folder** decides
 which other pages may. A page that no longer exists says "file not found".

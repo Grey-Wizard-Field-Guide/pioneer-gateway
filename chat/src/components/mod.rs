@@ -30,6 +30,7 @@ pub mod dt_viewer;
 pub mod settings;
 pub mod confirm;
 pub mod mail;
+pub mod memory_backup;
 pub mod services;
 pub mod open_box;
 pub mod top_layer;
@@ -46,8 +47,8 @@ pub mod header_fit;
 
 pub use agent_icon::{AgentIcon, BranchIcon, CopyIcon, FolderIcon};
 pub use approval_tray::{ApprovalTray, TrayGate, TrayGatesCtx};
-pub use chat_page::ChatPage;
-pub use workspace_view::{Drag, PaneCtx, TabPanes, ProjectEditor, Resize, TabRow, Zone};
+pub use chat_page::{ChatPage, WorkspaceEpoch};
+pub use workspace_view::{Drag, PaneCtx, TabPanes, ProjectEditor, Resize, TabRow, Zone, shown_active};
 pub use chat_actions::{ActionMenu, ArchivedBar, ConfirmStop, Glyph, MenuAction, MenuItem, NameEdit, chat_items};
 pub use composer::Composer;
 pub use message_row::MessageRow;

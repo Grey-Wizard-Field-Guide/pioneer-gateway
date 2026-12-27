@@ -9,7 +9,7 @@
 //!   `DT_SERVICE=http://127.0.0.1:8711`, an alternate store.
 //! - **Whether an instance captures** is its instance file's `PIONEER_CHAT_MEMORY=on` (production's
 //!   and test's; anything else set there: off). Not set at all, as in an archive install (no instance
-//!  file; turn 103, the memory session's specified): on when `~/.pioneer/config` names a
+//!  file, the memory session's specified): on when `~/.pioneer/config` names a
 //!   Datalake Service (`datalake.address`, or `datalake.here`), off when it names none: there is
 //!   nowhere to send. Dev, check and scratch hosts have neither, so nothing is sent.
 //!   `--no-memory` and Settings' Memory switch still win.
@@ -28,9 +28,9 @@
 //!   event, the form the client reads); and a ten-minute sweep: `dt check --no-sync`, the client's
 //!   check (every Claude and Codex piece on the machine against the store, in one call), whose list of
 //!   what the store lacks the chat then sends itself,
-//!   one session at a time, with `dt sync` (turn 60). That covers terminal and Zed sessions. Its whole
+//!   one session at a time, with `dt sync`. That covers terminal and Zed sessions. Its whole
 //!   answer, warnings included, is kept for Settings.
-//! - **One sender at a time per session** (turn 60): within the chat, the end-of-turn send, the retry
+//! - **One sender at a time per session**: within the chat, the end-of-turn send, the retry
 //!   of a waiting one and the sweep each hold the session's lock ([`lock_key`]) while they send it.
 //! - **The client's own records** (`~/.local/state/dt/<store>/`, or its `state` setting): the chat
 //!   uses them.
@@ -77,6 +77,88 @@ pub struct Memory {
     /// `("mail", "mail")`, `("system", "task_notification")`, and `("system", "system_notice")`
     /// with two-sided `merge = false`. Off: exact legacy `("user", "message")` behavior.
     pub structured_roles: bool,
+    /// Optional explicit path to Datalake's `settings-key` file (primarily for isolated tests).
+    pub datalake_settings_key_file: Option<PathBuf>,
+}
+
+/// Environment variable overriding the path to Datalake's `settings-key` file.
+pub const DATALAKE_SETTINGS_KEY_ENV: &str = "PIONEER_DATALAKE_SETTINGS_KEY_FILE";
+
+/// Bearer secret read directly from Datalake's `settings-key` file at call time.
+/// Never logged or formatted in plain text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DatalakeSecret(String);
+
+impl std::fmt::Debug for DatalakeSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DatalakeSecret(<redacted>)")
+    }
+}
+
+impl DatalakeSecret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Return true strictly when `url` targets an HTTP loopback host (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        h
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Read Datalake's `settings-key` directly from disk at call time (never cached on disk, never logged).
+pub fn read_datalake_settings_key(
+    explicit: Option<&Path>,
+    data_dir: Option<&Path>,
+    config_home: Option<&Path>,
+) -> Option<DatalakeSecret> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(p.to_path_buf());
+    }
+    if let Some(env_path) = std::env::var_os(DATALAKE_SETTINGS_KEY_ENV).filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env_path));
+    }
+    if let Some(data) = data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(data.join("datalake").join("settings-key"));
+        candidates.push(data.join("datalake").join("state").join("settings-key"));
+    }
+    if let Some(home) = config_home.filter(|p| !p.as_os_str().is_empty()) {
+        let pdata = home.join(".pioneer").join("data");
+        candidates.push(pdata.join("datalake").join("settings-key"));
+        candidates.push(pdata.join("datalake").join("state").join("settings-key"));
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(DatalakeSecret(trimmed.to_owned()));
+            }
+        }
+    }
+    None
 }
 
 /// What the client's `dt post --help` said about `--host`, for one client file (its path and modified time), and
@@ -228,7 +310,7 @@ impl Memory {
     }
 }
 
-/// The one key a session is sent under, whichever sender sends it (turn 60): the end-of-turn send,
+/// The one key a session is sent under, whichever sender sends it: the end-of-turn send,
 /// the retry of a waiting send and the sweep each hold its lock while they send it. The agent whose files the memory
 /// client sends under `host` keys them itself (AH-H21, step 6: its entry's `memory_keys.lock`; a sub-agent's or a side
 /// file's key is its session's); a file no agent keys is its own path.
@@ -627,7 +709,20 @@ async fn dt_run(mem: &Memory, args: &[&str], stdin: Option<String>, env: &[(&str
     cmd.envs(env.iter().copied());
     cmd.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| no(format!("{} could not start: {e}", mem.dt.display())))?;
+    let mut child = {
+        let mut attempt = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 8 => {
+                    // Transient Linux ETXTBSY when a concurrent thread forks while a script is written.
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(e) => return Err(no(format!("{} could not start: {e}", mem.dt.display()))),
+            }
+        }
+    };
     if let Some(mut input) = child.stdin.take() {
         if let Some(s) = stdin {
             let _ = input.write_all(s.as_bytes()).await;
@@ -1079,11 +1174,6 @@ pub struct Pending {
     /// A name waiting to go (in the names' own file): the latest one given.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// A chat's icon held to go with its name (turn 108; in the icons' own file): what the memory is to
-    /// keep, an emoji as its text or a picture as `asset:<sha256>` (the memory session's shape).
-    /// Held until the memory's name call takes it; `file` is then the picture to send as an asset.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub icon: String,
     /// The chat's agent id, for its label when the spool is sent again as it was written; empty in a file
     /// from before, which is then sent as `pioneer`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1105,10 +1195,6 @@ pub struct Pending {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
 }
-
-/// Why a chat's icon is held (turn 108): the memory's call for a chat's name takes a name only today. The
-/// memory session has the request; until it takes an icon, the icon waits as an unsent name waits.
-pub const ICON_HELD: &str = "the memory doesn't take a chat's icon yet; it goes with the chat's name once it does";
 
 /// The backoff after `attempts` failed tries: `base` doubled each time, at most fifteen minutes.
 pub fn backoff(attempts: u32, base: u64) -> u64 {
@@ -1149,7 +1235,6 @@ impl PendingFile {
                 error: error.into(),
                 file: file.into(),
                 name: String::new(),
-                icon: String::new(),
                 agent: String::new(),
                 live_capture: false,
                 project: String::new(),
@@ -1213,31 +1298,6 @@ impl PendingFile {
         self.save();
     }
 
-    /// A chat's icon held for the memory (turn 108): the latest one per chat, kept until the memory takes
-    /// it (never tried before then: `next_at` 0 and no attempts). `file` is a picture's kept file.
-    pub fn icon_held(&mut self, session: &str, id: &str, icon: &str, file: &str, now: i64) {
-        let since = self.items.iter().find(|p| p.session == session).map(|p| p.since.clone()).unwrap_or_else(|| crate::rfc3339(now));
-        self.items.retain(|p| p.session != session);
-        self.items.push(Pending {
-            session: session.into(),
-            id: id.into(),
-            since,
-            attempts: 0,
-            next_at: 0,
-            error: ICON_HELD.into(),
-            file: file.into(),
-            name: String::new(),
-            icon: icon.into(),
-            agent: String::new(),
-            live_capture: false,
-            project: String::new(),
-            title: String::new(),
-            external_id: String::new(),
-            source: String::new(),
-        });
-        self.save();
-    }
-
     /// It got in: no longer pending. Returns whether it was.
     pub fn done(&mut self, session: &str) -> bool {
         let before = self.items.len();
@@ -1255,10 +1315,24 @@ impl PendingFile {
     }
 
     pub fn shown(&self) -> Vec<wire::MemoryPending> {
-        self.items.iter().map(|p| if !p.icon.is_empty() {
-            let what = if p.icon.starts_with("asset:") { "your picture".to_owned() } else { p.icon.clone() };
-            wire::MemoryPending { id: format!("{} (its icon)", p.id), since: p.since.clone(), attempts: 0, error: format!("the icon {what}: {}", p.error), next: String::new() }
-        } else { wire::MemoryPending { id: if p.name.is_empty() { p.id.clone() } else { format!("{} (its name)", p.id) }, since: p.since.clone(), attempts: p.attempts, error: if p.name.is_empty() { p.error.clone() } else { format!("the name \"{}\": {}", p.name, p.error) }, next: crate::rfc3339(p.next_at) } }).collect()
+        self.items
+            .iter()
+            .map(|p| wire::MemoryPending {
+                id: if p.name.is_empty() {
+                    p.id.clone()
+                } else {
+                    format!("{} (its name)", p.id)
+                },
+                since: p.since.clone(),
+                attempts: p.attempts,
+                error: if p.name.is_empty() {
+                    p.error.clone()
+                } else {
+                    format!("the name \"{}\": {}", p.name, p.error)
+                },
+                next: crate::rfc3339(p.next_at),
+            })
+            .collect()
     }
 }
 
@@ -1440,16 +1514,20 @@ async fn post_datalake_action(
     path: &str,
     ok_started_msg: &str,
     ok_finished_msg: &str,
+    bearer: Option<&DatalakeSecret>,
 ) -> Result<wire::MemoryActionResult, String> {
     let client = datalake_action_client()?;
     let url = format!("{}{path}", store_url.trim_end_matches('/'));
-    let resp = match client
+    let mut req = client
         .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body("{}")
-        .send()
-        .await
-    {
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if let Some(secret) = bearer.filter(|_| is_loopback_http_url(store_url)) {
+        req = req.header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", secret.as_str()),
+        );
+    }
+    let resp = match req.body("{}").send().await {
         Ok(r) => r,
         Err(e) => {
             return Ok(wire::MemoryActionResult {
@@ -1569,17 +1647,27 @@ pub async fn trigger_pass(store_url: &str) -> Result<wire::MemoryActionResult, S
         "/pass/run",
         "Synced and started pass",
         "Synced and finished pass",
+        None,
     )
     .await
 }
 
 /// Trigger an on-demand memory cleanup on this instance's capture Datalake Service (`POST {store}/cleanup/run`).
 pub async fn trigger_cleanup(store_url: &str) -> Result<wire::MemoryActionResult, String> {
+    trigger_cleanup_with_auth(store_url, None).await
+}
+
+/// Trigger `POST {store}/cleanup/run` attaching `Authorization: Bearer <settings-key>` on loopback when available.
+pub async fn trigger_cleanup_with_auth(
+    store_url: &str,
+    bearer: Option<&DatalakeSecret>,
+) -> Result<wire::MemoryActionResult, String> {
     post_datalake_action(
         store_url,
         "/cleanup/run",
         "Cleanup started",
         "Cleanup finished",
+        bearer,
     )
     .await
 }
@@ -1670,25 +1758,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_chats_icon_is_held_with_its_name_and_shown_as_held() {
-        let dir = std::env::temp_dir().join(format!("icons-held-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut p = super::PendingFile::load(dir.join("memory-icons-pending.json"));
-        p.icon_held("s1", "builder__chat-s1", "🤖", "", 100);
-        p.icon_held("s1", "builder__chat-s1", "🐞", "", 200);
-        assert_eq!(p.items.len(), 1);
-        assert_eq!(p.items[0].icon, "🐞");
-        assert!(p.due(i64::MAX).contains(&"s1".to_string()) || p.items[0].attempts == 0);
-        let shown = p.shown();
-        assert_eq!(shown[0].id, "builder__chat-s1 (its icon)");
-        assert!(shown[0].error.contains("🐞") && shown[0].attempts == 0, "{:?}", shown[0]);
-        p.icon_held("s2", "s2", &format!("asset:{}", "c".repeat(64)), "/x.png", 300);
-        assert!(p.shown()[1].error.starts_with("the icon your picture"));
-        // Kept across a restart.
-        let again = super::PendingFile::load(dir.join("memory-icons-pending.json"));
-        assert_eq!(again.items.len(), 2);
-        assert!(p.done("s1"));
+    #[tokio::test]
+    async fn stale_memory_icons_pending_file_is_ignored_and_never_surfaces_in_about_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "icons-stale-ignored-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let stale_path = state_dir.join("memory-icons-pending.json");
+        std::fs::write(
+            &stale_path,
+            serde_json::json!([{
+                "session": "s1",
+                "id": "builder__chat-s1",
+                "since": "2026-12-01T00:00:00Z",
+                "attempts": 0,
+                "next_at": 0,
+                "error": "the memory doesn't take a chat's icon yet",
+                "file": "",
+                "icon": "🤖"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = crate::features::tests::test_state(&state_dir, wire::DevFlags::default_on_with(&[]));
+        let entry: wire::SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "s1",
+            "agent": "harness/builder",
+            "kind": "harness",
+            "folder": crate::folder(&dir),
+            "title": "Test",
+            "state": wire::SessionState::Idle,
+            "updated_at": crate::now_rfc3339(),
+        }))
+        .unwrap();
+        state.sessions.write().await.push(entry);
+
+        // Pre-existing on-disk memory-icons-pending.json is cleaned up on startup and never surfaces in about.memory.pending.
+        assert!(!stale_path.exists(), "startup must remove stale memory-icons-pending.json");
+        let pending_before = match state.settings_msg() {
+            wire::HostToPage::Settings(st) => st.about.memory.pending,
+            other => panic!("expected HostToPage::Settings, got {other:?}"),
+        };
+        assert!(pending_before.is_empty(), "expected 0 pending items, got {pending_before:?}");
+
+        // Setting a chat icon keeps icons strictly local and creates no pending retry.
+        state
+            .set_icon(
+                &agent_client_protocol_schema::v1::SessionId::new("s1"),
+                Some(wire::icon::IconInput::Emoji("🤖".into())),
+            )
+            .await
+            .unwrap();
+        assert!(!stale_path.exists(), "set_icon must not create memory-icons-pending.json");
+        let pending_after = match state.settings_msg() {
+            wire::HostToPage::Settings(st) => st.about.memory.pending,
+            other => panic!("expected HostToPage::Settings, got {other:?}"),
+        };
+        assert!(pending_after.is_empty(), "expected 0 pending items after set_icon, got {pending_after:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2029,12 +2159,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use super::{Memory, m2};
 
-        let base = std::env::temp_dir().join(format!("pioneer-m2-probe-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-m2-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let log = base.join("dt-calls.log");
         let stub = base.join("dt");
-        std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", log.display())).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&stub).unwrap();
+            f.write_all(format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", log.display()).as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Capture / Datalake disabled (`store: None`): `dt` must never be spawned.

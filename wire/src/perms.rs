@@ -47,10 +47,38 @@ pub const CARD_META: &str = "pioneerCard";
 /// timestamp when the approval gate was opened. Overwritten by the
 /// Gateway so reload preserves true elapsed/countdown age and agents cannot forge it.
 pub const REQUESTED_AT_MS_META: &str = "agentChatRequestedAtMs";
+/// The key under a permission request's `_meta` carrying the authoritative server approval timeout
+/// window in seconds (present only for server-timed gates such as Gateway MCP `host_exec` and
+/// gated service approvals; stripped from agent-originated ACP requests).
+pub const TIMEOUT_SECS_META: &str = "agentChatTimeoutSecs";
+/// The key under a permission request's `_meta` carrying the authoritative server UTC epoch
+/// millisecond deadline when a server-timed approval gate expires.
+pub const DEADLINE_MS_META: &str = "agentChatDeadlineMs";
 
 /// Read [`REQUESTED_AT_MS_META`] from a permission request's `_meta`.
 pub fn requested_at_ms(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<u64> {
     meta.and_then(|m| m.get(REQUESTED_AT_MS_META)).and_then(|v| v.as_u64())
+}
+
+/// Read [`TIMEOUT_SECS_META`] from a permission request's `_meta`.
+pub fn timeout_secs(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<u64> {
+    meta.and_then(|m| m.get(TIMEOUT_SECS_META)).and_then(|v| v.as_u64())
+}
+
+/// Read [`DEADLINE_MS_META`] from a permission request's `_meta`.
+pub fn deadline_ms(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<u64> {
+    meta.and_then(|m| m.get(DEADLINE_MS_META)).and_then(|v| v.as_u64())
+}
+
+/// Compute the effective server deadline in UTC epoch milliseconds when server timing metadata is present.
+/// Prefers explicit [`DEADLINE_MS_META`], falling back to `requested_at_ms + timeout_secs * 1000`.
+pub fn effective_deadline_ms(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<u64> {
+    if let Some(dl) = deadline_ms(meta) {
+        return Some(dl);
+    }
+    let req = requested_at_ms(meta)?;
+    let secs = timeout_secs(meta)?;
+    Some(req.saturating_add(secs.saturating_mul(1000)))
 }
 
 /// The key under a B card's `_meta` that carries how the command was judged ([`RiskCard`]; `always-allow-by-risk`). Set
@@ -841,7 +869,7 @@ pub struct Permissions {
 
 impl PermissionsOp {
     /// Whether the change gives an agent more than it had (B on, a tick, "all agents"): such a change is held for the
-    /// person's Allow in the Editor (turn 99). Taking something away applies at once.
+    /// person's Allow in the Editor. Taking something away applies at once.
     pub fn widens(&self) -> bool {
         match self {
             PermissionsOp::Overrides { on, .. }
@@ -1402,5 +1430,20 @@ mod tests {
         meta.insert(AGENT_CHAT_BLOCKED_META.into(), serde_json::to_value(&notice).unwrap());
         assert_eq!(os_blocked_of(Some(&meta)), Some(notice));
         assert_eq!(os_blocked_of(None), None);
+    }
+
+    #[test]
+    fn effective_deadline_ms_prefers_explicit_deadline_and_falls_back_to_timeout_secs() {
+        let mut meta = serde_json::Map::new();
+        meta.insert(REQUESTED_AT_MS_META.into(), serde_json::Value::from(1_700_000_000_000u64));
+        assert_eq!(effective_deadline_ms(Some(&meta)), None);
+
+        meta.insert(TIMEOUT_SECS_META.into(), serde_json::Value::from(180u64));
+        assert_eq!(timeout_secs(Some(&meta)), Some(180));
+        assert_eq!(effective_deadline_ms(Some(&meta)), Some(1_700_000_180_000));
+
+        meta.insert(DEADLINE_MS_META.into(), serde_json::Value::from(1_700_000_123_456u64));
+        assert_eq!(deadline_ms(Some(&meta)), Some(1_700_000_123_456));
+        assert_eq!(effective_deadline_ms(Some(&meta)), Some(1_700_000_123_456));
     }
 }

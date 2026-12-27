@@ -12,7 +12,7 @@
 //!  `visibilitychange`, and `Escape` —).
 //!   - **Trigger B (opt-out instant bare `Space` when unfocused):** `0 ms` hold delay over a live
 //!     chat pane when not inside editable inputs, interactive buttons/links/ARIA controls,
-//!     `[data-takes-space]`, dialogs/menus, Studio Floor, or Zoom overview. Completely bypassed when
+//!     `[data-takes-space]`, dialogs/menus, Studio Floor, or shielded display. Completely bypassed when
 //!  `dictation_instant_unfocused_space` is toggled OFF.
 //!  - **Shortcut recorder isolation:** while `Settings › Dictation` is
 //!     recording a new shortcut, `is_recording_hotkey()` suppresses all live push-to-talk triggers.
@@ -228,20 +228,20 @@ fn is_interactive_space_control(el: &web_sys::Element) -> bool {
     false
 }
 
-/// Whether `el` sits inside a media/modal/popup/Studio-Floor/Zoom-overview container that owns Space.
+/// Whether `el` sits inside a media/modal/popup/Studio-Floor/shielded-display container that owns Space.
 fn in_space_blocking_container(el: &web_sys::Element) -> bool {
     el.closest(
-        "[data-takes-space], [role='dialog'], [data-dialog], .open-box, .menu-box, .settings-overlay, .project-editor, #spatial-stage[data-view='floor'], [data-zoom-overview='yes']",
+        "[data-takes-space], [role='dialog'], [data-dialog], .open-box, .menu-box, .settings-overlay, .project-editor, #spatial-stage[data-view='floor'], [data-display-shielded='yes']",
     )
     .ok()
     .flatten()
     .is_some()
 }
 
-/// Whether a page-level modal/dialog/Studio-Floor/Zoom-overview overlay is currently active.
+/// Whether a page-level modal/dialog/Studio-Floor/shielded-display overlay is currently active.
 fn page_has_blocking_overlay(doc: &web_sys::Document) -> bool {
     doc.query_selector(
-        "[role='dialog'], [data-dialog], .open-box, .menu-box, .settings-overlay, .project-editor, #spatial-stage[data-view='floor'], [data-zoom-overview='yes']",
+        "[role='dialog'], [data-dialog], .open-box, .menu-box, .settings-overlay, .project-editor, #spatial-stage[data-view='floor'], [data-display-shielded='yes']",
     )
     .ok()
     .flatten()
@@ -398,8 +398,12 @@ fn handle_legacy_key(
         }
         return;
     }
-    // Space, for a composer with dictation on whose box it isn't in.
-    let wanting: Vec<&(u64, Rc<Entry>)> = entries.iter().filter(|(_, e)| e.dictation_on.get() && !in_box(e)).collect();
+    // Space, for a composer with dictation and Hold Space to talk enabled whose box it isn't in
+    // (still let keyup reach an already-holding composer so a mid-hold toggle ends cleanly).
+    let wanting: Vec<&(u64, Rc<Entry>)> = entries
+        .iter()
+        .filter(|(_, e)| e.dictation_on.get() && !in_box(e) && (e.instant_unfocused_space.get() || (!down && e.holding.get())))
+        .collect();
     if wanting.is_empty() || ev.ctrl_key() || ev.alt_key() || ev.meta_key() || ev.is_composing() {
         return;
     }
@@ -584,7 +588,7 @@ fn handle_fast_key(
             (e.send)(DocKey::ChordStart { now, in_box: true });
             return;
         }
-        // (2) Outside a chat composer: do not trigger if a modal/dialog/Studio-Floor/Zoom-overview is open.
+        // (2) Outside a chat composer: do not trigger if a modal/dialog/Studio-Floor/shielded-display is open.
         if page_has_blocking_overlay(d) {
             return;
         }
@@ -616,7 +620,7 @@ fn handle_fast_key(
                     .cloned()
             });
 
-        if let Some((id, e)) = target {
+        if let Some((id, e)) = target.filter(|(_, e)| e.instant_unfocused_space.get()) {
             ev.prevent_default();
             ev.stop_propagation();
             e.holding.set(true);
@@ -627,8 +631,8 @@ fn handle_fast_key(
     }
 
     // 4. Trigger B — Instant Bare `Space` (`0 ms` hold delay) when NOT focused in a text box
-    //    (strictly opt-out via `dictation_instant_unfocused_space` — Lock-In #2).
-    if !sample.instant_unfocused_space.get() {
+    //    (strictly opt-out via `dictation_instant_unfocused_space`).
+    if !entries.iter().any(|(_, e)| e.instant_unfocused_space.get()) {
         return;
     }
     if !is_space || ev.ctrl_key() || ev.alt_key() || ev.meta_key() || ev.shift_key() || ev.is_composing() {
@@ -680,7 +684,7 @@ fn handle_fast_key(
         })
     };
 
-    if let Some((id, e)) = target {
+    if let Some((id, e)) = target.filter(|(_, e)| e.instant_unfocused_space.get()) {
         ev.prevent_default();
         ev.stop_propagation();
         e.holding.set(true);

@@ -34,6 +34,10 @@ pub struct AccessRule {
     /// When true (standard OS temp roots), strict subpaths (`p != path`) are `WorkspaceRw` while
     /// targeting `path` itself (`p == path`) is never auto-allowed for writes/deletes.
     pub is_temp_root: bool,
+    /// When true (agent process footprint dirs like `~/.gemini/antigravity-cli`, `~/.gemini/config`,
+    /// `~/.gemini/settings.json`), kernel Landlock allows the agent process to boot, while Gateway
+    /// policy never silently auto-allows tool reads/writes outside the verified session scratch carve-out.
+    pub is_agent_runtime: bool,
 }
 
 /// One resolved per-session agent scratch carve-out.
@@ -54,6 +58,11 @@ pub fn is_valid_session_scratch_id(sid: &str) -> bool {
         && sid
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Return true when an agent's `RuntimeFootprint` declares per-session scratch isolation.
+pub fn footprint_has_session_scratch(fp: agent_slots::RuntimeFootprint) -> bool {
+    !fp.session_scratch_home.is_empty() || !fp.session_scratch_isolated.is_empty()
 }
 
 /// Resolve an agent's declarative per-session scratch carve-outs from `RuntimeFootprint`
@@ -246,6 +255,221 @@ fn is_gateway_agent_runtime_subdir(
     false
 }
 
+/// Check whether `name` matches our strict per-session cache directory pattern
+/// (`<pid>-<8 lowercase hex>`).
+pub(crate) fn is_valid_session_cache_dirname(name: &str) -> bool {
+    let Some((pid_s, hex_s)) = name.split_once('-') else {
+        return false;
+    };
+    !pid_s.is_empty()
+        && pid_s.len() <= 10
+        && pid_s.bytes().all(|b| b.is_ascii_digit())
+        && hex_s.len() == 8
+        && hex_s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Derive the `<data>/cache` directory associated with a Gateway `state_dir`
+/// (`<data>/state` -> `<data>/cache`, packaged `<data>/gateway` -> `<data>/cache`,
+/// or `<state_dir>/cache` for any other custom state folder). Shared by both sandbox
+/// carve-outs and `agent::gateway_cache_dir` so they can never disagree.
+pub(crate) fn cache_dir_for_state_dir(sd_r: &Path) -> PathBuf {
+    let fname = sd_r.file_name().and_then(|n| n.to_str());
+    if matches!(fname, Some("state" | "gateway")) {
+        if let Some(parent) = sd_r.parent() {
+            return parent.join("cache");
+        }
+    }
+    sd_r.join("cache")
+}
+
+/// Check whether `resolved` is a single Gateway-owned per-session disk cache directory
+/// (`<data>/cache/s/<pid>-<8hex>`), never the parent `cache/` or `cache/s/` directory.
+/// Only trusted Gateway-supplied `agent_rw_dirs` may use this narrow carve-out.
+fn is_gateway_session_cache_dir(
+    resolved: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) -> bool {
+    let Some(fname) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_valid_session_cache_dirname(fname) {
+        return false;
+    }
+    let Some(parent) = resolved.parent() else {
+        return false;
+    };
+    for sd in extra_state_dirs {
+        let sd_r = resolve_path_strict(sd);
+        if sd_r != Path::new("/") && sd_r != home_r {
+            let cache_r = cache_dir_for_state_dir(&sd_r);
+            if parent == cache_r.join("s") {
+                return true;
+            }
+        }
+    }
+    for base in [
+        ".pioneer/data/cache/s",
+        ".local/share/pioneer-chat/prod/cache/s",
+        ".local/share/pioneer-chat/test/cache/s",
+    ] {
+        if parent == home_r.join(base) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether `resolved` is the Gateway's read-only runtime shim directory
+/// (`<data>/cache/shims`, Option B). Only trusted Gateway-supplied `agent_ro_dirs` may use
+/// this carve-out (`AccessTier::ReadOnly`, `DiskAccess::READ_EXEC`); writes stay strictly blocked.
+fn is_gateway_cache_shims_dir(
+    resolved: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) -> bool {
+    for sd in extra_state_dirs {
+        let sd_r = resolve_path_strict(sd);
+        if sd_r != Path::new("/") && sd_r != home_r {
+            let cache_r = cache_dir_for_state_dir(&sd_r);
+            if resolved == cache_r.join("shims") {
+                return true;
+            }
+        }
+    }
+    for base in [
+        ".pioneer/data/cache/shims",
+        ".local/share/pioneer-chat/prod/cache/shims",
+        ".local/share/pioneer-chat/test/cache/shims",
+    ] {
+        if resolved == home_r.join(base) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Benign standard tool and harness cache subdirectories under `$HOME/.cache` (or `$XDG_CACHE_HOME`)
+/// pre-created on startup/spawn so replacing the wholesale `~/.cache` RW grant with symlink-safe
+/// child enumeration never breaks first-run tools.
+pub const STANDARD_SAFE_CACHE_SUBDIRS: &[&str] = &[
+    "uv",
+    "pip",
+    "ms-playwright",
+    "go-build",
+    "node",
+    "yarn",
+    "pnpm",
+    "fontconfig",
+    "mesa_shader_cache",
+    "claude",
+    "claude-cli-nodejs",
+    "Codex",
+    "bun",
+    "deno",
+    "huggingface",
+    "electron",
+    "cargo-zigbuild",
+    "opencode",
+];
+
+/// Pre-create standard benign tool cache directories under `$HOME/.cache` (and safe `$XDG_CACHE_HOME`)
+/// at Gateway startup / agent spawn, keeping `SessionAccessModel` construction purely read-only.
+pub fn ensure_standard_cache_subdirs(home: &Path) {
+    let home_r = resolve_path_strict(home);
+    let mut roots = vec![home_r.join(".cache")];
+    if let Ok(xc) = std::env::var("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xc.trim());
+        if p.is_absolute() {
+            let xr = resolve_path_strict(&p);
+            if xr != Path::new("/") && xr != home_r && !home_r.starts_with(&xr) {
+                roots.push(xr);
+            }
+        }
+    }
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let root_r = resolve_path_strict(&root);
+        for sub in STANDARD_SAFE_CACHE_SUBDIRS {
+            let candidate = root_r.join(sub);
+            if std::fs::symlink_metadata(&candidate).is_err() {
+                let _ = std::fs::create_dir(&candidate);
+            }
+        }
+    }
+}
+
+/// Pure, side-effect-free enumeration of real directory children of `cache_root` without following
+/// child symlinks (while allowing `cache_root` itself to be an owner-configured symlink to another
+/// disk), excluding `sccache`, `ccache`, any env-configured `SCCACHE_DIR`/`CCACHE_DIR` (and any
+/// parent containing them), and any kernel-excluded secret root.
+fn add_safe_cache_children(
+    rules: &mut Vec<AccessRule>,
+    cache_root: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) {
+    // Allow `~/.cache` itself to be an owner symlink to another disk, but refuse `/` or ancestors of `$HOME`.
+    let cache_root_r = resolve_path_strict(cache_root);
+    if !cache_root_r.is_dir() || cache_root_r == Path::new("/") || cache_root_r == home_r || home_r.starts_with(&cache_root_r) {
+        return;
+    }
+    let mut env_excluded: Vec<PathBuf> = Vec::new();
+    for var in ["SCCACHE_DIR", "CCACHE_DIR"] {
+        if let Ok(v) = std::env::var(var) {
+            let p = PathBuf::from(v.trim());
+            if p.is_absolute() {
+                env_excluded.push(resolve_path_strict(&p));
+            }
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(&cache_root_r) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s == "sccache" || name_s == "ccache" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Inspect child entries without following links: skip symlinks and non-directories completely.
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let resolved = resolve_path_strict(&path);
+        // Skip both children inside SCCACHE_DIR/CCACHE_DIR AND parents that contain them.
+        if env_excluded
+            .iter()
+            .any(|ex| resolved == *ex || resolved.starts_with(ex) || ex.starts_with(&resolved))
+        {
+            continue;
+        }
+        if is_kernel_excluded_secret_root_with_state(&resolved, home_r, extra_state_dirs).is_some() {
+            continue;
+        }
+        if let Some(existing) = rules
+            .iter_mut()
+            .find(|x| x.path == resolved && x.tier == AccessTier::RuntimeRw && !x.is_temp_root && !x.is_agent_runtime)
+        {
+            existing.access = existing.access.union(DiskAccess::READ_WRITE_EXEC);
+        } else {
+            rules.push(AccessRule {
+                path: resolved,
+                access: DiskAccess::READ_WRITE_EXEC,
+                tier: AccessTier::RuntimeRw,
+                is_temp_root: false,
+                is_agent_runtime: false,
+            });
+        }
+    }
+}
+
 /// Check whether `path` targets one of the Gateway's own safe per-agent runtime subdirectories
 /// (`review` or an agent entry's declared `start_folders.sessions`) under a registered or standard
 /// Gateway `state_dir`.
@@ -289,7 +513,8 @@ pub fn is_kernel_excluded_secret_root_with_state(
     }
 
     // Dynamic Gateway state_dir exclusion (covers custom `--state` and packaged installs),
-    // including any ancestor directory that would expose the state directory wholesale.
+    // including any ancestor directory that would expose the state directory wholesale, plus
+    // the sibling `<data>/cache` directory (per-session caches & Option B shims).
     for sd in extra_state_dirs {
         let sd_r = resolve_path_strict(sd);
         if sd_r != Path::new("/") && sd_r != home_r {
@@ -298,6 +523,10 @@ pub fn is_kernel_excluded_secret_root_with_state(
             }
             if !is_std_temp_root && sd_r.starts_with(resolved) {
                 return Some("ancestor of pioneer gateway state directory".into());
+            }
+            let cache_r = cache_dir_for_state_dir(&sd_r);
+            if resolved == cache_r || resolved.starts_with(&cache_r) {
+                return Some("pioneer gateway cache directory".into());
             }
         }
     }
@@ -332,12 +561,15 @@ pub fn is_kernel_excluded_secret_root_with_state(
             || rel_s.starts_with(".pioneer/data/gateway/")
             || rel_s == ".pioneer/data/datalake"
             || rel_s.starts_with(".pioneer/data/datalake/")
+            || rel_s.starts_with(".pioneer/data/datalake.")
             || rel_s == ".pioneer/data/memory-builder"
             || rel_s.starts_with(".pioneer/data/memory-builder/")
             || rel_s == ".pioneer/data/seaweedfs"
             || rel_s.starts_with(".pioneer/data/seaweedfs/")
             || rel_s == ".pioneer/data/models"
             || rel_s.starts_with(".pioneer/data/models/")
+            || rel_s == ".pioneer/data/cache"
+            || rel_s.starts_with(".pioneer/data/cache/")
             || rel_s == ".pioneer/previous"
             || rel_s.starts_with(".pioneer/previous/")
         {
@@ -349,7 +581,8 @@ pub fn is_kernel_excluded_secret_root_with_state(
                 return Some(cfg_secret.into());
             }
         }
-        // Pioneer's own `{prod,test}/state/` holds `settings-key` and `ws-key`.
+        // Pioneer's own `{prod,test}/state/` holds `settings-key` and `ws-key`, and `{prod,test}/cache/`
+        // holds per-session caches and read-only runtime shims.
         if matches!(
             rel_s.as_ref(),
             ".local/share/pioneer-chat"
@@ -357,8 +590,12 @@ pub fn is_kernel_excluded_secret_root_with_state(
                 | ".local/share/pioneer-chat/test"
                 | ".local/share/pioneer-chat/prod/state"
                 | ".local/share/pioneer-chat/test/state"
+                | ".local/share/pioneer-chat/prod/cache"
+                | ".local/share/pioneer-chat/test/cache"
         ) || rel_s.starts_with(".local/share/pioneer-chat/prod/state/")
             || rel_s.starts_with(".local/share/pioneer-chat/test/state/")
+            || rel_s.starts_with(".local/share/pioneer-chat/prod/cache/")
+            || rel_s.starts_with(".local/share/pioneer-chat/test/cache/")
         {
             return Some("pioneer-chat state/keys".into());
         }
@@ -379,9 +616,12 @@ pub fn is_kernel_excluded_secret_root_with_state(
             ".pioneer/data/memory-builder",
             ".pioneer/data/seaweedfs",
             ".pioneer/data/models",
+            ".pioneer/data/cache",
             ".pioneer/previous",
             ".local/share/pioneer-chat/prod/state",
             ".local/share/pioneer-chat/test/state",
+            ".local/share/pioneer-chat/prod/cache",
+            ".local/share/pioneer-chat/test/cache",
         ];
         for secret_rel in HOME_SECRET_ROOTS {
             let secret_path = home_r.join(secret_rel);
@@ -557,6 +797,11 @@ pub struct SessionAccessModel {
     pub temp_roots: Vec<PathBuf>,
     pub rules: Vec<AccessRule>,
     pub hidden_paths: Vec<PathBuf>,
+    /// When true (agents declaring `session_scratch` in their `RuntimeFootprint`), `has_read_coverage`
+    /// excludes `is_agent_runtime` rules so tool reads across sibling sessions or agent config dirs
+    /// still prompt, while non-scratch agents (Claude `~/.claude`, Codex `~/.codex`) keep normal
+    /// read coverage of their own runtime directories.
+    pub scratch_scoped_runtime: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -800,10 +1045,13 @@ impl SessionAccessModel {
             if is_kernel_excluded_secret_root(&r, &home_r).is_some() {
                 return;
             }
-            if let Some(existing) = rules.iter_mut().find(|x| x.path == r && x.tier == tier && x.is_temp_root == is_temp_root) {
+            if let Some(existing) = rules
+                .iter_mut()
+                .find(|x| x.path == r && x.tier == tier && x.is_temp_root == is_temp_root && !x.is_agent_runtime)
+            {
                 existing.access = existing.access.union(access);
             } else {
-                rules.push(AccessRule { path: r, access, tier, is_temp_root });
+                rules.push(AccessRule { path: r, access, tier, is_temp_root, is_agent_runtime: false });
             }
         };
 
@@ -916,9 +1164,12 @@ impl SessionAccessModel {
         for npm_rw in [".npm/_logs", ".npm/_prebuilds"] {
             add_rule(&mut rules, home_r.join(npm_rw), DiskAccess::READ_WRITE_EXEC, AccessTier::RuntimeRw, false);
         }
-        // Safe non-secret state subdirs only (NEVER wholesale `~/.local/state`, `~/.local/state/dt`, or `pioneer*`).
+        let state_dirs_snap = gateway_state_dirs().read().unwrap().clone();
+        // Safe non-secret state subdirs only (NEVER wholesale `~/.cache`, `~/.local/state`, `~/.local/state/dt`, or `pioneer*`).
+        // Enumerate real non-symlink children of `~/.cache` (and `$XDG_CACHE_HOME`), excluding `sccache`/`ccache`
+        // so confined agents cannot poison the owner's personal compiler cache.
+        add_safe_cache_children(&mut rules, &home_r.join(".cache"), &home_r, &state_dirs_snap);
         for rw_home in [
-            ".cache",
             ".local/state/mise",
             ".local/state/nix",
             ".local/state/nvim",
@@ -931,7 +1182,7 @@ impl SessionAccessModel {
             add_rule(&mut rules, xd.join("dioxus"), DiskAccess::READ_WRITE_EXEC, AccessTier::RuntimeRw, false);
         }
         if let Some(xc) = xdg_cache {
-            add_rule(&mut rules, xc, DiskAccess::READ_WRITE_EXEC, AccessTier::RuntimeRw, false);
+            add_safe_cache_children(&mut rules, &xc, &home_r, &state_dirs_snap);
         }
         if let Some(xs) = xdg_state {
             for sub in ["mise", "nix", "nvim"] {
@@ -969,17 +1220,17 @@ impl SessionAccessModel {
                 add_rule(&mut rules, exe_r, DiskAccess::READ_EXEC, AccessTier::ReadOnly, false);
             }
         }
-        let state_dirs_snap = gateway_state_dirs().read().unwrap().clone();
         for d in agent_rw_dirs {
             let r = resolve_path_strict(d);
             if is_kernel_excluded_secret_root_with_state(&r, &home_r, &state_dirs_snap).is_some()
                 && !is_gateway_agent_runtime_subdir(&r, &home_r, &state_dirs_snap)
+                && !is_gateway_session_cache_dir(&r, &home_r, &state_dirs_snap)
             {
                 continue;
             }
             if let Some(existing) = rules
                 .iter_mut()
-                .find(|x| x.path == r && x.tier == AccessTier::RuntimeRw && !x.is_temp_root)
+                .find(|x| x.path == r && x.tier == AccessTier::RuntimeRw && !x.is_temp_root && x.is_agent_runtime)
             {
                 existing.access = existing.access.union(DiskAccess::READ_WRITE_EXEC);
             } else {
@@ -988,11 +1239,31 @@ impl SessionAccessModel {
                     access: DiskAccess::READ_WRITE_EXEC,
                     tier: AccessTier::RuntimeRw,
                     is_temp_root: false,
+                    is_agent_runtime: true,
                 });
             }
         }
         for d in agent_ro_dirs {
-            add_rule(&mut rules, d.clone(), DiskAccess::READ_EXEC, AccessTier::ReadOnly, false);
+            let r = resolve_path_strict(d);
+            if is_kernel_excluded_secret_root_with_state(&r, &home_r, &state_dirs_snap).is_some()
+                && !is_gateway_cache_shims_dir(&r, &home_r, &state_dirs_snap)
+            {
+                continue;
+            }
+            if let Some(existing) = rules
+                .iter_mut()
+                .find(|x| x.path == r && x.tier == AccessTier::ReadOnly && !x.is_temp_root && x.is_agent_runtime)
+            {
+                existing.access = existing.access.union(DiskAccess::READ_EXEC);
+            } else {
+                rules.push(AccessRule {
+                    path: r,
+                    access: DiskAccess::READ_EXEC,
+                    tier: AccessTier::ReadOnly,
+                    is_temp_root: false,
+                    is_agent_runtime: true,
+                });
+            }
         }
 
         // 8. Active project folder (`WorkspaceRw`, R+W+X) + verified parent `.git` common-dir (RW only,
@@ -1066,29 +1337,109 @@ impl SessionAccessModel {
             }
         }
 
-        Self { project: proj_r, home: home_r, temp_roots, rules, hidden_paths }
+        Self {
+            project: proj_r,
+            home: home_r,
+            temp_roots,
+            rules,
+            hidden_paths,
+            scratch_scoped_runtime: false,
+        }
+    }
+
+    /// Mark this session's agent runtime rules as scratch-scoped (for agents whose `RuntimeFootprint`
+    /// declares `session_scratch`).
+    pub fn with_scratch_scoped_runtime(mut self, enabled: bool) -> Self {
+        self.scratch_scoped_runtime = enabled;
+        self
+    }
+
+    fn expand_target_abs(&self, path: &Path) -> PathBuf {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s
+                .strip_prefix("~/")
+                .or_else(|| s.strip_prefix("$HOME/"))
+                .or_else(|| s.strip_prefix("${HOME}/"))
+            {
+                return self.home.join(rest);
+            }
+            if matches!(s, "~" | "$HOME" | "${HOME}") {
+                return self.home.clone();
+            }
+        }
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.project.join(path)
+        }
+    }
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut cur = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => cur.push(p.as_os_str()),
+                Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur.parent().is_some() {
+                        cur.pop();
+                    }
+                }
+                Component::Normal(seg) => cur.push(seg),
+            }
+        }
+        cur
     }
 
     /// Resolve a potentially relative path against `self.project` and normalize symlinks strictly.
     pub fn resolve_target(&self, path: &Path) -> PathBuf {
-        let abs = if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix("~/")) {
-            self.home.join(rest)
-        } else if path.to_str() == Some("~") {
-            self.home.clone()
-        } else if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.project.join(path)
-        };
-        resolve_path_strict(&abs)
+        resolve_path_strict(&self.expand_target_abs(path))
     }
 
-    /// Strict evaluation order for reads ( §2.2):
+    /// Return true when `path` (either lexically before symlink expansion or after strict resolution)
+    /// targets a secret/sensitive path or a scratch-scoped agent runtime directory.
+    pub fn touches_protected_runtime_or_secret(&self, path: &Path) -> bool {
+        let r = self.resolve_target(path);
+        if is_kernel_excluded_secret_root(&r, &self.home).is_some()
+            || is_sensitive_file_carveout(&r, &self.home).is_some()
+        {
+            return true;
+        }
+        if !self.scratch_scoped_runtime {
+            return false;
+        }
+        if self.rules.iter().any(|rule| rule.is_agent_runtime && r.starts_with(&rule.path)) {
+            return true;
+        }
+        let lex = Self::normalize_lexical(&self.expand_target_abs(path));
+        self.rules.iter().any(|rule| rule.is_agent_runtime && lex.starts_with(&rule.path))
+    }
+
+    /// Strict evaluation order for reads:
     /// 1. Kernel-excluded secret root -> HardBlock (when sandboxed) or SecretManualApproval
     /// 2. Sensitive file / system secret carve-out (BEFORE ro_paths/workspace_rw/runtime_rw) -> SecretManualApproval
-    /// 3. Covered by any rule with `access.read` -> Allow
+    /// 3. Covered by non-agent-runtime read rules -> Allow
     /// 4. Outside -> calm Outside prompt (`Reads outside project`) with suggested folder
     pub fn evaluate_read(&self, path: &Path, sandbox_active_in_process: bool) -> PathDecision {
+        self.evaluate_read_with_scratch(path, sandbox_active_in_process, &[])
+    }
+
+    /// Strict evaluation order for reads with optional host-verified per-session agent scratch carve-outs:
+    /// 1. Kernel-excluded secret root -> HardBlock (when sandboxed) or SecretManualApproval
+    /// 2. Sensitive file / system secret carve-out -> SecretManualApproval
+    /// 3. Declared `SessionScratch.exclude` (e.g. `.system_generated/`) -> Outside prompt (never auto-allowed)
+    /// 4. Host-verified per-session scratch read coverage (strict child of `s.root`, `r != s.root`,
+    ///    not excluded, and `RuntimeRw` covers both `s.root` and `r`) -> Allow
+    /// 5. Covered by non-agent-runtime read rules (`WorkspaceRw` / `ReadOnly` / toolchain caches) -> Allow
+    /// 6. Outside (including sibling session scratch, agent config/state dirs like `~/.gemini/config`
+    ///    and `~/.gemini/settings.json`, and symlink escapes) -> Outside prompt
+    pub fn evaluate_read_with_scratch(
+        &self,
+        path: &Path,
+        sandbox_active_in_process: bool,
+        scratches: &[SessionScratch],
+    ) -> PathDecision {
         let r = self.resolve_target(path);
         if let Some(sec) = is_kernel_excluded_secret_root(&r, &self.home) {
             return if sandbox_active_in_process {
@@ -1105,6 +1456,14 @@ impl SessionAccessModel {
             return PathDecision::SecretManualApproval {
                 reason: format!("reads sensitive/credential file ({sec})"),
             };
+        }
+        // Check `SessionScratch.exclude` (e.g. `.system_generated/`) strictly BEFORE allowing own-scratch reads.
+        if scratches.iter().any(|s| s.exclude.iter().any(|ex| r.starts_with(ex))) {
+            let suggested = suggest_folder_for(&r);
+            return PathDecision::Outside { path: r, suggested_folder: suggested, needed: DiskAccess::READ };
+        }
+        if self.has_session_scratch_coverage(&r, scratches) {
+            return PathDecision::Allow;
         }
         if self.has_read_coverage(&r) {
             return PathDecision::Allow;
@@ -1172,7 +1531,7 @@ impl SessionAccessModel {
         if self.has_workspace_write_coverage(&r) {
             return PathDecision::Allow;
         }
-        if self.has_session_scratch_write_coverage(&r, scratches) {
+        if self.has_session_scratch_coverage(&r, scratches) {
             return PathDecision::Allow;
         }
         if self.has_runtime_rw_coverage(&r) {
@@ -1208,11 +1567,9 @@ impl SessionAccessModel {
 
     fn has_read_coverage(&self, resolved: &Path) -> bool {
         self.rules.iter().any(|rule| {
-            rule.access.read && if rule.is_temp_root {
-                resolved.starts_with(&rule.path)
-            } else {
-                resolved.starts_with(&rule.path)
-            }
+            rule.access.read
+                && !(self.scratch_scoped_runtime && rule.is_agent_runtime)
+                && resolved.starts_with(&rule.path)
         })
     }
 
@@ -1234,13 +1591,13 @@ impl SessionAccessModel {
         })
     }
 
-    /// Strict 4-condition per-session scratch predicate:
+    /// Strict 4-condition per-session scratch predicate (shared by read and write evaluation):
     /// 1. `resolved.starts_with(&s.root)`
     /// 2. `resolved != s.root` (so deleting/mutating the session brain root itself still prompts)
     /// 3. `!s.exclude.iter().any(|ex| resolved.starts_with(ex))` (e.g. `.system_generated/` transcripts stay protected)
     /// 4. `self.has_runtime_rw_coverage(&s.root)` AND `self.has_runtime_rw_coverage(resolved)`
     ///    (proves Wall 1 Landlock coverage and defeats symlinks escaping the footprint)
-    fn has_session_scratch_write_coverage(&self, resolved: &Path, scratches: &[SessionScratch]) -> bool {
+    fn has_session_scratch_coverage(&self, resolved: &Path, scratches: &[SessionScratch]) -> bool {
         scratches.iter().any(|s| {
             resolved.starts_with(&s.root)
                 && resolved != s.root
@@ -1266,7 +1623,13 @@ impl SessionAccessModel {
             let r = resolve_path_strict(&rule.path);
             if is_kernel_excluded_secret_root_with_state(&r, &self.home, &state_dirs_snap).is_some()
                 && !(rule.tier == AccessTier::RuntimeRw
-                    && is_gateway_agent_runtime_subdir(&r, &self.home, &state_dirs_snap))
+                    && rule.is_agent_runtime
+                    && (is_gateway_agent_runtime_subdir(&r, &self.home, &state_dirs_snap)
+                        || is_gateway_session_cache_dir(&r, &self.home, &state_dirs_snap)))
+                && !(rule.tier == AccessTier::ReadOnly
+                    && rule.is_agent_runtime
+                    && !rule.access.write
+                    && is_gateway_cache_shims_dir(&r, &self.home, &state_dirs_snap))
             {
                 continue;
             }

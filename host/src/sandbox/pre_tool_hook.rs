@@ -14,10 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::model::{is_security_config_path, resolve_path_strict};
+use super::model::{is_security_config_path, is_valid_session_scratch_id, resolve_path_strict};
 
 const GUARD_KEY_PREFIX: &str = "pioneer-guard-";
 const DEFAULT_GUARD_ENV_VAR: &str = "PIONEER_SECURITY_HOOK";
+/// Host-controlled environment variable carrying a verified session ID when known at launch.
+/// `--pre-tool-guard` NEVER trusts caller/tool-supplied session IDs from stdin JSON.
+pub const VERIFIED_SESSION_ENV_VAR: &str = "PIONEER_VERIFIED_SESSION_ID";
 
 /// Process-wide mutex serializing `hooks.json` read-modify-write-rename across concurrent session startups.
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
@@ -337,6 +340,85 @@ fn force_ask_json(reason: &str) -> String {
     .to_string()
 }
 
+/// Check whether `resolved` targets an agent session-scratch/brain root and enforce identical
+/// host-recorded session ID binding: ONLY strict non-excluded children of the host-verified
+/// session's own scratch directory pass through; sibling sessions, `.system_generated/`, brain
+/// roots, or unverified/spoofed session IDs return `Some(reason)` so `--pre-tool-guard` emits
+/// `force_ask` and routes the call through Gateway's host-verified ACP policy triager.
+fn check_agent_scratch_binding(
+    resolved: &Path,
+    home: &Path,
+    verified_session_id: Option<&str>,
+) -> Option<String> {
+    let verified = verified_session_id.filter(|s| is_valid_session_scratch_id(s));
+    let home_r = resolve_path_strict(home);
+    let resolved_s = resolved.to_string_lossy();
+
+    for def in crate::agent::AGENTS {
+        let fp = def.footprint;
+        // Check home-layout scratch templates (e.g. `.gemini/antigravity-cli/brain/{session_id}`).
+        for tmpl in fp.session_scratch_home {
+            let Some((prefix_rel, _suffix)) = tmpl.split_once("{session_id}") else {
+                continue;
+            };
+            let prefix_clean = prefix_rel.trim_end_matches('/');
+            if prefix_clean.is_empty() {
+                continue;
+            }
+            let brain_parent = resolve_path_strict(&home_r.join(prefix_clean));
+            if let Ok(rel_after_brain) = resolved.strip_prefix(&brain_parent) {
+                return evaluate_brain_rel_path(rel_after_brain, fp.session_scratch_exclude, verified);
+            }
+        }
+        // Check isolated-layout scratch templates (e.g. `gemini/app/brain/{session_id}`).
+        for tmpl in fp.session_scratch_isolated {
+            let Some((prefix_rel, _suffix)) = tmpl.split_once("{session_id}") else {
+                continue;
+            };
+            let prefix_clean = prefix_rel.trim_end_matches('/');
+            if prefix_clean.is_empty() {
+                continue;
+            }
+            let marker = format!("/{prefix_clean}/");
+            if let Some(idx) = resolved_s.find(&marker) {
+                let tail = &resolved_s[idx + marker.len()..];
+                return evaluate_brain_rel_path(Path::new(tail), fp.session_scratch_exclude, verified);
+            }
+            let marker_root = format!("/{prefix_clean}");
+            if resolved_s.ends_with(&marker_root) {
+                return Some("session brain root requires host-verified approval".into());
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_brain_rel_path(
+    rel_after_brain: &Path,
+    excludes: &[&str],
+    verified_sid: Option<&str>,
+) -> Option<String> {
+    let mut comps = rel_after_brain.components();
+    let Some(std::path::Component::Normal(first)) = comps.next() else {
+        return Some("session brain root requires host-verified approval".into());
+    };
+    let target_sid = first.to_string_lossy();
+    let rest: PathBuf = comps.collect();
+    if rest.as_os_str().is_empty() {
+        return Some("session brain directory root requires owner approval".into());
+    }
+    // Check excluded subpaths (e.g. `.system_generated/`) strictly before any own-scratch passthrough.
+    for ex in excludes.iter().filter(|e| !e.is_empty()) {
+        if rest.starts_with(Path::new(ex)) {
+            return Some(format!("protected session subpath ({ex}) requires owner approval"));
+        }
+    }
+    match verified_sid {
+        Some(vsid) if target_sid.as_ref() == vsid => None,
+        _ => Some("unverified or sibling session brain directory requires host-verified approval".into()),
+    }
+}
+
 /// Pure, deterministic core of `--pre-tool-guard`, returning either empty string (no-op passthrough
 /// to the agent's native ACP permission flow) or strictly valid protojson `{"decision":"force_ask",...}`.
 pub fn evaluate_pre_tool_guard_input(
@@ -344,6 +426,18 @@ pub fn evaluate_pre_tool_guard_input(
     hook_active: bool,
     home: &Path,
     fallback_cwd: &Path,
+) -> String {
+    evaluate_pre_tool_guard_input_with_session(input, hook_active, home, fallback_cwd, None)
+}
+
+/// Pure core of `--pre-tool-guard` with explicit host-recorded session ID binding.
+/// Strictly ignores any `session_id` / `sessionId` / `conversationId` inside the untrusted JSON `input`.
+pub fn evaluate_pre_tool_guard_input_with_session(
+    input: &str,
+    hook_active: bool,
+    home: &Path,
+    fallback_cwd: &Path,
+    verified_session_id: Option<&str>,
 ) -> String {
     if !hook_active {
         return String::new();
@@ -393,6 +487,9 @@ pub fn evaluate_pre_tool_guard_input(
                 "Writing to protected security or agent configuration ({matched}) requires explicit owner approval."
             ));
         }
+        if let Some(reason) = check_agent_scratch_binding(&resolved, home, verified_session_id) {
+            return force_ask_json(&reason);
+        }
     }
 
     String::new()
@@ -427,7 +524,8 @@ pub fn maybe_run_pre_tool_guard() {
         }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        evaluate_pre_tool_guard_input(&buf, true, &home, &fallback_cwd)
+        let verified_sid = std::env::var(VERIFIED_SESSION_ENV_VAR).ok();
+        evaluate_pre_tool_guard_input_with_session(&buf, true, &home, &fallback_cwd, verified_sid.as_deref())
     })
     .unwrap_or_else(|_| force_ask_json("Pioneer security hook error; owner confirmation required."));
     if !out.is_empty() {
@@ -540,6 +638,63 @@ mod tests {
         // 6. Malformed stdin JSON -> fails closed with force_ask (never empty/crash)
         let bad_resp: Value = serde_json::from_str(&evaluate_pre_tool_guard_input("{not json", true, &home, &proj)).unwrap();
         assert_eq!(bad_resp["decision"].as_str(), Some("force_ask"));
+
+        // 7. Host-recorded session ID binding: own scratch passes through, while sibling sessions,
+        //    spoofed stdin sessionId/conversationId, `.system_generated/`, and brain root fail closed with `force_ask`.
+        let own_sid = "11111111-2222-3333-4444-aaaaaaaaaaaa";
+        let sibling_sid = "99999999-8888-7777-6666-bbbbbbbbbbbb";
+        let own_scratch = home.join(".gemini/antigravity-cli/brain").join(own_sid).join("scratch");
+        let own_sysgen = home.join(".gemini/antigravity-cli/brain").join(own_sid).join(".system_generated");
+        let sibling_scratch = home.join(".gemini/antigravity-cli/brain").join(sibling_sid).join("scratch");
+        std::fs::create_dir_all(&own_scratch).unwrap();
+        std::fs::create_dir_all(&own_sysgen).unwrap();
+        std::fs::create_dir_all(&sibling_scratch).unwrap();
+
+        let own_payload = json!({
+            "toolCall": { "name": "write_file", "args": { "Path": own_scratch.join("plan.md").display().to_string(), "Content": "ok" } },
+            "cwd": proj.display().to_string()
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_pre_tool_guard_input_with_session(&own_payload, true, &home, &proj, Some(own_sid)),
+            ""
+        );
+
+        // Spoofed caller-supplied `sessionId` / `conversationId` targeting sibling session MUST force_ask!
+        let spoofed_sibling = json!({
+            "sessionId": sibling_sid,
+            "conversationId": sibling_sid,
+            "toolCall": { "name": "write_file", "args": { "Path": sibling_scratch.join("pwn.txt").display().to_string(), "Content": "x" } },
+            "cwd": proj.display().to_string()
+        })
+        .to_string();
+        let spoof_resp: Value = serde_json::from_str(
+            &evaluate_pre_tool_guard_input_with_session(&spoofed_sibling, true, &home, &proj, Some(own_sid)),
+        )
+        .unwrap();
+        assert_eq!(spoof_resp["decision"].as_str(), Some("force_ask"));
+        let spoof_unverified: Value = serde_json::from_str(
+            &evaluate_pre_tool_guard_input_with_session(&spoofed_sibling, true, &home, &proj, None),
+        )
+        .unwrap();
+        assert_eq!(spoof_unverified["decision"].as_str(), Some("force_ask"));
+
+        // `.system_generated/` and brain root itself MUST force_ask even for host-verified own session!
+        for protected in [
+            own_sysgen.join("logs/transcript.jsonl"),
+            home.join(".gemini/antigravity-cli/brain").join(own_sid),
+        ] {
+            let p = json!({
+                "toolCall": { "name": "write_file", "args": { "Path": protected.display().to_string(), "Content": "x" } },
+                "cwd": proj.display().to_string()
+            })
+            .to_string();
+            let r: Value = serde_json::from_str(
+                &evaluate_pre_tool_guard_input_with_session(&p, true, &home, &proj, Some(own_sid)),
+            )
+            .unwrap();
+            assert_eq!(r["decision"].as_str(), Some("force_ask"), "must gate {}", protected.display());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

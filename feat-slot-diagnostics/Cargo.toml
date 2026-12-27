@@ -1,0 +1,10 @@
+[package]
+name = "feat-slot-diagnostics"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Read-only diagnostic prototype verifying feature-slots isolation and live prototype toggles"
+
+[dependencies]
+feature-slots = { path = "../feature-slots" }
+serde_json = { workspace = true }

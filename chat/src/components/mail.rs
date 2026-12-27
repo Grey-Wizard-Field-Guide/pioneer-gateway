@@ -140,12 +140,12 @@ pub fn has_mailbox(session: &str) -> bool {
 }
 
 /// Mail waiting to go in to the chat (or held for the person, where held mail is shown): the blue dot on ⋯ while the
-/// mail button is in it (item 75).
+/// mail button is in it.
 pub fn waiting(session: &str) -> bool {
     try_consume_context::<MailCtx>().and_then(|m| m.state.read().of_chat(session).map(|i| i.waiting > 0 || (GATE_SHOWN && i.held > 0))).unwrap_or(false)
 }
 
-/// The mail button as an entry of the pane's menu, when the header has no room for it (item 75): the mailbox's name
+/// The mail button as an entry of the pane's menu, when the header has no room for it: the mailbox's name
 /// and its waiting count, opening the mail view; for a chat with none, "Give this chat a mailbox?".
 pub fn header_entry(session: &str) -> super::MenuItem {
     use super::chat_actions::{HeaderAct, HeaderEntry};
@@ -199,7 +199,7 @@ pub fn MailboxDialog(session: String, on_close: EventHandler<()>) -> Element {
             div { class: "fixed inset-0 bg-bg/70 grid place-items-center z-40",
                 onclick: move |e| { e.stop_propagation(); on_close.call(()) },
                 onmousedown: move |e| e.stop_propagation(),
-                div { "data-dialog": "mailbox", class: "mailbox-dialog w-[584px] max-w-[calc(100%-40px)] rounded-[14px] border border-line2 bg-panel shadow-[0_24px_60px_rgba(0,0,0,.55)] overflow-hidden cursor-default",
+                div { "data-dialog": "mailbox", "data-display-unscaled": "yes", class: "mailbox-dialog w-[584px] max-w-[calc(100%-40px)] rounded-[14px] border border-line2 bg-panel shadow-[0_24px_60px_rgba(0,0,0,.55)] overflow-hidden cursor-default",
                     onclick: move |e| e.stop_propagation(),
                     onkeydown: move |e| if e.key() == Key::Escape { e.stop_propagation(); on_close.call(()) },
                     div { class: "h-[50px] flex items-center gap-2.5 px-[18px] border-b border-line",

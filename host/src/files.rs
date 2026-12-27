@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// `raw` (relative to `folder`, or absolute, or `~/…`) as a file in `folder`: (relative, absolute).
-/// It may leave the folder only through a link, under the rules in `links` (turn 44).
+/// It may leave the folder only through a link, under the rules in `links`.
 pub fn resolve(folder: &Path, raw: &str) -> Option<(String, PathBuf)> {
     resolve_with(folder, raw, &crate::links::Roots::current())
 }
@@ -69,7 +69,7 @@ pub fn content_type(path: &Path) -> &'static str {
         Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
         Some("mkv") => "video/x-matroska",
-        // Sounds (turn 105): played by the Editor's player; text/plain made Chromium refuse them in a page.
+        // Sounds: played by the Editor's player; text/plain made Chromium refuse them in a page.
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
         Some("ogg" | "oga" | "opus") => "audio/ogg",

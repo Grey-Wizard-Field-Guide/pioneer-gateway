@@ -110,7 +110,7 @@ pub fn PaneStatus(
     }
 }
 
-/// The chat's folder, checked in or not (turn 35): changed files with lines, time since the last
+/// The chat's folder, checked in or not: changed files with lines, time since the last
 /// commit, commits not pushed; amber past the folder's amber minutes, red past its red minutes.
 /// Request check-in asks the agent to commit and push, queued while a turn runs.
 #[component]
@@ -225,7 +225,7 @@ fn CheckIn(
     }
 }
 
-/// The window's own facts, in the top bar (turn 42): how many chats wait on you or are working (a
+/// The window's own facts, in the top bar: how many chats wait on you or are working (a
 /// click opens Open…, those chats first), and the host's dot (its tooltip says which host). The
 /// bottom status line is gone: a pane's own status is in the pane.
 /// The top bar's count: chats mid-reply and agents working, named apart; empty when none.
@@ -272,8 +272,10 @@ pub fn TopStatus(
 ) -> Element {
     let mut hovered = use_signal(|| false);
     let mut leave_gen = use_hook(|| CopyValue::new(0u64));
-    let mut clock_now = use_signal(|| crate::model::now_ms().max(0.0) as u64);
-    let mut tick_active = use_signal(|| false);
+    let shared_clock = try_use_context::<super::approval_tray::ApprovalClockCtx>().map(|c| c.0);
+    let mut local_clock_now = use_signal(|| crate::model::now_ms().max(0.0) as u64);
+    let mut tick_gen = use_hook(|| CopyValue::new(0u64));
+    let mut tick_active = use_hook(|| CopyValue::new(false));
 
     let gates_sig = try_use_context::<super::approval_tray::TrayGatesCtx>().map(|c| c.0);
     let scrolled_sig = try_use_context::<super::approval_tray::ScrolledUpPanesCtx>().map(|c| c.0);
@@ -291,7 +293,8 @@ pub fn TopStatus(
     };
     let pending_total = pending_items.len();
 
-    // Auto-close popover when approvals drain and run the 1s timer only while the popover is open.
+    // Auto-close popover when approvals drain; share `ApprovalClockCtx` when mounted inside `ChatPage`,
+    // falling back to a local generation-guarded 1s ticker only when mounted standalone.
     use_effect(move || {
         let has_gates = gates_sig.is_some_and(|g| !g.read().is_empty());
         if !has_gates {
@@ -300,26 +303,26 @@ pub fn TopStatus(
             }
             if *tick_active.peek() {
                 tick_active.set(false);
+                let next = tick_gen.peek().wrapping_add(1);
+                tick_gen.set(next);
             }
             return;
         }
-        let open = hovered();
-        if !open {
-            if *tick_active.peek() {
-                tick_active.set(false);
-            }
+        if shared_clock.is_some() {
             return;
         }
         if !*tick_active.peek() {
             tick_active.set(true);
-            clock_now.set(crate::model::now_ms().max(0.0) as u64);
+            let gen_id = tick_gen.peek().wrapping_add(1);
+            tick_gen.set(gen_id);
+            local_clock_now.set(crate::model::now_ms().max(0.0) as u64);
             spawn(async move {
                 loop {
                     crate::clock::sleep_ms(1000).await;
-                    if !*tick_active.peek() {
+                    if !*tick_active.peek() || *tick_gen.peek() != gen_id {
                         break;
                     }
-                    clock_now.set(crate::model::now_ms().max(0.0) as u64);
+                    local_clock_now.set(crate::model::now_ms().max(0.0) as u64);
                 }
             });
         }
@@ -329,7 +332,9 @@ pub fn TopStatus(
         let next = leave_gen.peek().wrapping_add(1);
         leave_gen.set(next);
         if !*hovered.peek() {
-            clock_now.set(crate::model::now_ms().max(0.0) as u64);
+            if shared_clock.is_none() {
+                local_clock_now.set(crate::model::now_ms().max(0.0) as u64);
+            }
             hovered.set(true);
         }
     };
@@ -355,13 +360,16 @@ pub fn TopStatus(
         }
     });
     use_drop(move || {
+        tick_active.set(false);
+        let next = tick_gen.peek().wrapping_add(1);
+        tick_gen.set(next);
         if let Some(mut ctx) = pop_open_ctx {
             if *ctx.0.peek() {
                 ctx.0.set(false);
             }
         }
     });
-    let now = clock_now();
+    let now = shared_clock.map(|c| c()).unwrap_or_else(|| local_clock_now());
     let popover = if show_popover {
         if let (Some(ws_sig), Some(intent_cb)) = (ws, on_intent) {
             rsx! {
@@ -497,9 +505,21 @@ pub fn TopStatus(
 /// Its menu holds the window's switch and a way to Settings › Privacy mode.
 /// `Alt H` turns the window on; only a click here turns it off.
 #[component]
-pub fn SafeShareSwitch(#[props(default)] two_strip: bool, on_settings: EventHandler<()>) -> Element {
+pub fn SafeShareSwitch(
+    #[props(default)] two_strip: bool,
+    #[props(default)] sessions: Option<ReadSignal<wire::Sessions>>,
+    on_settings: EventHandler<()>,
+) -> Element {
     let on = crate::safeshare::on();
     let mut menu = use_signal(|| false);
+    let hidden_pending = on
+        && crate::agents::on(wire::devflags::PROJECT_FIRST_WORKSPACES)
+        && match (try_use_context::<super::approval_tray::TrayGatesCtx>(), sessions) {
+            (Some(gates_ctx), Some(s_sig)) => {
+                super::approval_tray::has_hidden_pending_approval(&gates_ctx.0.read(), &s_sig.read())
+            }
+            _ => false,
+        };
     let badge_h = if two_strip { "h-[26px]" } else { "h-7" };
     let eye_cls = if two_strip {
         "safe-share-eye h-[26px] w-[26px] grid place-items-center rounded-[7px] border border-line2 bg-bg text-muted cursor-pointer hover:text-fg hover:bg-raised"
@@ -512,7 +532,12 @@ pub fn SafeShareSwitch(#[props(default)] two_strip: bool, on_settings: EventHand
                 button { class: "safe-share-badge {badge_h} inline-flex items-center gap-1.5 px-2.5 rounded-[7px] border border-purple/60 bg-purple/15 text-purple text-[12px] font-semibold cursor-pointer hover:bg-purple/25",
                     "data-safe-share": "on", title: "Privacy mode is on in this window: click to turn it off",
                     onclick: move |_| menu.toggle(),
-                    EyeGlyph { off: true }
+                    span { class: "relative inline-flex",
+                        EyeGlyph { off: true }
+                        if hidden_pending {
+                            span { class: "safe-share-hidden-dot absolute -top-0.5 -right-0.5 size-[6px] rounded-full bg-amber", "aria-hidden": "true" }
+                        }
+                    }
                     span { "Privacy mode" }
                 }
             } else {
@@ -582,13 +607,7 @@ fn truncate_reason(raw: &str, max_chars: usize) -> String {
 }
 
 fn short_clock_hm(ts: &str) -> String {
-    if let Some((_, rest)) = ts.split_once('T') {
-        let hm: String = rest.chars().take(5).collect();
-        if hm.len() == 5 {
-            return hm;
-        }
-    }
-    ts.to_owned()
+    crate::clock::local_hhmm(ts)
 }
 
 fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting: bool) -> HealthSummary {

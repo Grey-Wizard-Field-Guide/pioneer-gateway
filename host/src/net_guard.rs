@@ -16,6 +16,11 @@ pub struct NetPolicy {
     pub allow_loopback_ports: Vec<u16>,
     /// Allow loopback on non-protected user ports (e.g. a local self-hosted speech server).
     pub allow_any_user_loopback: bool,
+    /// Allow non-metadata private network ranges (RFC1918, non-metadata CGNAT `100.64.0.0/10`,
+    /// non-metadata ULA `fc00::/7`) for LAN/Tailscale model endpoints. Link-local, metadata
+    /// (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`), NAT64, unspecified,
+    /// multicast, and broadcast remain strictly blocked.
+    pub allow_private_network: bool,
     /// Loopback ports always blocked even when `allow_any_user_loopback` is true (Pioneer infra ports).
     pub blocked_loopback_ports: Vec<u16>,
     /// Maximum number of HTTP redirects to follow (`0` disables redirects).
@@ -109,6 +114,12 @@ pub fn is_blocked_hostname(host: &str, port: u16, policy: &NetPolicy) -> Option<
     if host.parse::<IpAddr>().is_ok() {
         return None;
     }
+    if host == "metadata"
+        || host == "metadata.google.internal"
+        || host.ends_with(".metadata.google.internal")
+    {
+        return Some("cloud metadata hostname");
+    }
     if host == "localhost" || host.ends_with(".localhost") {
         return (!is_loopback_allowed(port, policy)).then_some("loopback hostname");
     }
@@ -138,12 +149,16 @@ fn check_ipv4(ip: Ipv4Addr, port: u16, policy: &NetPolicy) -> Option<&'static st
     if ip.is_link_local() {
         return Some("link-local/metadata address");
     }
+    // Alibaba Cloud metadata endpoint inside 100.64.0.0/10 — always blocked.
+    if o == [100, 100, 100, 200] {
+        return Some("cloud metadata address");
+    }
     if ip.is_private() {
-        return Some("private network address");
+        return (!policy.allow_private_network).then_some("private network address");
     }
     // RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
     if o[0] == 100 && (64..=127).contains(&o[1]) {
-        return Some("CGNAT/private mesh address");
+        return (!policy.allow_private_network).then_some("CGNAT/private mesh address");
     }
     if ip.is_multicast() || ip.is_broadcast() {
         return Some("multicast/broadcast address");
@@ -179,9 +194,20 @@ fn check_ipv6(ip: Ipv6Addr, port: u16, policy: &NetPolicy) -> Option<&'static st
     if (segs[0] & 0xffc0) == 0xfe80 {
         return Some("link-local/metadata address");
     }
+    // AWS IPv6 IMDS (`fd00:ec2::254`) inside fc00::/7 — always blocked.
+    if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+        return Some("cloud metadata address");
+    }
+    // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48) — always blocked.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) || segs[2] == 0x0001)
+    {
+        return Some("NAT64 address");
+    }
     // Unique Local Address fc00::/7
     if (segs[0] & 0xfe00) == 0xfc00 {
-        return Some("ULA private address");
+        return (!policy.allow_private_network).then_some("ULA private address");
     }
     if ip.is_multicast() {
         return Some("multicast address");
@@ -226,7 +252,8 @@ pub async fn resolve_and_validate(
     Ok((parsed, addrs))
 }
 
-/// Build a `reqwest::Client` pinned to `addrs` (eliminating DNS rebinding) with redirects disabled.
+/// Build a `reqwest::Client` pinned to `addrs` (eliminating DNS rebinding) with redirects
+/// and environment proxies disabled (`.no_proxy()`).
 pub fn build_pinned_client(
     host: &str,
     addrs: &[SocketAddr],
@@ -235,6 +262,7 @@ pub fn build_pinned_client(
     user_agent: Option<&str>,
 ) -> Result<reqwest::Client, String> {
     let mut cli = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .timeout(timeout)
@@ -341,6 +369,45 @@ mod tests {
         assert!(is_blocked_ip("127.0.0.1".parse().unwrap(), 9090, &speech_pol).is_none());
         assert!(is_blocked_ip("127.0.0.1".parse().unwrap(), 8700, &speech_pol).is_some());
         assert!(is_blocked_ip("169.254.169.254".parse().unwrap(), 80, &speech_pol).is_some());
+
+        // Summarizer policy allows RFC1918 / non-metadata CGNAT / non-metadata ULA while STILL
+        // refusing cloud metadata (`100.100.100.200`, `fd00:ec2::254`, `169.254.169.254`),
+        // NAT64 (`64:ff9b::/96`), IPv4-mapped metadata/unspecified, and protected loopback ports.
+        let summ_pol = NetPolicy {
+            allow_any_user_loopback: true,
+            allow_private_network: true,
+            blocked_loopback_ports: vec![8318, 8111],
+            max_redirects: 0,
+            ..Default::default()
+        };
+        for ok_ip in ["127.0.0.1", "::1", "10.0.0.5", "172.16.1.2", "192.168.1.20", "100.64.5.6", "fd12::42"] {
+            assert!(
+                is_blocked_ip(ok_ip.parse().unwrap(), 11434, &summ_pol).is_none(),
+                "expected {ok_ip} allowed under summarizer policy"
+            );
+        }
+        assert!(is_blocked_ip("127.0.0.1".parse().unwrap(), 8318, &summ_pol).is_some());
+        assert!(is_blocked_ip("::1".parse().unwrap(), 8111, &summ_pol).is_some());
+        for always_bad in [
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "0.0.0.0",
+            "::ffff:0.0.0.0",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+        ] {
+            assert!(
+                is_blocked_ip(always_bad.parse().unwrap(), 11434, &summ_pol).is_some(),
+                "expected {always_bad} blocked even with allow_private_network=true"
+            );
+        }
+        assert!(is_blocked_hostname("metadata.google.internal", 80, &summ_pol).is_some());
+        assert!(is_blocked_hostname("sub.metadata.google.internal", 80, &summ_pol).is_some());
     }
 
     #[tokio::test]

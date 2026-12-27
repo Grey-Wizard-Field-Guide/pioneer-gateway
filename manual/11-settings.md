@@ -5,10 +5,10 @@ already open in the tab, the same pane comes forward rather than a second one.
 
 The left navigation lists the sections in order:
 
-- **Primary:** **Agents**, **Folders**, **Permissions**, **Appearance**, **Message display**, **Chat**, **Privacy
-  mode**, **Dictation**, **Notifications**, **Keyboard**.
+- **Primary:** **Harnesses**, **Agents**, **Folders**, **Permissions**, **Appearance**, **Message display**, **Chat**,
+  **Privacy mode**, **Dictation**, **Notifications**, **Keyboard**.
 - **ADVANCED:** **Memory**, **Messaging** (shown once you have at least one mailbox or a custom mailbox folder
-  configured), **Remote access**.
+  configured), **Remote access**, **Prototypes**.
 - **Bottom:** **About**.
 
 **Search settings** at the top finds any setting by what it does, in every section, and says where it applies.
@@ -21,7 +21,7 @@ Settings restarts the Gateway or stops a chat. Three kinds of change are differe
   allowed addresses (**Remote access**) are never changed by an Editor message or web page without you. Every open
   Editor asks "Allow this change?". The change is made only when you click **Allow**. **Refuse** drops it, and an
   unanswered change expires after five minutes. *(Note: when **OS file protection** is off, which is the default in
-  0.1.0, an agent runs as your user account and can reach files you can; turn on **OS file protection** in
+  0.1.1, an agent runs as your user account and can reach files you can; turn on **OS file protection** in
   [Permissions](#permissions) if you want OS-level confinement.)*
 - **Changes that apply to new or restarted chats.** Turning **OS file protection** on, adding a folder exception, or
   changing hardware device access applies to chats started or restarted after the change. Restart open chats to cover
@@ -33,14 +33,14 @@ Settings restarts the Gateway or stops a chat. Three kinds of change are differe
 value wins in that folder and in the folders inside it, unless a folder closer in sets its own. A value a folder
 sets for itself has a blue mark; otherwise the row says "from app-wide".
 
-## Agents
+## Harnesses
 
-![Settings › Agents: built-in agents, status, switches, start modes and new chat defaults](https://pioneer-engine.com/manual/images/11-settings-agents.png)
+![Settings › Harnesses: built-in harnesses, status, login mode, enabled switches and Check harnesses](https://pioneer-engine.com/manual/images/11-settings-harnesses.png)
 
 Pioneer comes with four built-in agents (**Claude Code**, **Codex**, **Antigravity** and **OpenCode**) and also
 loads drop-in `.toml` agent manifests from `~/.pioneer/agents/`.
 
-Click **Check agents** at the top of the section to re-check which agents are installed, their versions and
+Click **Check harnesses** at the top of the section to re-check which agents are installed, their versions and
 their sign-in status.
 
 One card per agent:
@@ -114,7 +114,33 @@ how = "my-agent login"
 home_rw = [".config/my-agent"]
 ```
 
-Save the file, restart the Gateway, and open **Settings › Agents** (or click **Check agents**). The new agent appears alongside the four built-in agents and in **New chat**.
+Save the file, restart the Gateway, and open **Settings › Harnesses** (or click **Check harnesses**). The new agent appears alongside the four built-in agents and in **New chat**.
+
+## Agents (Agent Roster and Roll)
+
+![Settings › Agents: Roll briefing depth, Token Max ceiling, archive defaults and Open Agent Roster pane button](https://pioneer-engine.com/manual/images/11-settings-agents.png)
+
+**Settings › Agents** configures defaults for **Roll** (starting briefing depth: **Light**, **Balanced** or **Deep**;
+**Token Max** hard ceiling from 4,000 to 128,000 tokens; including unsummarized messages; and moving the old session to
+Archive after Roll). Click **Open Agent Roster pane** here, or open **Agent Roster** from the sidebar, an empty pane's
+chooser, or a pane's **⋯** menu (**Change to Agent Roster** / **Open Agent Roster to the right**).
+
+Each Registered Agent carries a name, role, core mission, standing rules, target harness and model, working folder,
+project, and optional mailbox (including merged alias mailboxes that forward into the active chat):
+
+- **+ New Agent** creates a registered agent directly in the Agent Roster pane.
+- **Convert to Agent…** (in any unregistered chat's **⋯** menu) turns an existing Pioneer chat into a Registered Agent
+  with optional per-field AI drafting for Role, Mission, and Standing Rules when a summarizer model is configured.
+- **Roll agents** (in a Registered Agent's chat **⋯** menu) or **Roll** (in the Agent Roster) starts a fresh session
+  for the same agent with a carried-over memory handoff while keeping its mailbox ownership continuous and archiving
+  the previous chat.
+- **Roll from Harness** (in the Agent Roster pane) browses read-only external conversations from Claude Code, Codex,
+  Antigravity, or OpenCode so you can roll one into a new Pioneer Registered Agent without modifying the external
+  harness's files.
+- **Retire / Restore** pauses mail delivery to a retired agent while keeping its address reserved until you restore or
+  delete it.
+
+For the full step-by-step walkthrough of building and rolling Persistent Agents, see [Getting started](getting-started.md).
 
 ## Folders
 
@@ -125,7 +151,7 @@ Save the file, restart the Gateway, and open **Settings › Agents** (or click *
 settings on the right:
 
 - **Header actions**: the folder's name, path and branch, plus **Open Git**, **New chat here** and **Remove**
-  (takes it off Everything's list; no conversation is touched).
+  (takes it off the sidebar list; no conversation is touched).
 - **DEFAULT MODE FOR NEW CHATS**: per-agent start mode overrides for this folder. Each row says whether it is set
   here, comes from a surrounding folder, or comes from app-wide.
 - **UNCOMMITTED CHANGES**: **Git tab warning** thresholds: how many minutes with uncommitted changes before the
@@ -147,7 +173,7 @@ Switch to the **Projects** tab on the left to see every project, its folders and
 
 Pioneer separates permissions into two layers:
 
-1. **OS file protection (optional, off by default in Pioneer 0.1.0).** Turn it on with the master **OS file
+1. **OS file protection (optional, off by default in Pioneer 0.1.1).** Turn it on with the master **OS file
    protection** toggle at the top, and toggle individual agents underneath. Turning OS file protection on, or adding a
    folder exception, applies to chats started or restarted after the change; restart open chats to cover them. When OS
    file protection is enabled, Linux **Landlock** filesystem rules confine each enabled agent to its project folder and
@@ -157,9 +183,8 @@ Pioneer separates permissions into two layers:
    such as Ubuntu 24.04 or Debian 13) enforce filesystem boundaries only. Protected secret directories (`~/.ssh`,
    `~/.aws`, `~/.gnupg`, `~/.config/{gh,gcloud,rclone,sops}`, `~/.pioneer/secrets`, and Pioneer data/state folders) are
    blocked automatically. Project services are confined automatically whenever a supported OS sandbox backend is
-   available on the machine. Note: 0.1.0 has no login yet (share only over a private network you trust, like Tailscale);
-   OS file protection guards against stray file writes outside your project, not hostile local processes. Unified login
-   and cross-component auth lands in 0.1.1.
+   available on the machine. Note: Pioneer has no login (share only over a private network you trust, like Tailscale);
+   OS file protection guards against stray file writes outside your project, not hostile local processes.
 2. **Approvals and policy.** Controls what an agent may run automatically, what asks you first, and what always
    requires manual approval.
 
@@ -201,9 +226,9 @@ Sections on this page:
 
 | Group | Setting | What it changes | Choices | Default |
 |---|---|---|---|---|
-| **TEXT SIZE** | Interface | Text size of menus, lists and headers | 10–22 px, in steps of 0.5 | 13 px |
-| **TEXT SIZE** | Chat text | Text size of replies, your messages and thinking | 10–22 px | 13 px |
-| **TEXT SIZE** | Code | Text size of code, tool output and the Code view | 10–22 px | 11.5 px |
+| **TEXT SIZE** | Interface | Text size of menus, lists and headers | 10 to 22 px, in steps of 0.5 | 13 px |
+| **TEXT SIZE** | Chat text | Text size of replies, your messages and thinking | 10 to 22 px | 13 px |
+| **TEXT SIZE** | Code | Text size of code, tool output and the Code view | 10 to 22 px | 11.5 px |
 | **LAYOUT** | Density | How much space rows take | Comfortable, Compact | Comfortable |
 | **LAYOUT** | Reply width (characters) | How wide prose in a reply runs; code, tables, diffs and output use the pane's width | 80, 100, 120, Pane | 120 |
 | **LAYOUT** | Panel Top Session Title | Places each chat pane's title on its own line at the top of its header above the controls | on, off | on |
@@ -247,8 +272,8 @@ About **Shut down idle chats**:
 - Sub-agents stop with their chat. While a sub-agent works, its chat is not idle.
 - Any activity starts the idle clock again: your message, the agent's output, mail delivered.
 
-*(Note: Codex's **Pages outside the chat's folder** setting lives under **Settings › Agents › Codex › Details**;
-see [Agents](#agents).)*
+*(Note: Codex's **Pages outside the chat's folder** setting lives under **Settings › Harnesses › Codex › Details**;
+see [Harnesses](#harnesses).)*
 
 ## Privacy mode
 
@@ -346,9 +371,9 @@ lists them all along with context-specific keys.
 ## Memory
 
 *(Under **ADVANCED**.)* Shows whether the Gateway captures conversations, which store it sends to, how many
-conversations are synced, **ACTIVE AGENTS**, **ACTIONS** (**Run memory now** and **Run cleanup now**), and
-collapsible **Technical details** (where the **Capture** switch lives). Every line is explained in
-[The memory](10-memory.md#settings--memory).
+conversations are synced, **STORAGE HEALTH**, **BACKUP & RESTORE**, **ACTIVE AGENTS**, **ACTIONS** (**Run memory now**
+and **Run cleanup now**), and collapsible **Technical details** (where the **Capture** switch lives). Every line is
+explained in [The memory](10-memory.md#settings--memory).
 
 ## Messaging
 
@@ -394,11 +419,14 @@ By default the Gateway listens on `127.0.0.1` only. You have two clean ways to o
 2. **Direct network access (`gateway.reachable = true`):** Open `http://<host>:8700/` (or `https://…` behind Tailscale
    HTTPS or a reverse proxy whose `host:port` is listed in **ALLOWED ADDRESSES**).
 
-> **Security warning for Pioneer 0.1.0:** 0.1.0 has no login: anyone on a network that can reach this port can run
+> **Security warning:** Pioneer has no login: anyone on a network that can reach this port can run
 > agents and commands as your user. Turn **Other devices** (`gateway.reachable = true`) on only on a private network
-> you trust, such as your personal Tailscale tailnet, or use an SSH tunnel (`ssh -L ...`). Unified login and
-> cross-component auth lands in 0.1.1. Plain HTTP over a LAN sends chats in clear text; prefer an SSH tunnel or
-> Tailscale HTTPS.
+> you trust, such as your personal Tailscale tailnet, or use an SSH tunnel (`ssh -L ...`). Plain HTTP over a LAN sends
+> chats in clear text; prefer an SSH tunnel or Tailscale HTTPS.
+
+## Prototypes
+
+*(Under **ADVANCED**.)* Holds opt-in experimental features (all off by default).
 
 ## About
 

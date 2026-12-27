@@ -353,15 +353,27 @@ mod tests {
             "global-approval-tray",
             "topbar-two-strip",
             "appearance-color-palettes",
+            "roll-agent-preview",
+            "memory-backup-ui",
+            "project-first-workspaces",
         ];
         const CHANGES_SINCE: &[&str] = &["attach-while-steering", "agent-opencode"];
         for f in CHANGES_SINCE {
             assert!(!wire::devflags::known(f) && wire::devflags::known_with(f, &own) && crate::agent::dev_flags([*f]).on(f), "{f}");
         }
         assert_eq!(own, ["attach-while-steering", "agent-opencode"]);
-        let known_names: Vec<&str> = wire::devflags::KNOWN.iter().map(|(k, _)| *k).collect();
-        assert_eq!(known_names.len(), ACTIVE_SHARED.len(), "{known_names:?}");
+        let graduated_names: Vec<&str> = wire::devflags::KNOWN
+            .iter()
+            .filter(|s| s.tier == wire::devflags::FlagTier::Graduated)
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(graduated_names.len(), ACTIVE_SHARED.len(), "{graduated_names:?}");
         assert!(ACTIVE_SHARED.iter().all(|f| wire::devflags::known(f)), "{ACTIVE_SHARED:?}");
+        // Prototype flags never overlap with graduated defaults or agent manifest flags.
+        for s in wire::devflags::KNOWN.iter().filter(|s| s.tier == wire::devflags::FlagTier::Prototype) {
+            assert!(!wire::devflags::DEFAULT_ON.contains(&s.name), "prototype {} must not be in DEFAULT_ON", s.name);
+            assert!(!own.contains(&s.name), "prototype {} must not duplicate agent manifest flags", s.name);
+        }
         // Our harness pins nothing: it has no `own` slot, so it is never asked.
         assert!(crate::agent::by_id("harness/builder").unwrap().pin().is_err());
     }

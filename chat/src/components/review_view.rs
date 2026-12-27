@@ -15,7 +15,7 @@ pub fn ReviewView(
     title: String,
     folder_name: String,
     on_intent: EventHandler<ChatIntent>,
-    /// Who changed what (turn 33): each edit card's path and its sub-agent, or `None` for the
+    /// Who changed what: each edit card's path and its sub-agent, or `None` for the
     /// supervisor, whose icon `agent` is.
     #[props(default)] changes: Vec<(String, Option<(String, &'static str)>)>,
     #[props(default)] agent: Option<(wire::AgentKind, String)>,
@@ -68,7 +68,7 @@ pub fn ReviewView(
     rsx! {
         div { class: "fixed inset-0 bg-bg/70 grid place-items-center z-30",
             onclick: move |_| on_intent.call(ChatIntent::CloseReview),
-            div { "data-dialog": "review", class: "review-view w-[1200px] max-w-[96vw] h-[82vh] flex flex-col rounded-xl border border-line2 bg-bg overflow-hidden outline-none",
+            div { "data-dialog": "review", "data-display-unscaled": "yes", class: "review-view w-[1200px] max-w-[96vw] h-[82vh] flex flex-col rounded-xl border border-line2 bg-bg overflow-hidden outline-none",
                 tabindex: "0",
                 onmounted: move |e| async move { let _ = e.set_focus(true).await; },
                 onclick: move |e| e.stop_propagation(),

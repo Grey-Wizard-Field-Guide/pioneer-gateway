@@ -83,7 +83,7 @@ every folder. **Settings › Permissions** lists every kept answer and lets you 
 
 ## OS file protection
 
-**OS file protection** is **optional and off by default in Pioneer 0.1.0**. Turn it on in **Settings › Permissions**
+**OS file protection** is **optional and off by default in Pioneer 0.1.1**. Turn it on in **Settings › Permissions**
 (where you can toggle it globally and per agent). Turning OS file protection on, or adding a folder exception, applies
 to chats started or restarted after the change; restart open chats to cover them. When OS file protection is off,
 shell commands inside your project default to your agent's normal approval prompts (or your saved Application Grants /
@@ -91,9 +91,9 @@ shell commands inside your project default to your agent's normal approval promp
 
 When OS file protection is enabled, Pioneer runs each enabled agent inside a Linux kernel **Landlock** file boundary
 that limits the agent to its own project folder (or linked `.git` metadata) plus any folder exceptions you explicitly
-approve, and workspace commands inside that confined project can run automatically. 0.1.0 has no login yet: any program
+approve, and workspace commands inside that confined project can run automatically. Pioneer has no login: any program
 running on this computer can open the Editor and approve requests. OS file protection guards against stray file access
-outside your project, not a hostile agent attacking local ports (unified login lands in 0.1.1).
+outside your project, not a hostile agent attacking local ports.
 
 - **Protected secret folders** (such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/{gh,gcloud,rclone,sops}`, and
   Pioneer's own secrets and data directories) are automatically blocked by the OS boundary and cannot be added as
@@ -142,7 +142,7 @@ approve it.
 
 ### The mode a new chat starts in
 
-Choose the mode each agent's new chats start in, for every folder in **Settings › Agents**, or for one folder in
+Choose the mode each agent's new chats start in, for every folder in **Settings › Harnesses**, or for one folder in
 **Settings › Folders** (the folder's choice wins). **Folder settings** (`Alt F`) in the folder menu takes you there.
 See [Settings](11-settings.md#folders).
 

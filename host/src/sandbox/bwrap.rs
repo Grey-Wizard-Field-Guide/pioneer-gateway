@@ -45,12 +45,22 @@ pub fn wrap_command(
             "/run/systemd/resolve".to_owned(),
         ]);
     }
+    let is_excluded_compiler_cache = |p: &Path| -> bool {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if name != "sccache" && name != "ccache" {
+            return false;
+        }
+        p.parent().and_then(|par| par.file_name()).and_then(|n| n.to_str()) == Some(".cache")
+    };
     if !profile.rules.is_empty() {
         for r in &profile.rules {
             if r.path == Path::new("/dev")
                 || r.path == Path::new("/proc")
                 || r.path == Path::new("/run")
                 || r.path == Path::new("/run/systemd/resolve")
+                || is_excluded_compiler_cache(&r.path)
             {
                 continue;
             }
@@ -81,6 +91,9 @@ pub fn wrap_command(
             out.extend(["--ro-bind".to_owned(), s.clone(), s]);
         }
         for p in &profile.read_write_paths {
+            if is_excluded_compiler_cache(p) {
+                continue;
+            }
             if p.starts_with("/dev/") {
                 if super::model::is_safe_hardware_dev_path(p) && p.exists() {
                     let s = p.display().to_string();

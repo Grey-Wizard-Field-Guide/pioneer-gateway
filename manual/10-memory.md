@@ -29,8 +29,7 @@ anything left over, queueing up to three catch-up narrations by default (`store.
 may be billed; separate nightly indexing work can also use your embedder for additional conversations. You can also run
 a memory pass or cleanup immediately at any time from **Settings › Memory** using **Run memory now** or **Run cleanup
 now**.
-In 0.1.0 the automatic schedule is changed only through the memory's own settings call; a menu screen is
-planned.
+The automatic schedule is configured through the memory service's settings.
 
 ### When capture is on
 
@@ -48,7 +47,7 @@ details**.
 
 ## Settings › Memory
 
-![Settings › Memory: status, store, synced count, active agents, actions and technical details](https://pioneer-engine.com/manual/images/11-settings-memory.png)
+![Settings › Memory: active agents, actions and technical details](https://pioneer-engine.com/manual/images/11-settings-memory.png)
 
 The top summary card shows where memory stands at a glance:
 
@@ -78,7 +77,65 @@ Below the summary card:
   - **Store check**: how many local conversations are caught up to their end in the store, listing up to eight that are still behind.
   - **Per-agent routes**: one row per agent showing how its conversations are sent and the label they are filed under.
 
-The **Capture** switch and **ACTIONS** buttons are the only controls here. Everything else is a report.
+The **Capture** switch, **ACTIONS** buttons, and the **Backup & Restore** controls below are the controls here. Everything else is a report.
+
+## Back up and restore your memory
+
+A backup is a complete copy of your memory: your saved chats, their summaries and their files. Keep it on another drive if you can, so that a broken disk does not take both copies.
+
+A backup is **not encrypted**, so anyone who can open the folder can read your chats. It leaves out Pioneer's own keys, but holds every saved chat and attachment in full. Restore only backups you made yourself.
+
+### Back up
+
+In the Editor, open **Settings › Memory**, choose a backup folder and press **Back up now**. To back up once a day, set the schedule to **Daily**. The schedule is off until you turn it on. Pioneer keeps 7 daily and 4 weekly backups unless you change that. **Storage health** in the same section shows table count, on-disk versus live size, free disk space and any storage warnings.
+
+![Settings › Memory: Storage health and Local Memory backups with destination folder, daily schedule, retention and verified snapshots](https://pioneer-engine.com/manual/images/10-memory-backup.png)
+
+Or use a terminal on the computer that runs your memory:
+
+```sh
+pioneer backup --new /path/to/folder   # the first time: sets up the folder, then backs up
+pioneer backup /path/to/folder         # after that
+pioneer backup                         # uses the folder chosen in Settings
+```
+
+`--new` is needed once for each folder. Without it, Pioneer refuses a folder it has not set up, so an unplugged drive is never mistaken for an empty one.
+
+You can keep working while a backup runs. When it is done, Pioneer prints the command that restores it.
+
+### Check a backup
+
+```sh
+pioneer verify /path/to/folder/<backup>
+pioneer verify /path/to/folder/<backup> --deep
+```
+
+This checks the backup's files against its own checksums and changes nothing. `--deep` is slower and checks more.
+
+### Restore a backup
+
+```sh
+pioneer restore /path/to/folder/<backup>
+```
+
+The Editor can copy this command for you: press **Restore…** beside a backup. The restore itself runs only in a terminal.
+
+Pioneer asks you to type `yes`, then:
+
+1. checks the backup and the free space while your memory still runs;
+2. stops the memory and loads the backup into new storage beside it;
+3. checks what it loaded, changes over to it and starts the memory again.
+
+Your memory is unavailable during steps 2 and 3. If anything fails, or if you press Ctrl+C, Pioneer puts your memory back as it was.
+
+**Good to know:**
+
+- The memory you had before stays on the computer and still takes up space. Pioneer prints where it is.
+- A restore needs free space beside your current memory. Pioneer tells you how much if there is not enough.
+- The backup's model services and backup folder may not be taken over. If Pioneer says so, choose them again in Settings.
+- Chats saved after the backup was made are not in the restored memory. They are in the memory you had before.
+- Do not change a port or stop Pioneer's services by hand while a restore runs.
+- Only one backup or restore runs at a time. Install, Update and Remove wait for it.
 
 ## Local models (Pioneer Model Manager)
 

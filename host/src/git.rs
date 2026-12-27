@@ -1,4 +1,4 @@
-//! The Git and Code widgets' side of the host (turn 35): `git` run read-only in a folder, the
+//! The Git and Code widgets' side of the host: `git` run read-only in a folder, the
 //! folder's files, and reading and saving a file inside it.
 //!
 //! Every folder must be a directory under the home folder, and every path must resolve inside its
@@ -30,7 +30,7 @@ pub fn folder_ok(folder: &str, known: &[String]) -> Result<PathBuf, String> {
 }
 
 /// A path in the folder (it may not exist yet: then its folder must). It may leave the folder only
-/// through a link, under the rules in `links` (turn 44): no `..`, under home, nothing hidden, loops end.
+/// through a link, under the rules in `links`: no `..`, under home, nothing hidden, loops end.
 pub fn inside(folder: &Path, rel: &str) -> Result<PathBuf, String> {
     inside_with(folder, rel, &crate::links::Roots::current())
 }

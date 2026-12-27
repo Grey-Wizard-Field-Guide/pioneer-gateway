@@ -1,12 +1,12 @@
 //! Images open over the chat: a click on a picture in a chat (a tool's or a
 //! generated picture, an image sent with a message or waiting in the tray, a file link to a picture) opens
 //! a viewer laid over that chat's own pane, covering its thread and message box only. No pane opens,
-//! splits or resizes. The viewer is Code's picture view (turn 67, `widgets::ImageView`): the wheel zooms
+//! splits or resizes. The viewer is Code's picture view (`widgets::ImageView`): the wheel zooms
 //! toward the pointer, a drag pans, a double-click fits; ← → step through the chat's pictures in the
 //! chat's order. Esc, Close, or a click outside the picture closes it, the chat as it was. Open in Code
 //! does what a click did before: the picture in Code beside the chat.
 //!
-//! Framed over the chat ("you don't realize it's over the chat"): the chat stays
+//! Framed over the chat so the overlay context remains visually clear: the chat stays
 //! in view behind the viewer, dimmed, as a frame around it; the picture or video sits in a rounded panel
 //! with a margin inside the pane; the panel's bar says where you are ("Viewing a picture from <the chat> ·
 //! Esc back to the chat") with Back to chat. A click on the dimmed chat closes it too.
@@ -139,7 +139,7 @@ pub fn PictureOverlay(pane: String, pic: Pic, log: SessionLog, folder: String) -
     }
 }
 
-/// The frame a viewer sits in over a chat pane (turn 97), the picture's and the video's alike: the chat
+/// The frame a viewer sits in over a chat pane, the picture's and the video's alike: the chat
 /// dimmed behind it and seen around the panel (a click there closes it); the panel with a margin inside the
 /// pane, rounded and bordered.
 #[component]
@@ -159,7 +159,7 @@ pub fn ViewerFrame(class: String, dialog: String, url: String, on_close: EventHa
     }
 }
 
-/// The panel's bar (turn 97): where you are ("Viewing a picture from <the chat> · Esc back to the chat"),
+/// The panel's bar: where you are ("Viewing a picture from <the chat> · Esc back to the chat"),
 /// the shown item's details under it (`children`), Back to chat, Open in Code and Close.
 #[component]
 pub fn ViewerBar(

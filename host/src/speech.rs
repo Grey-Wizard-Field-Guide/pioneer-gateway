@@ -18,10 +18,116 @@ use std::{
     sync::Mutex,
 };
 
-use parakeet_rs::{ParakeetTDT, Transcriber};
+use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use wire::{DictationInfo, SpeechTo};
 
 pub const SAMPLE_RATE: u32 = 16_000;
+
+/// RMS energy floor below which a clip (also below [`SILENCE_PEAK_FLOOR`]) is treated as silent
+/// and skipped without invoking local speech inference.
+pub const SILENCE_RMS_FLOOR: f32 = 0.002;
+
+/// Peak amplitude floor paired with [`SILENCE_RMS_FLOOR`] so short quiet speech bursts still pass
+/// while dead silence or electrical noise floor never triggers hallucinated text.
+pub const SILENCE_PEAK_FLOOR: f32 = 0.015;
+
+/// Minimum contiguous run of exact `0.0` samples treated as an audio buffer underrun dropout
+/// (8 ms @ 16 kHz = one WebAudio render quantum).
+pub const ZERO_DROPOUT_MIN_RUN: usize = 128;
+
+/// Signal energy and buffer-underrun diagnostics for a 16 kHz mono capture buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioDiagnostics {
+    pub samples: usize,
+    pub rms: f32,
+    pub peak: f32,
+    pub zero_dropout_runs: usize,
+    pub longest_zero_run: usize,
+    pub total_zero_run_samples: usize,
+}
+
+impl AudioDiagnostics {
+    /// True when the clip is empty or sits below both the RMS and peak noise floors.
+    pub fn is_silent(&self) -> bool {
+        self.samples == 0 || (self.rms < SILENCE_RMS_FLOOR && self.peak < SILENCE_PEAK_FLOOR)
+    }
+}
+
+/// Measure clip RMS, peak amplitude, and contiguous exact-zero dropout runs in a single pass.
+pub fn analyze_audio(samples: &[f32]) -> AudioDiagnostics {
+    if samples.is_empty() {
+        return AudioDiagnostics {
+            samples: 0,
+            rms: 0.0,
+            peak: 0.0,
+            zero_dropout_runs: 0,
+            longest_zero_run: 0,
+            total_zero_run_samples: 0,
+        };
+    }
+    let mut sum_sq: f64 = 0.0;
+    let mut peak: f32 = 0.0;
+    let mut cur_zero_run: usize = 0;
+    let mut zero_dropout_runs: usize = 0;
+    let mut longest_zero_run: usize = 0;
+    let mut total_zero_run_samples: usize = 0;
+
+    for &s in samples {
+        if s.is_finite() {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += (s as f64) * (s as f64);
+        }
+        if s == 0.0 {
+            cur_zero_run += 1;
+        } else {
+            if cur_zero_run >= ZERO_DROPOUT_MIN_RUN {
+                zero_dropout_runs += 1;
+                total_zero_run_samples += cur_zero_run;
+                if cur_zero_run > longest_zero_run {
+                    longest_zero_run = cur_zero_run;
+                }
+            }
+            cur_zero_run = 0;
+        }
+    }
+    if cur_zero_run >= ZERO_DROPOUT_MIN_RUN {
+        zero_dropout_runs += 1;
+        total_zero_run_samples += cur_zero_run;
+        if cur_zero_run > longest_zero_run {
+            longest_zero_run = cur_zero_run;
+        }
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    AudioDiagnostics {
+        samples: samples.len(),
+        rms,
+        peak,
+        zero_dropout_runs,
+        longest_zero_run,
+        total_zero_run_samples,
+    }
+}
+
+/// Bounded ONNX Runtime intra-op thread count (`2..=4`) so local dictation never saturates every
+/// CPU core while builds or other workloads are running.
+pub fn onnx_intra_threads(available_cpus: usize) -> usize {
+    (available_cpus / 4).clamp(2, 4)
+}
+
+fn local_execution_config() -> ExecutionConfig {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    ExecutionConfig::new()
+        .with_intra_threads(onnx_intra_threads(cpus))
+        .with_inter_threads(1)
+}
+
+/// Whether the local speech model lock is currently held by an in-flight load or transcription.
+pub fn is_busy() -> bool {
+    matches!(LOCAL.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
 
 /// Default idle duration before a loaded local speech model is unloaded from RAM (30 minutes).
 /// Set `0` (via `PIONEER_CHAT_SPEECH_IDLE_SECS=0` or `[dictation].idle_secs = 0`) to keep loaded.
@@ -251,7 +357,8 @@ pub fn live(to: &SpeechTo) -> bool {
     matches!(to, SpeechTo::Local { .. })
 }
 
-/// The words in 16 kHz mono audio, from the chosen place.
+/// The words in 16 kHz mono audio, from the chosen place. Always waits for the local model lock
+/// so final stop transcriptions are never skipped.
 pub async fn transcribe(to: &SpeechTo, samples: Vec<f32>) -> Result<String, String> {
     if matches!(to, SpeechTo::Nothing) {
         return Err("no dictation model chosen: choose one in Settings › Dictation".into());
@@ -263,14 +370,77 @@ pub async fn transcribe(to: &SpeechTo, samples: Vec<f32>) -> Result<String, Stri
         SpeechTo::Nothing => unreachable!(),
         SpeechTo::Local { folder } => {
             let folder = PathBuf::from(folder);
-            tokio::task::spawn_blocking(move || local(&folder, samples)).await.map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || local(&folder, samples, false))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Option::unwrap_or_default)
         }
         SpeechTo::Service { url, model, key_env } => service(url, model, key_env, &samples).await,
     }
 }
 
-fn local(folder: &Path, samples: Vec<f32>) -> Result<String, String> {
-    let mut guard = LOCAL.lock().map_err(|_| "speech model lock poisoned".to_string())?;
+/// Non-blocking live preview transcription: returns `Ok(None)` immediately without queueing if the
+/// local model is already busy transcribing or loading.
+pub async fn transcribe_live(to: &SpeechTo, samples: Vec<f32>) -> Result<Option<String>, String> {
+    if matches!(to, SpeechTo::Nothing) {
+        return Err("no dictation model chosen: choose one in Settings › Dictation".into());
+    }
+    if samples.len() < SAMPLE_RATE as usize / 4 {
+        return Ok(Some(String::new()));
+    }
+    match to {
+        SpeechTo::Nothing => unreachable!(),
+        SpeechTo::Local { folder } => {
+            if is_busy() {
+                return Ok(None);
+            }
+            let folder = PathBuf::from(folder);
+            tokio::task::spawn_blocking(move || local(&folder, samples, true))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        SpeechTo::Service { url, model, key_env } => service(url, model, key_env, &samples).await.map(Some),
+    }
+}
+
+fn local(folder: &Path, samples: Vec<f32>, skip_if_busy: bool) -> Result<Option<String>, String> {
+    let stats = analyze_audio(&samples);
+    if !stats.is_silent() && stats.zero_dropout_runs > 0 {
+        eprintln!(
+            "speech: audio buffer had {} zero-run dropout(s) (longest {} samples, {} total zero-run samples across {} samples, rms={:.4}, peak={:.4})",
+            stats.zero_dropout_runs,
+            stats.longest_zero_run,
+            stats.total_zero_run_samples,
+            stats.samples,
+            stats.rms,
+            stats.peak,
+        );
+    }
+
+    let mut guard = if skip_if_busy {
+        match LOCAL.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err("speech model lock poisoned".to_string()),
+        }
+    } else {
+        LOCAL.lock().map_err(|_| "speech model lock poisoned".to_string())?
+    };
+
+    if stats.is_silent() {
+        // Still validate an unloaded/changed folder so misconfigured folders surface their error,
+        // while avoiding model loading or Parakeet inference on dead silence.
+        if guard.as_ref().is_none_or(|(f, _)| f != folder) {
+            let lacks = folder_lacks(folder);
+            if !lacks.is_empty() {
+                return Err(format!("{} is not a model folder: no {}", folder.display(), lacks.join(", no ")));
+            }
+        } else if let Some((_, Err(e))) = guard.as_ref() {
+            return Err(e.clone());
+        }
+        return Ok(Some(String::new()));
+    }
+
     if guard.as_ref().is_none_or(|(f, _)| f != folder) {
         // Release any previous model before loading a different folder so peak RAM does not double.
         if guard.take().is_some() {
@@ -279,7 +449,8 @@ fn local(folder: &Path, samples: Vec<f32>) -> Result<String, String> {
         let lacks = folder_lacks(folder);
         let started = std::time::Instant::now();
         let m = if lacks.is_empty() {
-            ParakeetTDT::from_pretrained(folder, None).map_err(|e| format!("loading the model in {}: {e}", folder.display()))
+            ParakeetTDT::from_pretrained(folder, Some(local_execution_config()))
+                .map_err(|e| format!("loading the model in {}: {e}", folder.display()))
         } else {
             Err(format!("{} is not a model folder: no {}", folder.display(), lacks.join(", no ")))
         };
@@ -294,7 +465,7 @@ fn local(folder: &Path, samples: Vec<f32>) -> Result<String, String> {
     let out = match guard.as_mut().map(|(_, m)| m) {
         Some(Ok(m)) => m
             .transcribe_samples(samples, SAMPLE_RATE, 1, None)
-            .map(|r| r.text.trim().to_owned())
+            .map(|r| Some(r.text.trim().to_owned()))
             .map_err(|e| e.to_string()),
         Some(Err(e)) => Err(e.clone()),
         None => Err("no model".into()),
@@ -340,6 +511,7 @@ async fn service(url: &str, model: &str, key_env: &str, samples: &[f32]) -> Resu
     let policy = crate::net_guard::NetPolicy {
         allow_loopback_ports: Vec::new(),
         allow_any_user_loopback: true,
+        allow_private_network: false,
         blocked_loopback_ports: speech_blocked_infra_ports(),
         max_redirects: 0,
     };
@@ -521,6 +693,92 @@ mod tests {
         assert!(LOCAL.lock().unwrap().is_none());
         assert!(LAST_USE.lock().unwrap().is_none());
         assert!(!let_go_if_idle(5), "second call when already empty is a no-op");
+    }
+
+    #[test]
+    fn onnx_thread_cap_is_bounded_between_two_and_four() {
+        assert_eq!(onnx_intra_threads(1), 2);
+        assert_eq!(onnx_intra_threads(4), 2);
+        assert_eq!(onnx_intra_threads(8), 2);
+        assert_eq!(onnx_intra_threads(12), 3);
+        assert_eq!(onnx_intra_threads(16), 4);
+        assert_eq!(onnx_intra_threads(64), 4);
+        let cfg = local_execution_config();
+        assert!((2..=4).contains(&cfg.intra_threads));
+        assert_eq!(cfg.inter_threads, 1);
+    }
+
+    #[test]
+    fn audio_diagnostics_gates_silence_passes_quiet_speech_and_counts_zero_dropouts() {
+        // Empty and dead digital silence are gated.
+        assert!(analyze_audio(&[]).is_silent());
+        let zeros = vec![0.0f32; SAMPLE_RATE as usize];
+        let z_stats = analyze_audio(&zeros);
+        assert!(z_stats.is_silent());
+        assert_eq!(z_stats.zero_dropout_runs, 1);
+        assert_eq!(z_stats.longest_zero_run, SAMPLE_RATE as usize);
+
+        // Low electrical noise floor (-60 dBFS) is gated.
+        let floor: Vec<f32> = (0..SAMPLE_RATE as usize)
+            .map(|i| if i % 2 == 0 { 0.0008 } else { -0.0008 })
+            .collect();
+        let f_stats = analyze_audio(&floor);
+        assert!(f_stats.is_silent(), "electrical floor should be silent: {f_stats:?}");
+        assert_eq!(f_stats.zero_dropout_runs, 0);
+
+        // Quiet human speech passes (above RMS and peak floors).
+        let quiet_speech: Vec<f32> = (0..SAMPLE_RATE as usize)
+            .map(|i| 0.02 * ((i as f32) * 0.1).sin())
+            .collect();
+        let q_stats = analyze_audio(&quiet_speech);
+        assert!(!q_stats.is_silent(), "quiet speech must pass: {q_stats:?}");
+        assert_eq!(q_stats.zero_dropout_runs, 0);
+
+        // Short quiet word inside a mostly silent clip still passes via peak energy.
+        let mut sparse = vec![0.0001f32; SAMPLE_RATE as usize * 3];
+        for s in &mut sparse[1000..1200] {
+            *s = 0.025;
+        }
+        let sp_stats = analyze_audio(&sparse);
+        assert!(!sp_stats.is_silent(), "short quiet speech burst must pass: {sp_stats:?}");
+
+        // Exact-zero dropout runs >= 128 samples are counted (including a trailing run), while
+        // short normal zero crossings (< 128) are ignored.
+        let mut with_dropouts = vec![0.05f32; 2000];
+        with_dropouts[100..150].fill(0.0); // 50 zeros: below threshold
+        with_dropouts[300..428].fill(0.0); // 128 zeros: run 1
+        with_dropouts[800..1056].fill(0.0); // 256 zeros: run 2
+        with_dropouts[1850..2000].fill(0.0); // 150 trailing zeros: run 3
+        let d_stats = analyze_audio(&with_dropouts);
+        assert!(!d_stats.is_silent());
+        assert_eq!(d_stats.zero_dropout_runs, 3);
+        assert_eq!(d_stats.longest_zero_run, 256);
+        assert_eq!(d_stats.total_zero_run_samples, 128 + 256 + 150);
+    }
+
+    #[tokio::test]
+    async fn silent_clip_returns_empty_without_loading_valid_local_model_folder() {
+        let dir = std::env::temp_dir().join(format!("speech-silent-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Placeholder files pass folder_lacks() but would fail ONNX load if Parakeet were invoked.
+        for f in ["encoder-model.onnx", "decoder_joint-model.onnx", "vocab.txt"] {
+            std::fs::write(dir.join(f), "not-an-onnx-binary").unwrap();
+        }
+        let to = SpeechTo::Local { folder: dir.display().to_string() };
+        let words = transcribe(&to, vec![0.0005; SAMPLE_RATE as usize]).await.unwrap();
+        assert_eq!(words, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transcribe_live_skips_when_local_model_is_busy() {
+        let to = SpeechTo::Local { folder: "/tmp/nonexistent-live-busy-test".into() };
+        let _held = LOCAL.lock().unwrap();
+        assert!(is_busy());
+        let res = transcribe_live(&to, vec![0.1; SAMPLE_RATE as usize]).await.unwrap();
+        assert_eq!(res, None, "live tick must skip instead of blocking when LOCAL is held");
+        drop(_held);
     }
 
     #[test]

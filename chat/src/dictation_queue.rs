@@ -22,15 +22,41 @@ pub enum JobState {
     Failed(String),
 }
 
+/// Captured composer text and UTF-8 byte selection span `[start..end]` when dictation begins.
+/// When no text was highlighted, `start == end` (caret insertion).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictationAnchor {
+    pub orig: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl DictationAnchor {
+    pub fn caret(orig: String, pos: usize) -> Self {
+        let pos = clamp_char_boundary(&orig, pos);
+        Self { orig, start: pos, end: pos }
+    }
+
+    pub fn range(orig: String, start: usize, end: usize) -> Self {
+        let s = clamp_char_boundary(&orig, start);
+        let e = clamp_char_boundary(&orig, end).max(s);
+        Self { orig, start: s, end: e }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.start < self.end
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictationJob {
     pub id: u32,
     pub session_id: SessionId,
     pub pane_id: Option<String>,
     pub state: JobState,
-    /// Snapshot `(orig_draft, anchor_pos)` captured at `StartDictation` when no prior clip is
-    /// still queued for this session. Cleared if another clip starts or the prompt is sent.
-    pub base: Option<(String, usize)>,
+    /// Snapshot captured at `StartDictation` when no prior clip is still queued for this session.
+    /// Cleared if another clip starts or the prompt is sent.
+    pub base: Option<DictationAnchor>,
     /// True while this job is the live-preview driver in its composer.
     pub live_active: bool,
     /// True if live interim text was written into the composer draft for this job.
@@ -42,21 +68,23 @@ pub enum DrainEvent {
     Commit {
         id: u32,
         text: String,
-        base: Option<(String, usize)>,
+        base: Option<DictationAnchor>,
         interim_applied: bool,
     },
     Failed {
         id: u32,
         error: String,
+        base: Option<DictationAnchor>,
+        interim_applied: bool,
     },
 }
 
 /// Outcome of `start_job`: if an earlier clip in the same session had written unfinished live
-/// interim text into the draft, returns its `(orig_draft, anchor_pos)` so the caller can restore
-/// clean base text and caret position before recording the next clip.
+/// interim text into the draft, returns its captured anchor so the caller can restore clean base
+/// text and selection/caret position before recording the next clip.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartOutcome {
-    pub revert_draft_to: Option<(String, usize)>,
+    pub revert_draft_to: Option<DictationAnchor>,
 }
 
 /// Outcome of `on_host_frame`.
@@ -89,15 +117,15 @@ impl DictationQueues {
         id: u32,
         session_id: SessionId,
         pane_id: Option<String>,
-        base: Option<(String, usize)>,
+        base: Option<DictationAnchor>,
     ) -> StartOutcome {
         let mut outcome = StartOutcome::default();
         let q = self.queues.entry(session_id.clone()).or_default();
         let has_prior = !q.is_empty();
         for prev in q.iter_mut() {
             if prev.interim_applied {
-                if let Some((orig, pos)) = prev.base.take() {
-                    outcome.revert_draft_to = Some((orig, pos));
+                if let Some(anc) = prev.base.take() {
+                    outcome.revert_draft_to = Some(anc);
                 }
                 prev.interim_applied = false;
             } else {
@@ -217,7 +245,12 @@ impl DictationQueues {
                                 });
                             }
                             JobState::Failed(error) => {
-                                out.push(DrainEvent::Failed { id: job.id, error });
+                                out.push(DrainEvent::Failed {
+                                    id: job.id,
+                                    error,
+                                    base: job.base,
+                                    interim_applied: job.interim_applied,
+                                });
                             }
                             _ => unreachable!(),
                         }
@@ -305,59 +338,116 @@ pub fn clamp_char_boundary(s: &str, byte_offset: usize) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpliceResult {
     pub text: String,
-    /// UTF-8 byte offset right at the end of the newly inserted dictation text (always a valid
-    /// char boundary `<= text.len()`).
+    /// UTF-8 byte offset for selection start (equal to `selection_end` for a collapsed caret;
+    /// when an empty/silent transcript restores a highlighted selection, `caret_byte..selection_end`
+    /// preserves the original highlight).
     pub caret_byte: usize,
-    /// `true` when text was spliced at the clip's captured `(orig, pos)` anchor; `false` when
-    /// appended to `current` (e.g., sequential queued clips or user typed while transcribing).
+    /// UTF-8 byte offset for selection end (`>= caret_byte`, valid char boundary `<= text.len()`).
+    pub selection_end: usize,
+    /// `true` when text was spliced at the clip's captured anchor; `false` when appended to
+    /// `current` (e.g., sequential queued clips or user typed while transcribing).
     pub spliced_at_anchor: bool,
 }
 
-/// Splice committed dictation text at `base = Some((orig, pos))` when the draft still matches
-/// `orig` (or holds live interim preview for this clip), otherwise append cleanly to `current`
-/// with a single space separator so manual typing while transcribing is never clobbered.
-/// Returns the resulting text alongside the exact UTF-8 byte caret offset after the inserted text.
+/// Splice `text` into `orig` replacing UTF-8 byte range `[start..end]`, returning
+/// `(resulting_text, caret_byte)` where `caret_byte` sits immediately after the inserted text.
+///
+/// - When `text.trim().is_empty()`, returns `(orig.to_owned(), end)` so cancel/silence never
+///   deletes highlighted text.
+/// - When `start == end` (caret insertion), adds single-space separators against adjacent
+///   non-whitespace characters so spoken words never fuse into neighboring words.
+/// - When `start < end` (highlighted selection overwrite), replaces `[start..end]` directly
+///   without adding stray spaces before punctuation (e.g. `"Hello world!"` -> `"Hello team!"`),
+///   while preserving any leading/trailing whitespace that was included inside the selected span
+///   (e.g. double-click selecting `"old "` in `"Fix the old bug"` -> `"Fix the new bug"`).
+pub fn splice_range(orig: &str, start: usize, end: usize, text: &str) -> (String, usize) {
+    let start = clamp_char_boundary(orig, start);
+    let end = clamp_char_boundary(orig, end).max(start);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (orig.to_owned(), end);
+    }
+    let prefix = &orig[..start];
+    let selected = &orig[start..end];
+    let suffix = &orig[end..];
+    let (sep_before, sep_after) = if start < end {
+        let before = if !prefix.is_empty()
+            && !prefix.ends_with(char::is_whitespace)
+            && selected.starts_with(char::is_whitespace)
+        {
+            " "
+        } else {
+            ""
+        };
+        let after = if !suffix.is_empty()
+            && !suffix.starts_with(char::is_whitespace)
+            && selected.ends_with(char::is_whitespace)
+        {
+            " "
+        } else {
+            ""
+        };
+        (before, after)
+    } else {
+        let before = if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+            " "
+        } else {
+            ""
+        };
+        let after = if !suffix.is_empty() && !suffix.starts_with(char::is_whitespace) {
+            " "
+        } else {
+            ""
+        };
+        (before, after)
+    };
+    let head = format!("{prefix}{sep_before}{trimmed}");
+    let caret_byte = head.len();
+    let out = format!("{head}{sep_after}{suffix}");
+    (out, caret_byte)
+}
+
+/// Splice committed dictation text at `base = Some(anchor)` when the draft still matches
+/// `anchor.orig` (or holds live interim preview for this clip), otherwise append cleanly to
+/// `current` with a single space separator so manual typing while transcribing is never clobbered.
+/// Returns the resulting text alongside the exact UTF-8 byte caret/selection offsets.
 pub fn splice_or_append_with_caret(
     current: &str,
     text: &str,
-    base: Option<(&str, usize)>,
+    base: Option<&DictationAnchor>,
     interim_applied: bool,
 ) -> SpliceResult {
     let text = text.trim();
     let effective_base = match base {
-        Some((orig, pos)) if interim_applied || current == orig => Some((orig, pos)),
+        Some(anc) if interim_applied || current == anc.orig => Some(anc),
         _ => None,
     };
     match effective_base {
-        Some((orig, pos)) => {
-            let pos = clamp_char_boundary(orig, pos);
+        Some(anc) => {
+            let start = clamp_char_boundary(&anc.orig, anc.start);
+            let end = clamp_char_boundary(&anc.orig, anc.end).max(start);
             if text.is_empty() {
                 return SpliceResult {
-                    text: orig.to_owned(),
-                    caret_byte: pos,
+                    text: anc.orig.clone(),
+                    caret_byte: start,
+                    selection_end: end,
                     spliced_at_anchor: true,
                 };
             }
-            let sep_before = if pos > 0 && !orig[..pos].ends_with(char::is_whitespace) {
-                " "
-            } else {
-                ""
-            };
-            let sep_after = if pos < orig.len() && !orig[pos..].starts_with(char::is_whitespace) {
-                " "
-            } else {
-                ""
-            };
-            let head = format!("{}{}{}", &orig[..pos], sep_before, text);
-            let caret_byte = head.len();
-            let out = format!("{}{}{}", head, sep_after, &orig[pos..]);
-            SpliceResult { text: out, caret_byte, spliced_at_anchor: true }
+            let (out, caret_byte) = splice_range(&anc.orig, start, end, text);
+            SpliceResult {
+                text: out,
+                caret_byte,
+                selection_end: caret_byte,
+                spliced_at_anchor: true,
+            }
         }
         None => {
             if text.is_empty() {
                 return SpliceResult {
                     text: current.to_owned(),
                     caret_byte: current.len(),
+                    selection_end: current.len(),
                     spliced_at_anchor: false,
                 };
             }
@@ -369,18 +459,23 @@ pub fn splice_or_append_with_caret(
                 format!("{current} {text}")
             };
             let caret_byte = out.len();
-            SpliceResult { text: out, caret_byte, spliced_at_anchor: false }
+            SpliceResult {
+                text: out,
+                caret_byte,
+                selection_end: caret_byte,
+                spliced_at_anchor: false,
+            }
         }
     }
 }
 
-/// Splice committed dictation text at `base = Some((orig, pos))` when the draft still matches
-/// `orig` (or holds live interim preview for this clip), otherwise append cleanly to `current`
-/// with a single space separator so manual typing while transcribing is never clobbered.
+/// Splice committed dictation text at `base = Some(anchor)` when the draft still matches
+/// `anchor.orig` (or holds live interim preview for this clip), otherwise append cleanly to
+/// `current` with a single space separator so manual typing while transcribing is never clobbered.
 pub fn splice_or_append(
     current: &str,
     text: &str,
-    base: Option<(&str, usize)>,
+    base: Option<&DictationAnchor>,
     interim_applied: bool,
 ) -> String {
     splice_or_append_with_caret(current, text, base, interim_applied).text
@@ -458,14 +553,16 @@ mod tests {
         for ev in events {
             match ev {
                 DrainEvent::Commit { text, base, interim_applied, .. } => {
-                    *draft = splice_or_append(
-                        draft,
-                        text,
-                        base.as_ref().map(|(o, p)| (o.as_str(), *p)),
-                        *interim_applied,
-                    );
+                    *draft = splice_or_append(draft, text, base.as_ref(), *interim_applied);
                 }
-                DrainEvent::Failed { error, .. } => errs.push(error.clone()),
+                DrainEvent::Failed { error, base, interim_applied, .. } => {
+                    if *interim_applied {
+                        if let Some(anc) = base {
+                            *draft = anc.orig.clone();
+                        }
+                    }
+                    errs.push(error.clone());
+                }
             }
         }
         errs
@@ -478,17 +575,17 @@ mod tests {
         let mut draft = String::new();
 
         // Clip 1 starts & stops (Transcribing).
-        q.start_job(1, s.clone(), Some("p1".into()), Some((draft.clone(), 0)));
+        q.start_job(1, s.clone(), Some("p1".into()), Some(DictationAnchor::caret(draft.clone(), 0)));
         assert!(q.stop_recording(1, false).1.is_empty());
         assert_eq!(q.pending_for(&s), 1);
 
         // Clip 2 starts & stops BEFORE clip 1 returns.
-        q.start_job(2, s.clone(), Some("p1".into()), Some((draft.clone(), 0)));
+        q.start_job(2, s.clone(), Some("p1".into()), Some(DictationAnchor::caret(draft.clone(), 0)));
         assert!(q.stop_recording(2, false).1.is_empty());
         assert_eq!(q.pending_for(&s), 2);
 
         // Clip 3 starts & stops BEFORE clips 1 & 2 return.
-        q.start_job(3, s.clone(), Some("p1".into()), Some((draft.clone(), 0)));
+        q.start_job(3, s.clone(), Some("p1".into()), Some(DictationAnchor::caret(draft.clone(), 0)));
         assert!(q.stop_recording(3, false).1.is_empty());
         assert_eq!(q.pending_for(&s), 3);
 
@@ -515,9 +612,9 @@ mod tests {
         let mut draft = String::new();
 
         // Clip 1 transcribing, Clip 2 recording -> Escape cancels ONLY Clip 2!
-        q.start_job(1, s.clone(), None, Some((draft.clone(), 0)));
+        q.start_job(1, s.clone(), None, Some(DictationAnchor::caret(draft.clone(), 0)));
         q.stop_recording(1, false);
-        q.start_job(2, s.clone(), None, Some((draft.clone(), 0)));
+        q.start_job(2, s.clone(), None, Some(DictationAnchor::caret(draft.clone(), 0)));
         let (_, d_esc) = q.stop_recording(2, true);
         assert!(d_esc.is_empty());
         assert!(!q.contains(2));
@@ -596,7 +693,7 @@ mod tests {
         let s = sid("chat-1");
         let mut draft = "already sent".to_owned();
 
-        q.start_job(1, s.clone(), None, Some((draft.clone(), draft.len())));
+        q.start_job(1, s.clone(), None, Some(DictationAnchor::caret(draft.clone(), draft.len())));
         q.stop_recording(1, false);
 
         // User hits Send while Clip 1 is transcribing -> draft clears and queue drops pre-send base.
@@ -614,16 +711,16 @@ mod tests {
         let s = sid("chat-1");
         let mut draft = "Hello".to_owned();
 
-        q.start_job(1, s.clone(), None, Some((draft.clone(), 5)));
+        q.start_job(1, s.clone(), None, Some(DictationAnchor::caret(draft.clone(), 5)));
         let interim = q.on_host_frame(1, "wor".into(), false, None);
         assert!(interim.is_live_interim);
         draft = "Hello wor".into();
         q.stop_recording(1, false);
 
         // Second clip starts before clip 1's final done arrives -> tells caller to revert partial interim!
-        let st = q.start_job(2, s.clone(), None, Some((draft.clone(), draft.len())));
-        assert_eq!(st.revert_draft_to, Some(("Hello".to_owned(), 5)));
-        draft = st.revert_draft_to.unwrap().0;
+        let st = q.start_job(2, s.clone(), None, Some(DictationAnchor::caret(draft.clone(), draft.len())));
+        assert_eq!(st.revert_draft_to, Some(DictationAnchor::caret("Hello".to_owned(), 5)));
+        draft = st.revert_draft_to.unwrap().orig;
         q.stop_recording(2, false);
 
         q.on_host_frame(2, "again".into(), true, None);
@@ -651,7 +748,7 @@ mod tests {
         let s = sid("chat-1");
         let mut draft = String::new();
 
-        q.start_job(1, s.clone(), None, Some((draft.clone(), 0)));
+        q.start_job(1, s.clone(), None, Some(DictationAnchor::caret(draft.clone(), 0)));
         q.stop_recording(1, false);
 
         // User manually types while Clip 1 is transcribing -> final commit appends instead of overwriting!
@@ -683,21 +780,24 @@ mod tests {
     #[test]
     fn splice_or_append_with_caret_reports_exact_post_commit_byte_offset() {
         // 1. End-of-box after shorter streaming partial -> caret lands at very end of final text.
+        let anc1 = DictationAnchor::caret("the cursor doesn't go to".into(), 24);
         let r1 = splice_or_append_with_caret(
             "the cursor doesn't go to the end of the",
             "the end of the dictation.",
-            Some(("the cursor doesn't go to", 24)),
+            Some(&anc1),
             true,
         );
         assert_eq!(r1.text, "the cursor doesn't go to the end of the dictation.");
         assert_eq!(r1.caret_byte, r1.text.len());
+        assert_eq!(r1.selection_end, r1.text.len());
         assert!(r1.spliced_at_anchor);
 
         // 2. Mid-sentence insertion -> caret lands right after inserted dictation, before trailing text.
+        let anc2 = DictationAnchor::caret("Hello world".into(), 5);
         let r2 = splice_or_append_with_caret(
             "Hello brave world",
             "brave new",
-            Some(("Hello world", 5)),
+            Some(&anc2),
             true,
         );
         assert_eq!(r2.text, "Hello brave new world");
@@ -707,7 +807,8 @@ mod tests {
         // 3. Mid-sentence insertion after emoji using UTF-16 -> UTF-8 conversion.
         let orig = "🚀 alpha omega";
         let pos = utf16_to_byte_offset(orig, "🚀 alpha".encode_utf16().count());
-        let r3 = splice_or_append_with_caret(orig, "beta gamma", Some((orig, pos)), false);
+        let anc3 = DictationAnchor::caret(orig.into(), pos);
+        let r3 = splice_or_append_with_caret(orig, "beta gamma", Some(&anc3), false);
         assert_eq!(r3.text, "🚀 alpha beta gamma omega");
         assert_eq!(r3.caret_byte, "🚀 alpha beta gamma".len());
         assert!(r3.spliced_at_anchor);
@@ -719,10 +820,91 @@ mod tests {
         assert!(!r4.spliced_at_anchor);
 
         // 5. Empty final transcription after interim -> reverts to orig and restores caret to anchor.
-        let r5 = splice_or_append_with_caret("Hello partial world", "   ", Some(("Hello world", 5)), true);
+        let anc5 = DictationAnchor::caret("Hello world".into(), 5);
+        let r5 = splice_or_append_with_caret("Hello partial world", "   ", Some(&anc5), true);
         assert_eq!(r5.text, "Hello world");
         assert_eq!(r5.caret_byte, 5);
+        assert_eq!(r5.selection_end, 5);
         assert!(r5.spliced_at_anchor);
+    }
+
+    #[test]
+    fn highlighted_selection_overwrites_cleanly_and_restores_on_empty_or_error() {
+        // 1. Middle-span highlight: live partial then final transcript replaces exact range.
+        let orig = "Fix the old bug now";
+        let start = orig.find("old bug").unwrap();
+        let end = start + "old bug".len();
+        let anc = DictationAnchor::range(orig.into(), start, end);
+
+        let (partial, p_caret) = splice_range(&anc.orig, anc.start, anc.end, "new");
+        assert_eq!(partial, "Fix the new now");
+        assert_eq!(p_caret, "Fix the new".len());
+
+        let fin = splice_or_append_with_caret(&partial, "new feature", Some(&anc), true);
+        assert_eq!(fin.text, "Fix the new feature now");
+        assert_eq!(fin.caret_byte, "Fix the new feature".len());
+        assert_eq!(fin.selection_end, fin.caret_byte);
+        assert!(fin.spliced_at_anchor);
+
+        // 2. Adjacent punctuation never gets stray spaces.
+        let orig_p = "Hello world!";
+        let anc_p = DictationAnchor::range(orig_p.into(), 6, 11);
+        let rp = splice_or_append_with_caret(orig_p, "team", Some(&anc_p), false);
+        assert_eq!(rp.text, "Hello team!");
+        assert_eq!(rp.caret_byte, "Hello team".len());
+
+        let orig_paren = "Keep (old) value";
+        let anc_paren = DictationAnchor::range(orig_paren.into(), 6, 9);
+        let rpar = splice_or_append_with_caret(orig_paren, "fresh", Some(&anc_paren), false);
+        assert_eq!(rpar.text, "Keep (fresh) value");
+
+        // 3. Double-click selection including trailing/leading space preserves word separation.
+        let orig_sp = "Fix the old bug";
+        let anc_sp = DictationAnchor::range(orig_sp.into(), 8, 12); // "old "
+        let rsp = splice_or_append_with_caret(orig_sp, "new", Some(&anc_sp), false);
+        assert_eq!(rsp.text, "Fix the new bug");
+        assert_eq!(rsp.caret_byte, "Fix the new".len());
+
+        let orig_lead = "Hello world";
+        let anc_lead = DictationAnchor::range(orig_lead.into(), 5, 11); // " world"
+        let rlead = splice_or_append_with_caret(orig_lead, "team", Some(&anc_lead), false);
+        assert_eq!(rlead.text, "Hello team");
+
+        // 4. Full-composer selection replaces everything cleanly.
+        let orig_all = "replace all of this";
+        let anc_all = DictationAnchor::range(orig_all.into(), 0, orig_all.len());
+        let rall = splice_or_append_with_caret(orig_all, "fresh prompt", Some(&anc_all), false);
+        assert_eq!(rall.text, "fresh prompt");
+        assert_eq!(rall.caret_byte, "fresh prompt".len());
+
+        // 5. Empty/silent transcription after live interim restores original text AND selection untouched.
+        let empty = splice_or_append_with_caret(&partial, "   ", Some(&anc), true);
+        assert_eq!(empty.text, orig);
+        assert_eq!(empty.caret_byte, start);
+        assert_eq!(empty.selection_end, end);
+
+        // 6. Multibyte emoji selection using UTF-16 offsets.
+        let orig_u = "🚀 alpha old omega";
+        let u_start = utf16_to_byte_offset(orig_u, "🚀 alpha ".encode_utf16().count());
+        let u_end = utf16_to_byte_offset(orig_u, "🚀 alpha old".encode_utf16().count());
+        let anc_u = DictationAnchor::range(orig_u.into(), u_start, u_end);
+        let ru = splice_or_append_with_caret(orig_u, "beta", Some(&anc_u), false);
+        assert_eq!(ru.text, "🚀 alpha beta omega");
+        assert_eq!(ru.caret_byte, "🚀 alpha beta".len());
+
+        // 7. Failed transcription after live interim restores original highlighted text untouched.
+        let mut q = DictationQueues::new();
+        let s = sid("chat-sel-fail");
+        q.start_job(1, s.clone(), None, Some(anc.clone()));
+        let live = q.on_host_frame(1, "partial".into(), false, None);
+        assert!(live.is_live_interim);
+        let mut draft = splice_range(&anc.orig, anc.start, anc.end, "partial").0;
+        assert_eq!(draft, "Fix the partial now");
+        q.stop_recording(1, false);
+        let failed = q.on_host_frame(1, String::new(), true, Some("stt error".into()));
+        let errs = apply_drains(&mut draft, &failed.drained);
+        assert_eq!(errs, vec!["stt error"]);
+        assert_eq!(draft, orig);
     }
 
     #[test]
@@ -736,7 +918,7 @@ mod tests {
         assert_eq!(decide_send(false, q.pending_for(&s)), SendAction::SendNow);
 
         // Start recording, receive live interim preview, then stop (now transcribing).
-        q.start_job(1, s.clone(), Some("p1".into()), Some((draft.clone(), 0)));
+        q.start_job(1, s.clone(), Some("p1".into()), Some(DictationAnchor::caret(draft.clone(), 0)));
         assert_eq!(decide_send(true, q.pending_for(&s)), SendAction::IgnoreWhileListening);
         let interim = q.on_host_frame(1, "fix the log".into(), false, None);
         assert!(interim.is_live_interim);

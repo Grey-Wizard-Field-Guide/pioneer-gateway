@@ -320,7 +320,9 @@ impl Transcripts {
         let file = self.file(session);
         self.with_index(session, |ix| {
             let seq = ix.seqs.last().map(|s| s + 1).unwrap_or(0);
-            let mut text = serde_json::to_string(&make(seq)).unwrap_or_default();
+            let mut text = crate::build_queue::redact_build_slot_tokens(
+                &serde_json::to_string(&make(seq)).unwrap_or_default(),
+            );
             text.push('\n');
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
                 if f.write_all(text.as_bytes()).is_ok() {
@@ -488,7 +490,9 @@ impl Transcripts {
                         u.session_id = to_sid.clone();
                     }
                     next = l.seq + 1;
-                    let mut text = serde_json::to_string(&l).unwrap_or_default();
+                    let mut text = crate::build_queue::redact_build_slot_tokens(
+                        &serde_json::to_string(&l).unwrap_or_default(),
+                    );
                     text.push('\n');
                     let _ = w.write_all(text.as_bytes());
                 }

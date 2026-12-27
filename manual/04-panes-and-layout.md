@@ -8,8 +8,8 @@ Each browser window keeps its own layout, and the Gateway remembers it across re
 
 ## Panes
 
-A pane shows one thing: a chat, **Code**, **Git**, **Browser**, **Settings**, the **Session viewer** or
-**Services**.
+A pane shows one thing: a chat, **Agent Roster**, **Code**, **Git**, **Browser**, **Settings**, the **Session viewer**
+or **Services**.
 
 ![A chat and Code side by side](https://pioneer-engine.com/manual/images/04-split.png)
 
@@ -86,16 +86,17 @@ pane's menu, or press `Alt P`.
 Two strips run across the top of the Editor:
 
 - **Top bar (row 1):** The Pioneer mark (**P**), the sidebar toggle (`Ctrl B`), **Pioneer Engine**, the search box
-  (**Search chats, folders…**, `Ctrl K`), the clickable **System Health dot** (opens a status popover with the Gateway
-  link, Memory status, active sessions, and **Memory settings…**; expands into a live pill such as
-  `1 waiting · 1 chat working` with a hover popover when chats are active), the **Privacy mode** eye, **?** for
-  keyboard shortcuts, the notched **Settings** cog (`Ctrl ,`), and **+ New chat** (`Ctrl N`).
-- **Tab strip (row 2):** A full-width row holding **Everything** and your project tabs.
+  (**Search chats, folders…**, `Ctrl K`), the clickable **System Health dot** (opens a status
+  popover with the Gateway link, Memory status, active sessions, and **Memory settings…**; expands into a live pill
+  such as `1 waiting · 1 chat working` with a hover popover when chats are active), the **Privacy mode** eye, **?** for
+  keyboard shortcuts, and the notched **Settings** cog (`Ctrl ,`).
+- **Tab strip (row 2):** A full-width row holding your project tabs and **+** to add or reopen projects.
 
 ## Tabs and projects
 
-The full-width tab strip under the top bar holds your tabs. **Everything** is always first and shows every folder and
-chat. Each project you open gets its own tab, with its own panes and a list of only its folders' chats.
+The full-width tab strip under the top bar holds your project tabs. On a fresh install, Pioneer starts you in one
+ordinary **Default** project tab that you can rename, add folders to, or delete like any other project. Each project
+gets its own tab, with its own panes and a list of its folders' chats.
 
 A tab shows a blue dot while one of its chats works, a green dot when one has finished, an amber count of chats
 waiting on you, and an uncommitted Git warning bar with **Δ** when a folder has unsaved changes. `Ctrl Alt 1` to
@@ -111,8 +112,8 @@ tabs.
 
 ![Making a project](https://pioneer-engine.com/manual/images/04-new-project.png)
 
-The project opens in a new tab. A folder you add comes in clean, with **Start new** and **Get recent**. Its earlier
-chats stay in Everything; **Get recent** finds them, and **Add to this project** brings one in.
+The project opens in a new tab. A folder you add comes in clean, with **Start new** and **Get recent**. **Get recent**
+finds earlier chats for that folder, and **Add to this project** brings one in.
 
 ![A new project's tab](https://pioneer-engine.com/manual/images/04-project-tab.png)
 
@@ -120,8 +121,8 @@ chats stay in Everything; **Get recent** finds them, and **Add to this project**
   **Mark private**, **Close tab** and **Delete project…**). You can also drag a folder from the list onto the tab.
 - **Close a tab:** right-click the tab and choose **Close tab**. The project stays; **+** opens it again.
 - **Delete a project:** **Delete project…** in the tab's menu. Its tab closes in every window. Its folders and chats
-  are not touched: they are still in Everything. If the project has services running, it offers to stop them too
-  ([Services](08-services.md)).
+  are not deleted from disk and remain findable through **Search** (`Ctrl K`) and **Recent**. If the project has
+  services running, it offers to stop them too ([Services](08-services.md)).
 - **Remove a chat from a project:** in that project's tab, the chat's menu › **Remove from this project**. It leaves
   this tab only, with **Undo**; a running chat keeps running.
 
@@ -133,10 +134,9 @@ The list on the left shows the tab's folders and their chats.
 
 ![The list: a chat with its helpers working under it](https://pioneer-engine.com/manual/images/04-list.png)
 
-- **At the top:** **Folders** and **Recent** switch between your folders and every conversation by date
-  ([Chats](03-chats.md#recent-earlier-conversations)). The box icon counts your archived chats. The **Agents ▾**
-  multi-select menu filters the list to one or more agents; when a filter is active, a strip below it shows the active
-  filters with **Clear** to show every chat again.
+- **At the top:** Row 1 switches between **Folders**, **Recent** ([Chats](03-chats.md#recent-earlier-conversations)),
+  the archived-chats box icon, and the **Harnesses ▾** multi-select filter (when a filter is active, a strip below
+  shows active filters with **Clear**). Row 2 holds **+ New chat** (`Ctrl N`) beside **Add folder**.
 - **A folder row** has its name, branch and number of chats. Under a Git folder, a line such as "1 copy" opens its
   worktrees ([History and branches](07-history-branches.md#copies-in-the-list)).
 - **A chat row** has the chat's icon, its name and a line that starts with the agent: "claude · now", "· working",
@@ -157,6 +157,32 @@ list.
 Right-click in a chat for the pane's menu. With text selected, **Copy** comes first. On a file link: **Open**, **Open
 to the right** and **Copy link**. On a web link: **Open**, **Open in a browser tab** and **Copy link**. `Shift` +
 right-click gives the browser's own menu.
+
+## Agent Roster
+
+The **Agent Roster** pane keeps your Registered Agents in one folder-grouped directory alongside their role, mission,
+standing rules, mailbox and attached sessions. Open it from **Agent Roster** in the sidebar, from an empty pane's
+chooser, or from a pane's **⋯** menu (**Change to Agent Roster** / **Open Agent Roster to the right**).
+
+![The Agent Roster pane: folder-grouped directory on the left and the selected agent's mission, standing rules, session pedigree and Roll actions on the right](https://pioneer-engine.com/manual/images/04-agent-roster.png)
+
+- **Convert an existing chat:** right-click any unregistered chat in the list and choose **Convert to Agent…** to give
+  it a name, role, core mission, standing rules and optional mailbox.
+
+![Convert to Agent: turning an existing chat into a Registered Agent with name, role, mission, standing rules and optional mailbox](https://pioneer-engine.com/manual/images/04-convert-to-agent.png)
+
+- **Roll a Registered Agent:** click **Roll** in the Agent Roster (or **Roll agents** in the chat's **⋯** menu) to
+  start a fresh session on the same or another AI provider with a carried-over memory handoff while keeping mailbox
+  ownership continuous.
+
+![Roll dialog: choosing the AI provider, memory handoff depth and standing rules before starting a fresh session](https://pioneer-engine.com/manual/images/04-roll-agents.png)
+
+- **Roll from Harness:** click **Roll from Harness** in the Agent Roster toolbar to browse external CLI conversations
+  from Claude Code, Codex, Antigravity or OpenCode read-only and roll one into a Registered Agent.
+
+![Roll from Harness: browsing external CLI conversations read-only and rolling one into a Registered Agent](https://pioneer-engine.com/manual/images/04-roll-from-harness.png)
+
+For a full step-by-step walkthrough of creating, converting, rolling and organizing Persistent Agents, see [Getting started](getting-started.md). For Roll defaults, see [Settings › Agents](11-settings.md#agents-agent-roster-and-roll).
 
 ## Code's file tree
 
@@ -193,7 +219,7 @@ Privacy mode hides private details in one browser window, so you can share that 
 changes only what the window shows: your agents, your files and the memory see everything as before.
 
 To turn it on, press `Alt H`, or click the eye in the top bar to turn Privacy mode on for this window. A purple
-**Privacy mode on** badge replaces the eye. To turn it off, click the badge and switch it off. Each window has its own
+**Privacy mode** badge replaces the eye. To turn it off, click the badge and switch it off. Each window has its own
 switch, and a reload keeps it.
 
 ![A window with Privacy mode on: paths and folder names are hidden](https://pioneer-engine.com/manual/images/04-privacy-mode.png)

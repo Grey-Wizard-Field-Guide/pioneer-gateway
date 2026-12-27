@@ -1,4 +1,4 @@
-"""The emoji list the Editor bundles (the session icon's picker, turn 108): from the Unicode
+"""The emoji list the Editor bundles (the session icon's picker): from the Unicode
 Consortium's `emoji-test.txt`, its fully-qualified emoji only, in its own order and groups.
 
     python3 wire/data/make_emoji.py <emoji-test.txt> > wire/data/emoji.tsv

@@ -24,12 +24,14 @@ pub mod pre_tool_hook;
 
 pub use model::{
     AccessRule, AccessTier, PathDecision, SessionAccessModel, SessionScratch,
-    is_kernel_excluded_secret_root, is_kernel_excluded_secret_root_with_state,
-    is_security_config_path, is_sensitive_file_carveout, is_valid_session_scratch_id,
-    register_gateway_state_dir, resolve_path_strict, resolve_session_scratch,
+    footprint_has_session_scratch, is_kernel_excluded_secret_root,
+    is_kernel_excluded_secret_root_with_state, is_security_config_path,
+    is_sensitive_file_carveout, is_valid_session_scratch_id, register_gateway_state_dir,
+    resolve_path_strict, resolve_session_scratch,
 };
 pub(crate) use model::is_gateway_agent_runtime_subdir_current;
 pub use pre_tool_hook::{
+    VERIFIED_SESSION_ENV_VAR, evaluate_pre_tool_guard_input_with_session,
     extract_path_bearing_values, install_pre_tool_hook, maybe_run_pre_tool_guard,
 };
 
@@ -2523,5 +2525,200 @@ for label, target in [("checkout", {checkout_denied:?}), ("sealed", {sealed_deni
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_landlock_012_cache_isolation_systemd_private_cgroup_and_shims() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        if landlock::probe().is_none() {
+            return;
+        }
+        let abi = landlock::kernel_abi();
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!("pioneer-012-ll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _guard = Cleanup(base.clone());
+
+        let home = base.join("home");
+        let proj = home.join("projects/demo-rust");
+        let dot_cache = home.join(".cache");
+        let sccache_dir = dot_cache.join("sccache");
+        let ccache_dir = dot_cache.join("ccache");
+        let uv_dir = dot_cache.join("uv");
+        let data_dir = home.join(".pioneer/data");
+        let state_dir = data_dir.join("gateway");
+        let release_root = home.join(".pioneer/bin/gateway");
+        let release_shims = release_root.join("shims");
+        for d in [&proj, &sccache_dir, &ccache_dir, &uv_dir, &state_dir, &release_shims] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(sccache_dir.join("host.bin"), b"host-sccache-secret").unwrap();
+        std::fs::write(ccache_dir.join("host.o"), b"host-ccache-secret").unwrap();
+        std::fs::write(uv_dir.join("wheel.txt"), b"ok-uv").unwrap();
+        // Symlink inside ~/.cache pointing at ~/.cache/sccache MUST be skipped and blocked.
+        let escape_link = dot_cache.join("escape");
+        std::os::unix::fs::symlink(&sccache_dir, &escape_link).unwrap();
+
+        // Ship an executable stand-in shim in `<release_root>/shims/cargo` and sync via Option B.
+        let src_shim = release_shims.join("cargo");
+        std::fs::write(&src_shim, "#!/bin/sh\necho SHIM_RAN_OK\n").unwrap();
+        std::fs::set_permissions(&src_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        register_gateway_state_dir(&state_dir);
+        let cache_shims = crate::agent::sync_cache_shims(&release_root, &state_dir)
+            .expect("Option B sync_cache_shims must populate <data>/cache/shims");
+        assert!(cache_shims.join("cargo").is_file());
+
+        // Create TWO per-session disk cache folders under `<data>/cache/s/<pid>-<8hex>`.
+        let own_session = crate::agent::make_session_cache_dir(&state_dir).unwrap();
+        let other_session = crate::agent::make_session_cache_dir(&state_dir).unwrap();
+        std::fs::write(other_session.join("sc/sibling.txt"), b"sibling-secret").unwrap();
+
+        // Attempt malicious user DiskGrants targeting `<data>/cache`, `<data>`, and `<data>/cache/shims`:
+        // ALL MUST be ignored by SessionAccessModel (never-grant kernel exclusion).
+        let bogus_grants = vec![
+            wire::perms::DiskGrant {
+                id: "g1".into(),
+                path: data_dir.join("cache").display().to_string(),
+                access: wire::perms::DiskAccess::READ_WRITE_EXEC,
+                scope: wire::perms::GrantScope::Global,
+                created_at: String::new(),
+                missing: false,
+            },
+            wire::perms::DiskGrant {
+                id: "g2".into(),
+                path: cache_shims.display().to_string(),
+                access: wire::perms::DiskAccess::READ_WRITE_EXEC,
+                scope: wire::perms::GrantScope::Global,
+                created_at: String::new(),
+                missing: false,
+            },
+            wire::perms::DiskGrant {
+                id: "g3".into(),
+                path: data_dir.display().to_string(),
+                access: wire::perms::DiskAccess::READ_WRITE_EXEC,
+                scope: wire::perms::GrantScope::Global,
+                created_at: String::new(),
+                missing: false,
+            },
+        ];
+
+        let prof = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            std::slice::from_ref(&own_session),
+            std::slice::from_ref(&cache_shims),
+            None,
+            &bogus_grants,
+            &[],
+            &home,
+        )
+        .to_sandbox_profile();
+
+        let run_sh = |script: &str| -> std::process::Output {
+            let p = prof.clone();
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", script]).current_dir(&proj).env("HOME", &home);
+            unsafe {
+                cmd.pre_exec(move || {
+                    landlock::apply(&p)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+                });
+            }
+            cmd.output().expect("spawn /bin/sh")
+        };
+
+        // 1. Standard `~/.cache/uv` MUST stay readable & writable.
+        let uv_ok = run_sh(&format!(
+            "cat '{u}/wheel.txt' && echo w > '{u}/agent.tmp'",
+            u = uv_dir.display()
+        ));
+        assert!(uv_ok.status.success(), "uv cache must remain RW: {}", String::from_utf8_lossy(&uv_ok.stderr));
+
+        // 2. `~/.cache/sccache`, `~/.cache/ccache`, and symlink `~/.cache/escape` MUST return EACCES (R and W).
+        for (label, target) in [
+            ("~/.cache/sccache read", format!("cat '{}/host.bin'", sccache_dir.display())),
+            ("~/.cache/sccache write", format!("echo x > '{}/poison'", sccache_dir.display())),
+            ("~/.cache/ccache read", format!("cat '{}/host.o'", ccache_dir.display())),
+            ("~/.cache/ccache write", format!("echo x > '{}/poison'", ccache_dir.display())),
+            ("~/.cache/escape symlink read", format!("cat '{}/host.bin'", escape_link.display())),
+            ("~/.cache/escape symlink write", format!("echo x > '{}/poison'", escape_link.display())),
+        ] {
+            let out = run_sh(&target);
+            assert!(!out.status.success(), "Landlock MUST block {label}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("Permission denied") || err.contains("cannot"),
+                "expected EACCES for {label}, got: {err}"
+            );
+        }
+
+        // 3. Per-session disk cache: own `<data>/cache/s/<own>` IS writable; sibling & parent `cache/s/` return EACCES.
+        let own_ok = run_sh(&format!("echo ok > '{}/npm/ok.txt' && cat '{}/npm/ok.txt'", own_session.display(), own_session.display()));
+        assert!(own_ok.status.success(), "own session cache must be writable: {}", String::from_utf8_lossy(&own_ok.stderr));
+        for (label, cmd) in [
+            ("sibling session cache read", format!("cat '{}/sc/sibling.txt'", other_session.display())),
+            ("sibling session cache write", format!("echo x > '{}/sc/poison'", other_session.display())),
+            ("parent cache/s write", format!("echo x > '{}/escape.txt'", own_session.parent().unwrap().display())),
+        ] {
+            let out = run_sh(&cmd);
+            assert!(!out.status.success(), "Landlock MUST block {label}");
+        }
+
+        // 4. Option B `<data>/cache/shims/cargo`: RX execution succeeds; create/replace returns EACCES even with bogus DiskGrants.
+        let shim_run = run_sh(&format!("'{}/cargo'", cache_shims.display()));
+        assert!(
+            shim_run.status.success() && String::from_utf8_lossy(&shim_run.stdout).contains("SHIM_RAN_OK"),
+            "Option B cache/shims/cargo must execute cleanly under Landlock: stderr={}",
+            String::from_utf8_lossy(&shim_run.stderr)
+        );
+        for (label, cmd) in [
+            ("shims create", format!("echo evil > '{}/evil'", cache_shims.display())),
+            ("shims overwrite", format!("echo evil > '{}/cargo'", cache_shims.display())),
+        ] {
+            let out = run_sh(&cmd);
+            assert!(!out.status.success(), "Landlock MUST block {label} even with parent DiskGrants");
+        }
+
+        // 5. Writes under `/sys/fs/cgroup` MUST return EACCES.
+        if Path::new("/sys/fs/cgroup").is_dir() {
+            let cg_out = run_sh("echo $$ > /sys/fs/cgroup/cgroup.procs 2>&1 || mkdir /sys/fs/cgroup/pioneer-escape-test 2>&1");
+            assert!(!cg_out.status.success(), "Landlock MUST block writes under /sys/fs/cgroup");
+        }
+
+        // 6. On Landlock ABI v9+, direct connect(2) to a unix socket at `$XDG_RUNTIME_DIR/systemd/private`
+        //    (or a stand-in socket outside allowed paths) MUST return EACCES.
+        if abi >= 9 {
+            if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+                let sd_priv = PathBuf::from(&rt).join("systemd/private");
+                if sd_priv.exists() {
+                    let py = run_sh(&format!(
+                        "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect('{}')\"",
+                        sd_priv.display()
+                    ));
+                    assert!(
+                        !py.status.success(),
+                        "Landlock ABI {abi} MUST block connect(2) to $XDG_RUNTIME_DIR/systemd/private"
+                    );
+                    let err = String::from_utf8_lossy(&py.stderr);
+                    assert!(
+                        err.contains("PermissionError") || err.contains("Permission denied") || err.contains("Errno 13"),
+                        "expected EACCES on systemd/private connect, got: {err}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -9,8 +9,17 @@ description = "The agent host: serves the chat page and one local WebSocket, sta
 name = "agent-chat-host"
 path = "src/main.rs"
 
+[[bin]]
+name = "pioneer-cargo-shim"
+path = "src/bin/cargo_shim.rs"
+
 [dependencies]
 wire = { path = "../wire" }
+feature-slots = { path = "../feature-slots" }
+feat-slot-diagnostics = { path = "../feat-slot-diagnostics" }
+feat-roll = { path = "../feat-roll" }
+feat-zoom = { path = "../feat-zoom" }
+feat-roundtable = { path = "../feat-roundtable" }
 # The agents: the interface, and the list of agents generated from the agent crates (`agents/generate.py`); the
 # Gateway names no agent crate.
 agent-slots = { path = "../agent-slots" }

@@ -1,5 +1,7 @@
 //! One row of the thread. Reads its own signal, so a streamed chunk re-renders only this row.
 
+use std::{cell::RefCell, rc::Rc};
+
 use agent_client_protocol_schema::v1::StopReason;
 use dioxus::prelude::*;
 
@@ -9,10 +11,32 @@ use crate::{
     model::{ChatIntent, Row, SessionLog, TurnState},
 };
 
+fn same_masker(
+    a: &Option<Rc<wire::safeshare::Masker>>,
+    b: &Option<Rc<wire::safeshare::Masker>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 #[component]
 /// `row_id` is the row's id in `log` (`SessionLog::id_at`): its folds are kept in the log under the
 /// row's stable key, never in the row, so the virtualised list can drop and redraw it.
 pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent: EventHandler<ChatIntent>) -> Element {
+    let tab_open = try_consume_context::<super::workspace_view::TabOpen>()
+        .map(|t| (t.0)())
+        .unwrap_or(true);
+    // Subscribe to the active privacy-mode masker so toggling privacy mode or updating private
+    // terms immediately re-renders visible rows and invalidates any hidden-tab cached HTML.
+    let cur_masker = crate::safeshare::masker();
+    // Cache `(masker_when_rendered, rendered_html)` ONLY for skipping `pulldown_cmark` while this
+    // row's tab is hidden. Visible rows always render fresh so privacy mode and async file links
+    // stay live.
+    let md_cache: Rc<RefCell<Option<(Option<Rc<wire::safeshare::Masker>>, String)>>> =
+        use_hook(|| Rc::new(RefCell::new(None)));
     match &*row.read() {
         Row::User { text, mid_turn, atts } => {
             // Rewind to here: on the chat's own messages (not a sub-agent's, not one told
@@ -45,7 +69,7 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
                             }
                         }
                         "{text}"
-                        // What it carried (turn 47): images as thumbnails (a click opens them full size), files as chips.
+                        // What it carried: images as thumbnails (a click opens them full size), files as chips.
                         if !atts.is_empty() {
                             super::attachments::SentAtts { atts: atts.clone() }
                         }
@@ -85,22 +109,60 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
             let text = &streamed(&log, row_id, text);
             // Codex's "show this page": each reference a chip where it stood.
             let kind = log.entry.read().kind;
-            let (text, refs) = if crate::agents::shows_pages(kind) { crate::visualize::rewrite(text, &crate::agents::page_markers(kind)) } else { (text.clone(), vec![]) };
-            let mut html = markdown::to_html_linked(&text, &md_linker(sid.clone()));
-            if !refs.is_empty() {
-                let fp = crate::visualize::fingerprint();
-                if let Some(call) = try_consume_context::<super::widgets::GitCall>() {
-                    crate::visualize::ensure(&call, &sid, &fp, &refs);
+            let html = if !tab_open {
+                let mut cached = md_cache.borrow_mut();
+                match cached.as_ref() {
+                    Some((prev_mk, prev_html)) if same_masker(prev_mk, &cur_masker) => prev_html.clone(),
+                    _ => {
+                        // Masker changed while hidden (e.g. privacy mode turned on): drop stale HTML.
+                        *cached = None;
+                        String::new()
+                    }
                 }
-                html = crate::visualize::chips(&html, &refs, &sid, &fp, &crate::visualize::STATES.read(), &crate::agents::shows_name(kind));
-            }
+            } else {
+                let (rewritten, refs) = if crate::agents::shows_pages(kind) {
+                    crate::visualize::rewrite(text, &crate::agents::page_markers(kind))
+                } else {
+                    (text.clone(), vec![])
+                };
+                let mut rendered = markdown::to_html_linked(&rewritten, &md_linker(sid.clone()));
+                if !refs.is_empty() {
+                    let fp = crate::visualize::fingerprint();
+                    if let Some(call) = try_consume_context::<super::widgets::GitCall>() {
+                        crate::visualize::ensure(&call, &sid, &fp, &refs);
+                    }
+                    rendered = crate::visualize::chips(
+                        &rendered,
+                        &refs,
+                        &sid,
+                        &fp,
+                        &crate::visualize::STATES.read(),
+                        &crate::agents::shows_name(kind),
+                    );
+                }
+                *md_cache.borrow_mut() = Some((cur_masker, rendered.clone()));
+                rendered
+            };
             rsx! { div { class: "agent-text md px-0.5 text-fg", dangerous_inner_html: "{html}",
                 onclick: move |e| md_click(&e, &sid, &on_intent) } }
         }
         Row::Thought { text } => {
             let sid = log.entry.read().session_id.0.to_string();
             let text = &streamed(&log, row_id, text);
-            let html = markdown::to_html_linked(text, &md_linker(sid.clone()));
+            let html = if !tab_open {
+                let mut cached = md_cache.borrow_mut();
+                match cached.as_ref() {
+                    Some((prev_mk, prev_html)) if same_masker(prev_mk, &cur_masker) => prev_html.clone(),
+                    _ => {
+                        *cached = None;
+                        String::new()
+                    }
+                }
+            } else {
+                let rendered = markdown::to_html_linked(text, &md_linker(sid.clone()));
+                *md_cache.borrow_mut() = Some((cur_masker, rendered.clone()));
+                rendered
+            };
             let fold = log.fold_key(row_id, "thought");
             let open = log.is_open(&fold, crate::prefs::folding_here("").thinking_open);
             rsx! {

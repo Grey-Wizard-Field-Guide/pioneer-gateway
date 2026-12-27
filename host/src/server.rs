@@ -119,7 +119,7 @@ pub fn merge_subagents(g: &crate::agent::SlotGuard, e: &mut SessionEntry, home: 
     e.subagents = out;
 }
 
-/// Whether a sub-agent counts as finished unseen after a state change (turn 77): it does when it goes
+/// Whether a sub-agent counts as finished unseen after a state change: it does when it goes
 /// from working to finished while nothing shows its chat (`unnoticed`: no page shows it and its agent
 /// is not replaying a load); working again clears it; anything else leaves it as it was.
 /// A chat's background commands still running when the host stops following them (it starts, or the chat's
@@ -177,19 +177,64 @@ pub fn merge_generations(e: &mut SessionEntry) {
     e.subagents = out;
 }
 
+/// Default timeout for Gateway-native manual-approval gates (`pioneer/host_exec` and gated
+/// service approvals), aligned with the 3-minute MCP client tool-call window.
+pub const HOST_EXEC_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Final resolution of a Gateway-native manual-approval gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostExecOutcome {
+    Approved,
+    Denied,
+    TimedOut,
+    Cancelled,
+}
+
 /// Owner decision returned from a Gateway-native `pioneer/host_exec` manual-approval card.
 pub struct HostExecDecision {
     pub approved: bool,
     pub cancelled: bool,
+    pub timed_out: bool,
+    pub outcome: HostExecOutcome,
     pub password: Option<String>,
     pub tool_call_id: String,
 }
 
+impl Drop for HostExecDecision {
+    fn drop(&mut self) {
+        if let Some(pw) = self.password.take() {
+            crate::policy::zeroize_string(pw);
+        }
+    }
+}
+
+/// Pending Gateway-native manual-approval gate stored in `HostState::host_exec_gates`.
+pub(crate) struct HostExecGate {
+    pub session_id: SessionId,
+    pub tool_call_id: String,
+    pub deadline: std::time::Instant,
+    pub tx: tokio::sync::oneshot::Sender<HostExecDecision>,
+}
+
+/// Cancellation handle for an approved, currently executing `pioneer/host_exec` background task.
+pub(crate) struct RunningHostExec {
+    pub session_id: SessionId,
+    pub cancel_tx: tokio::sync::oneshot::Sender<String>,
+}
+
+/// Lifecycle state of an active MCP `tools/call` request tracked for `notifications/cancelled`.
+pub(crate) enum McpInFlight {
+    Started,
+    WaitingGate(String),
+    Running(String),
+    Cancelled,
+}
+
 pub struct HostState {
     pub registry: AgentRegistry,
-    /// The development flags that are on (rule 8): the Gateway asks `dev_flags.on("name")`; the page gets the
-    /// same set in its registry.
-    pub dev_flags: wire::DevFlags,
+    /// Shared live development and prototype flags (`wire::devflags`): all backend consumers read
+    /// from this lock so runtime `Settings -> Prototypes` toggles propagate immediately without restart.
+    pub dev_flags: Arc<std::sync::RwLock<wire::DevFlags>>,
     /// Each agent's own folder or Pioneer's.
     pub agent_folders: crate::agent::folder::Folders,
     /// Agent guidance: "Check agent harness" finds the agents again (`guidance.rs`).
@@ -236,20 +281,18 @@ pub struct HostState {
     pub machine: Arc<std::sync::Mutex<crate::machine::MachineIndex>>,
     /// Whether chats are captured into the memory (`HostConfig::memory`).
     memory: bool,
-    /// This instance's memory store (turn 55).
+    /// This instance's memory store.
     pub memory_store: crate::memory::Memory,
-    /// The after-switch check, as last run (turn 60).
+    /// The after-switch check, as last run.
     pub caught_up: std::sync::Mutex<Option<wire::MemoryCaughtUp>>,
-    /// One lock per session sent to the memory (turn 60): the end-of-turn send, a waiting send's
+    /// One lock per session sent to the memory: the end-of-turn send, a waiting send's
     /// retry and the sweep never send the same session at once (`memory::lock_key`).
     send_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Sends of our harness's chats that have not got in yet, tried again with backoff (turn 56).
+    /// Sends of our harness's chats that have not got in yet, tried again with backoff.
     pub memory_pending: std::sync::Mutex<crate::memory::PendingFile>,
     /// Names given to chats that have not got in yet, the latest per chat, tried again with backoff.
     pub names_pending: std::sync::Mutex<crate::memory::PendingFile>,
-    /// Chats' icons held to go with their names (turn 108) until the memory takes an icon.
-    pub icons_pending: std::sync::Mutex<crate::memory::PendingFile>,
-    /// The last sweep's answer, warning whole (turn 56).
+    /// The last sweep's answer, warning whole.
     pub last_sweep: std::sync::Mutex<Option<wire::MemorySweep>>,
     /// With `memory-sweep-every-agent` on: whether the sweep asks every agent, or why not yet (Settings › Memory).
     pub every_agent: std::sync::Mutex<Option<String>>,
@@ -263,9 +306,9 @@ pub struct HostState {
     /// Sessions being reloaded whose replay is not forwarded (the host has their transcript).
     replaying: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Sessions whose agent is loading them (`session/load`, transcript or not): what it replays is
-    /// history, so an agent it says finished is never counted as finished unseen (turn 77).
+    /// history, so an agent it says finished is never counted as finished unseen.
     loading: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// The chats each connected page shows now, by its connection (`host/showing_chats`, turn 77).
+    /// The chats each connected page shows now, by its connection (`host/showing_chats`).
     showing: std::sync::Mutex<HashMap<u64, std::collections::HashSet<String>>>,
     page_ids: AtomicU64,
     /// The session list needs writing to `sessions.json`.
@@ -273,12 +316,18 @@ pub struct HostState {
     /// Git folders on this machine, for the picker.
     pub machine_folders: RwLock<Vec<Folder>>,
     /// The shared projects and each browser window's layout (`state/workspace.json`).
-    workspace: std::sync::Mutex<crate::workspace::WorkspaceFile>,
+    pub(crate) workspace: std::sync::Mutex<crate::workspace::WorkspaceFile>,
     /// Each chat's queued messages, sent by the host at its turn's end (`state/queues.json`).
     queues: std::sync::Mutex<HashMap<String, Vec<wire::Queued>>>,
     queue_ids: AtomicU64,
     /// Chats whose turn is running (a prompt sent, its result not back).
     running: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Sessions where the user explicitly requested cancel (`PageToHost::Cancel`, shutdown, or Stop and send)
+    /// during the current turn, cleared when the turn finishes or a new turn starts.
+    cancel_requested: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Sessions where `QueueOp::SendNow` ("Stop and send") requested stopping the active turn so
+    /// `turn_finished` drains the promoted queued message immediately (unlike plain Escape cancel).
+    send_now_pending: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Per-session monotonic restart epoch: bumped on
     /// `restart_session_with_continue`, external `shutdown()`, and manual user prompt/queue arrival
     /// so any concurrent user action cancels an in-flight auto-continue prompt cleanly.
@@ -296,7 +345,13 @@ pub struct HostState {
     /// that connects (a reload, another tab), so any page can answer.
     pub open_gates: std::sync::Mutex<Vec<(String, agent_client_protocol_schema::v1::RequestPermissionRequest)>>,
     /// Gateway-native `pioneer/host_exec` manual-approval gates awaiting the user's click over `/ws`.
-    pub host_exec_gates: std::sync::Mutex<HashMap<String, (SessionId, String, tokio::sync::oneshot::Sender<HostExecDecision>)>>,
+    pub(crate) host_exec_gates: std::sync::Mutex<HashMap<String, HostExecGate>>,
+    /// Approved `pioneer/host_exec` commands currently running in spawned background tasks, keyed by `tool_call_id`.
+    pub(crate) running_host_execs: std::sync::Mutex<HashMap<String, RunningHostExec>>,
+    /// Set whenever a passworded break-glass host command runs so shutdown can run synchronous `sudo -k` once.
+    sudo_break_glass_used: std::sync::atomic::AtomicBool,
+    /// Active MCP `tools/call` request IDs mapped to their approval gate or running command for `notifications/cancelled`.
+    pub(crate) mcp_inflight: std::sync::Mutex<HashMap<(String, String), McpInFlight>>,
     host_exec_seq: AtomicU64,
     /// Persistent live ACP capabilities (`<state>/agent-capabilities.json`).
     pub capabilities: std::sync::Mutex<crate::capabilities::CapabilitiesStore>,
@@ -304,16 +359,16 @@ pub struct HostState {
     /// itself: that would start agents from inside an agent's own task).
     turn_done: tokio::sync::mpsc::UnboundedSender<TurnDone>,
     turn_done_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TurnDone>>>,
-    /// Chats whose queue should be sent now (turn 46: a mid-turn message that arrived after its
+    /// Chats whose queue should be sent now (a mid-turn message that arrived after its
     /// turn ended), for the same loop.
     drain: tokio::sync::mpsc::UnboundedSender<SessionId>,
     drain_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<SessionId>>>,
-    /// The next steer, once the one on its way has landed (item 53): the chat and whether only mail asked.
+    /// The next steer, once the one on its way has landed: the chat and whether only mail asked.
     steer_next: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
     steer_next_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String, bool)>>>,
     /// Who may talk to this host: its own page only (`guard.rs`).
     pub guard: crate::guard::Guard,
-    /// Each Claude Code or Codex chat's place in its agent's own file (`state/mirrors.json`, turn 41).
+    /// Each Claude Code or Codex chat's place in its agent's own file (`state/mirrors.json`).
     pub mirrors: std::sync::Mutex<crate::mirror::Mirrors>,
     /// Each finished sub-agent's place in its own record while the host runs (C5): a second open reads only what was
     /// appended.
@@ -328,7 +383,14 @@ pub struct HostState {
     pub perms: std::sync::Mutex<crate::perms::Perms>,
     /// Active OS kernel-enforced Disk Guard backend (Stage 2 Wall 1, `acp-clean-core`).
     pub sandbox: Arc<crate::sandbox::ActiveSandbox>,
-    /// Changes of the Editor-only settings waiting on a person's Allow (turn 99).
+    /// Gateway-managed cooperative Rust build slot pool.
+    pub build_queue: Arc<crate::build_queue::LocalBuildPool>,
+    /// Gateway-managed Linux resource slice, per-agent scopes, and Rust/mold/sccache detection.
+    pub governance: Arc<crate::governance::GovernanceManager>,
+    /// Option B runtime `<data>/cache/shims` directory populated by `sync_cache_shims` at startup
+    /// (`None` when running from a working tree or when `shims/cargo` is absent/unverified).
+    pub cache_shims_dir: Option<PathBuf>,
+    /// Changes of the Editor-only settings waiting on a person's Allow.
     pub confirms: std::sync::Mutex<crate::confirm::Confirms>,
     /// The host's own facts, read at start.
     pub about: wire::HostAbout,
@@ -348,12 +410,13 @@ pub struct HostState {
     pub infra_ports: crate::bootstrap::InfraPorts,
     /// Whether this Gateway was started with `--dev`.
     pub dev_mode: bool,
-    mail: std::sync::Mutex<crate::mail::Records>,
-    mail_lock: tokio::sync::Mutex<()>,
+    /// Lock-order invariant: acquire `mail_lock.lock().await` -> `HostState.mail` -> `FEATURE_STORE_LOCK` -> `ROLLING_AGENTS`.
+    pub(crate) mail: std::sync::Mutex<crate::mail::Records>,
+    pub(crate) mail_lock: tokio::sync::Mutex<()>,
     steer_mail: std::sync::Mutex<HashMap<String, Vec<(String, wire::mail::MailMeta)>>>,
-    /// Chats with mail on its way in as a steer: mail arriving meanwhile goes with it (item 53).
+    /// Chats with mail on its way in as a steer: mail arriving meanwhile goes with it.
     pub(crate) mail_steer_pending: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Chats with a Tell it now waiting behind a steer still on its way: `true` when only mail asked (item 53).
+    /// Chats with a Tell it now waiting behind a steer still on its way: `true` when only mail asked.
     steer_again: std::sync::Mutex<HashMap<String, bool>>,
     /// The windows an Editor page (one the host rendered) has open now, with how many pages: a project is
     /// open in the Editor when one of them shows its tab.
@@ -384,6 +447,10 @@ pub struct HostState {
     /// All background probes currently running (startup probes + on-demand `HostState::recent` ACP list refresh
     /// and `HostState::check_agents`). Never incremented for real user chat starts (`ensure_running`/`start_existing`).
     background_probes_pending: AtomicUsize,
+    /// Pioneer shared data root (`<data>`, default `~/.pioneer/data`) used to locate local service key files.
+    pub(crate) data_dir: PathBuf,
+    /// Short-TTL cache for `GET /api/memory/storage-health` so Settings reads never block the UI.
+    pub(crate) storage_health_cache: std::sync::Mutex<Option<(std::time::Instant, wire::StorageHealthResponse)>>,
 }
 
 /// RAII guard for one-shot startup probes: increments both `startup_probes_pending` and
@@ -633,10 +700,48 @@ impl HostState {
             return Ok(s);
         }
         match crate::agent::by_id(&agent.0) {
-            Some(d) if !crate::agent::offered(d, &self.dev_flags) => Err(crate::agent::TURNED_OFF),
+            Some(d) if !crate::agent::offered(d, &self.dev_flags_snapshot()) => Err(crate::agent::TURNED_OFF),
             // No entry has its agent any more (audit, 8): read-only, never started.
             None => Err(crate::agent::REMOVED),
             _ => Err("its agent is not in the registry"),
+        }
+    }
+
+    /// Snapshot of currently active development and prototype flags.
+    pub fn dev_flags_snapshot(&self) -> wire::DevFlags {
+        self.dev_flags.read().unwrap().clone()
+    }
+
+    /// Whether `name` is currently enabled in the shared live flag set.
+    pub fn flag_on(&self, name: &str) -> bool {
+        self.dev_flags.read().unwrap().on(name)
+    }
+
+    /// Fail-closed gate for prototype/feature endpoints: returns `FeatureError::Disabled`
+    /// (JSON-RPC `-32004`, HTTP `404`) whenever `flag` is OFF.
+    pub fn require_flag(&self, flag: &str) -> Result<(), feature_slots::FeatureError> {
+        if self.flag_on(flag) {
+            Ok(())
+        } else {
+            Err(feature_slots::FeatureError::Disabled { flag: flag.to_owned() })
+        }
+    }
+
+    /// Synchronize changed `prototype.*` flags from `settings.json` into live `dev_flags`.
+    fn sync_prototype_flags(&self, keys: &[String]) {
+        let overrides: std::collections::HashMap<String, bool> = self
+            .settings
+            .lock()
+            .unwrap()
+            .prototype_overrides()
+            .into_iter()
+            .collect();
+        let mut flags = self.dev_flags.write().unwrap();
+        for key in keys {
+            if let Some(flag) = key.strip_prefix("prototype.") {
+                let on = overrides.get(flag).copied().unwrap_or(false);
+                flags.set_prototype(flag, on);
+            }
         }
     }
 
@@ -671,10 +776,35 @@ impl HostState {
     /// the registry; its existing chats stay listed and readable as they were (the safest choice: nothing of
     /// the person's disappears, and nothing of the agent's runs), but they cannot start, prompt, fork or rewind:
     /// each says only "this agent is turned off".
-    fn spec_of(&self, agent: &AgentId) -> Result<crate::registry::AgentSpec, &'static str> {
+    pub(crate) fn spec_of(&self, agent: &AgentId) -> Result<crate::registry::AgentSpec, &'static str> {
         let reg = self.registry_now();
         let spec = self.raw_spec_of(&reg, agent)?;
         Ok(self.on_its_folder(spec))
+    }
+
+    /// Return the live allowed model list for `agent` combining the registry entry's models
+    /// with any models reported by sessions in `agent_options`.
+    pub(crate) fn allowed_models_for(&self, agent: &AgentId) -> Vec<wire::ModeInfo> {
+        let mut out = self
+            .spec_of(agent)
+            .map(|s| s.entry.models)
+            .unwrap_or_default();
+        if let Some((cached, _)) = self.agent_options.lock().unwrap().get(agent) {
+            for m in cached {
+                if !out.iter().any(|x| x.id == m.id) {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agent_models_for_test(&self, agent: AgentId, models: Vec<wire::ModeInfo>) {
+        self.agent_options
+            .lock()
+            .unwrap()
+            .insert(agent, (models, Vec::new()));
     }
 
     /// The agents as found now: at start, or by the last "Check agent harness".
@@ -776,15 +906,35 @@ impl HostState {
 
     pub fn new(cfg: &HostConfig) -> Arc<Self> {
         crate::sandbox::register_gateway_state_dir(&cfg.state_dir);
+        // Clean up any vestigial icon-pending queue from older installs (icons stay strictly local).
+        let _ = std::fs::remove_file(cfg.state_dir.join("memory-icons-pending.json"));
         let (to_page, _) = broadcast::channel(1024);
         let (turn_done, turn_done_rx) = tokio::sync::mpsc::unbounded_channel();
         let (drain, drain_rx) = tokio::sync::mpsc::unbounded_channel();
         let (steer_next, steer_next_rx) = tokio::sync::mpsc::unbounded_channel();
+        let loaded_settings = crate::settings::Settings::load(&cfg.state_dir);
+        let mut initial_flags = cfg.dev_flags.clone();
+        // Overlay persisted `prototype.<flag>` toggles from `settings.json` onto startup flags
+        // (even when `PIONEER_CHAT_DEV_FLAGS` is set) so toggles survive restarts uniformly.
+        for (flag, on) in loaded_settings.prototype_overrides() {
+            initial_flags.set_prototype(&flag, on);
+        }
+        let initial_gov_on = initial_flags.on(wire::devflags::AGENT_BUILD_GOVERNANCE);
+        let initial_gov_settings = loaded_settings.get().governance;
+        let governance = Arc::new(crate::governance::GovernanceManager::new(
+            crate::about::instance().as_deref(),
+            cfg.addr.port(),
+            &cfg.config_home,
+            &initial_gov_settings,
+            initial_gov_on,
+        ));
+        let initial_limits = governance.effective_limits(&initial_gov_settings);
+        let dev_flags = Arc::new(std::sync::RwLock::new(initial_flags));
         let state = Arc::new(Self {
             registry: cfg.registry.clone(),
-            dev_flags: cfg.dev_flags.clone(),
+            dev_flags: dev_flags.clone(),
             agent_folders: crate::agent::folder::Folders::from_env(&cfg.state_dir),
-            agent_guidance: crate::guidance::Recheck::new(&cfg.dev_flags, cfg.root.clone(), cfg.state_dir.clone(), cfg.dev, cfg.registry.guard.store()),
+            agent_guidance: crate::guidance::Recheck::new(dev_flags, cfg.root.clone(), cfg.state_dir.clone(), cfg.dev, cfg.registry.guard.store()),
             recent_file: cfg.recent_file.clone(),
             recent_folders: RwLock::new(cfg.recent_folders.clone()),
             sessions: RwLock::new(Vec::new()),
@@ -835,7 +985,6 @@ impl HostState {
             send_locks: std::sync::Mutex::new(HashMap::new()),
             memory_pending: std::sync::Mutex::new(crate::memory::PendingFile::load(cfg.state_dir.join("memory-pending.json"))),
             names_pending: std::sync::Mutex::new(crate::memory::PendingFile::load(cfg.state_dir.join("memory-names-pending.json"))),
-            icons_pending: std::sync::Mutex::new(crate::memory::PendingFile::load(cfg.state_dir.join("memory-icons-pending.json"))),
             frames: Default::default(),
             last_sweep: std::sync::Mutex::new(None),
             every_agent: std::sync::Mutex::new(None),
@@ -848,20 +997,20 @@ impl HostState {
             sessions_dirty: std::sync::atomic::AtomicBool::new(false),
             machine_folders: RwLock::new(Vec::new()),
             workspace: std::sync::Mutex::new(crate::workspace::WorkspaceFile::load(cfg.state_dir.join("workspace.json"))),
-            queues: std::sync::Mutex::new(
-                std::fs::read_to_string(cfg.state_dir.join("queues.json"))
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_default(),
-            ),
+            queues: std::sync::Mutex::new(Self::load_queues_file(&cfg.state_dir.join("queues.json"))),
             queue_ids: AtomicU64::new(1),
             running: std::sync::Mutex::new(Default::default()),
+            cancel_requested: std::sync::Mutex::new(Default::default()),
+            send_now_pending: std::sync::Mutex::new(Default::default()),
             restart_epochs: std::sync::Mutex::new(HashMap::new()),
             sandbox_autodeny: std::sync::Mutex::new(HashMap::new()),
             auth_retry_active: std::sync::Mutex::new(std::collections::HashSet::new()),
             turns: std::sync::Mutex::new(HashMap::new()),
             open_gates: std::sync::Mutex::new(Vec::new()),
             host_exec_gates: std::sync::Mutex::new(HashMap::new()),
+            running_host_execs: std::sync::Mutex::new(HashMap::new()),
+            sudo_break_glass_used: std::sync::atomic::AtomicBool::new(false),
+            mcp_inflight: std::sync::Mutex::new(HashMap::new()),
             host_exec_seq: AtomicU64::new(1),
             capabilities: std::sync::Mutex::new(crate::capabilities::CapabilitiesStore::load(&cfg.state_dir)),
             turn_done,
@@ -876,7 +1025,7 @@ impl HostState {
             subs: Default::default(),
             talks: Default::default(),
             confirms: std::sync::Mutex::new(crate::confirm::Confirms::default()),
-            settings: std::sync::Mutex::new(crate::settings::Settings::load(&cfg.state_dir)),
+            settings: std::sync::Mutex::new(loaded_settings),
             perms: std::sync::Mutex::new(crate::perms::Perms::load(&cfg.state_dir)),
             sandbox: {
                 let sb = crate::sandbox::ActiveSandbox::detect();
@@ -886,6 +1035,12 @@ impl HostState {
                 }
                 Arc::new(sb)
             },
+            build_queue: crate::build_queue::LocalBuildPool::new(
+                initial_limits.build_slots as usize,
+                initial_limits.jobs_per_build as usize,
+            ),
+            governance,
+            cache_shims_dir: crate::agent::sync_cache_shims(&cfg.root, &cfg.state_dir),
             vis: crate::vis::Vis::default(),
             mail_cfg: cfg.mail.clone(),
             stack_cfg: cfg.stack.clone(),
@@ -910,6 +1065,12 @@ impl HostState {
             diag_io_allowed: diag_io_allowed_for_instance(crate::about::instance().as_deref()),
             startup_probes_pending: AtomicUsize::new(0),
             background_probes_pending: AtomicUsize::new(0),
+            data_dir: cfg
+                .service_shared
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| cfg.config_home.join(".pioneer/data")),
+            storage_health_cache: std::sync::Mutex::new(None),
             hosts_running: cfg.allowed_hosts.clone(),
             hosts_home: cfg.config_home.clone(),
             hosts_override: cfg.allowed_hosts_override,
@@ -930,13 +1091,36 @@ impl HostState {
                 a
             },
         });
+        // Sweep dead-PID per-session disk caches and legacy `/tmp/pioneer-npm-cache-*` folders safely,
+        // and pre-create standard benign `~/.cache` subdirs once (keeping SessionAccessModel pure).
+        crate::agent::sweep_stale_session_caches(&cfg.state_dir);
+        crate::sandbox::model::ensure_standard_cache_subdirs(&cfg.config_home);
         // The agents on Pioneer's own folders, for every reader of their records (nothing with the flag off).
         state.publish_agent_folders();
         // The session list from the last run: nothing is running yet; each resumes on its next prompt.
-        if let Some(list) = std::fs::read_to_string(cfg.state_dir.join("sessions.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<SessionEntry>>(&t).ok())
-        {
+        let sessions_path = cfg.state_dir.join("sessions.json");
+        let (loaded_sessions, should_seed_default) = match std::fs::read_to_string(&sessions_path) {
+            Ok(t) => match serde_json::from_str::<Vec<SessionEntry>>(&t) {
+                Ok(list) => (Some(list), true),
+                Err(e) => {
+                    eprintln!(
+                        "projects: skipping Default project seeding because {} could not be parsed: {e}",
+                        sessions_path.display()
+                    );
+                    (None, false)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, true),
+            Err(e) => {
+                eprintln!(
+                    "projects: skipping Default project seeding because {} could not be read: {e}",
+                    sessions_path.display()
+                );
+                (None, false)
+            }
+        };
+        let mut seed_chats: Vec<crate::workspace::SeedChat> = Vec::new();
+        if let Some(list) = loaded_sessions {
             let list: Vec<SessionEntry> = list
                 .into_iter()
                 .map(|mut e| {
@@ -963,7 +1147,7 @@ impl HostState {
                     e
                 })
                 .collect();
-            // Once: a chat retitled before a title was set once (turn 92) gets its first real title back.
+            // Once: a chat retitled before a title was set once gets its first real title back.
             let mut list = list;
             let marker = cfg.state_dir.join("titles-repaired");
             let mut saved = true;
@@ -983,14 +1167,44 @@ impl HostState {
                     .collect();
                 state.workspace.lock().unwrap().move_over(&seen);
             }
+            // Collect unassigned chats for one-shot Default project seeding below.
+            if state.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
+                seed_chats = list
+                    .iter()
+                    .map(|e| {
+                        let mut places = vec![e.folder.path.clone()];
+                        if let Some(root) = crate::branches::root_of(std::path::Path::new(&e.folder.path))
+                            .map(|r| r.display().to_string())
+                        {
+                            if root != e.folder.path {
+                                places.push(root);
+                            }
+                        }
+                        crate::workspace::SeedChat {
+                            id: e.session_id.0.to_string(),
+                            folder: e.folder.path.clone(),
+                            places,
+                            archived: e.archived_at.is_some(),
+                        }
+                    })
+                    .collect();
+            }
             if let Ok(mut s) = state.sessions.try_write() {
                 *s = list;
             }
         }
+        // Once when `project-first-workspaces` is on: seed normal Default project both on fresh
+        // installs (no `sessions.json` yet) and on upgrades from existing unassigned chats. Skip
+        // seeding when `sessions.json` exists on disk but could not be read or parsed so a later
+        // repair/restore can still adopt those chats.
+        if should_seed_default && state.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
+            let listed: Vec<String> = state.folders.lock().unwrap().listed_paths();
+            state.workspace.lock().unwrap().seed_default_project(&seed_chats, &listed);
+        }
         state
     }
 
-    /// The agent is loading this session (turn 77): see `loading`.
+    /// The agent is loading this session: see `loading`.
     pub fn set_loading(&self, session: &SessionId, on: bool) {
         let mut l = self.loading.lock().unwrap();
         if on {
@@ -1000,7 +1214,7 @@ impl HostState {
         }
     }
 
-    /// Some connected page shows this chat now (turn 77).
+    /// Some connected page shows this chat now.
     pub fn is_showing(&self, session: &str) -> bool {
         self.showing.lock().unwrap().values().any(|s| s.contains(session))
     }
@@ -1111,7 +1325,7 @@ impl HostState {
 
     /// Persist `sessions.json` immediately (used when minting/forking/rewinding a `pio_*` session so
     /// the `pio_<uuid> -> agent_session` ownership mapping is durable before any restart or sweep).
-    async fn flush_sessions_now(&self) {
+    pub(crate) async fn flush_sessions_now(&self) {
         self.mark_dirty();
         self.save_sessions().await;
     }
@@ -1120,7 +1334,7 @@ impl HostState {
     /// writes (always on when `uniform-memory-capture` is enabled OR for any existing `pio_*` session
     /// even after a flag-off rollback).
     fn stamp_live_at(&self, session_id: &str) -> bool {
-        self.dev_flags.on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
+        self.flag_on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
             || crate::memory_capture::is_pio_session(session_id)
     }
 
@@ -1459,7 +1673,7 @@ impl HostState {
     }
 
     /// Whether this host captures now: its instance names a store, its launch allows it and the
-    /// Memory switch is on (turn 55).
+    /// Memory switch is on.
     pub fn capturing_now(&self) -> bool {
         self.memory_store.store.is_some() && crate::memory::capturing(self.memory, self.settings.lock().unwrap().get().switches.memory)
     }
@@ -1471,7 +1685,7 @@ impl HostState {
         all.entry(key.to_owned()).or_default().clone()
     }
 
-    /// The session's send lock, waited for (turn 60); `who` says who waits, in the log.
+    /// The session's send lock, waited for; `who` says who waits, in the log.
     pub async fn send_lock(&self, key: &str, who: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self.send_lock_of(key);
         match lock.clone().try_lock_owned() {
@@ -1490,7 +1704,7 @@ impl HostState {
         self.send_lock_of(key).try_lock_owned().ok()
     }
 
-    /// After a turn: the chat goes to this instance's memory store, by its agent's route (turn 55):
+    /// After a turn: the chat goes to this instance's memory store, by its agent's route:
     /// our harness's as this app's spool document; Codex's and Claude's own session file, the whole
     /// session it belongs to (whatever the store already holds is not sent again). In the background;
     /// a failure is logged.
@@ -1646,7 +1860,7 @@ impl HostState {
     }
 
     /// One of our harness's chats, sent; a failed send is kept pending and tried again with backoff,
-    /// across restarts, until it is in (turn 56).
+    /// across restarts, until it is in.
     pub async fn send_harness_chat(self: &Arc<Self>, entry: &SessionEntry) {
         let sid = entry.session_id.0.to_string();
         let mem = self.memory_store.clone();
@@ -1726,8 +1940,9 @@ impl HostState {
         let mem = self.memory_store.clone();
         let entries: Vec<SessionEntry> = self.sessions.read().await.clone();
         let pio_owned = crate::memory_capture::pio_owned_external_ids(&entries);
-        let labels = crate::sweep::spool_labels(&mem, &self.dev_flags, &entries).await;
-        let (g, flags, folders, state_dir) = (self.registry.guard.clone(), self.dev_flags.clone(), self.agent_folders.clone(), self.state_dir.clone());
+        let flags = self.dev_flags_snapshot();
+        let labels = crate::sweep::spool_labels(&mem, &flags, &entries).await;
+        let (g, folders, state_dir) = (self.registry.guard.clone(), self.agent_folders.clone(), self.state_dir.clone());
         let entries_for_ask = entries.clone();
         let asked = tokio::task::spawn_blocking(move || crate::sweep::ask_every_agent(&g, &flags, &folders, &state_dir, &entries_for_ask, &labels)).await.unwrap_or_default();
         let now = || crate::rfc3339(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0));
@@ -1914,6 +2129,15 @@ impl HostState {
         }
     }
 
+    /// Read Datalake's `settings-key` directly at call time (never cached on disk, never logged).
+    pub(crate) fn datalake_settings_key(&self) -> Option<crate::memory::DatalakeSecret> {
+        crate::memory::read_datalake_settings_key(
+            self.memory_store.datalake_settings_key_file.as_deref(),
+            Some(&self.data_dir),
+            Some(&self.hosts_home),
+        )
+    }
+
     /// Execute an on-demand Settings › Memory action strictly against this instance's capture store
     /// (`self.memory_store.store`), never `PIONEER_CHAT_VIEWER_STORE`.
     pub async fn handle_memory_action(
@@ -1937,7 +2161,9 @@ impl HostState {
                 if !self.capturing_now() {
                     return Err("Memory capture is paused or disabled on this instance.".into());
                 }
-                crate::memory::trigger_cleanup(&store).await
+                crate::memory_backup::invalidate_storage_health_cache(self);
+                let secret = self.datalake_settings_key();
+                crate::memory::trigger_cleanup_with_auth(&store, secret.as_ref()).await
             }
         }
     }
@@ -2126,7 +2352,7 @@ impl HostState {
         if self.connections.read().await.contains_key(session) {
             return Ok(());
         }
-        // A fresh look at what runs elsewhere (turn 43): never a second agent on a live conversation.
+        // A fresh look at what runs elsewhere: never a second agent on a live conversation.
         let kind = self.sessions.read().await.iter().find(|e| &e.session_id == session).map(|e| e.kind);
         // (Agents whose conversations other programs run: their entry can bring one in and probe for it.)
         let g = &self.registry.guard;
@@ -2139,7 +2365,7 @@ impl HostState {
         }
         let (spec, ran_in_used) = self.spec_for_chat(&entry)?;
         // What was said elsewhere since it last ran here goes into the transcript first, so the
-        // agent's replay is not needed (turn 41).
+        // agent's replay is not needed.
         self.sync_mirror(session, true).await;
         // A chat never spoken in (the Gateway's own record: no turn ended, nothing after the person's first
         // message): its agent may keep nothing to reopen (Codex writes a thread only at its first message), so it
@@ -2254,11 +2480,19 @@ impl HostState {
             return;
         }
         eprintln!("sessions: {} is no longer running: its agent's connection ended", session.0);
-        self.open_gates.lock().unwrap().retain(|(_, r)| &r.session_id != session);
-        if self.running.lock().unwrap().remove(session.0.as_ref()) {
+        let was_running = self.running.lock().unwrap().remove(session.0.as_ref());
+        self.cancel_host_exec_gates(session);
+        self.clear_open_gates_for_session(session);
+        if was_running {
             let _ = self.to_page.send(HostToPage::Turn(wire::TurnNote { session_id: session.0.to_string(), running: false, stop_reason: None, error: Some("its agent stopped".into()), held: false }));
         }
         self.mirror_running_here(session, false);
+        self.build_queue.revoke_session(session.0.as_ref());
+        {
+            let gov = Arc::clone(&self.governance);
+            let sid = session.0.to_string();
+            tokio::task::spawn_blocking(move || gov.stop_scopes_for_session(&sid));
+        }
         self.closed(session).await;
     }
 
@@ -2923,19 +3157,117 @@ impl HostState {
     }
 
     /// Stamp the authoritative Gateway UTC epoch millisecond timestamp onto a permission request's
-    /// `_meta` so page reloads and secondary windows see honest elapsed/countdown age.
-    pub fn stamp_gate_requested_at(req: &mut agent_client_protocol_schema::v1::RequestPermissionRequest) {
+    /// `_meta` so page reloads and secondary windows see honest elapsed/countdown age, and strip any
+    /// agent-supplied timeout/deadline fields so only the Gateway can declare a server deadline.
+    pub fn stamp_gate_requested_at(req: &mut agent_client_protocol_schema::v1::RequestPermissionRequest) -> u64 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let meta = req.meta.get_or_insert_with(Default::default);
         meta.insert(wire::perms::REQUESTED_AT_MS_META.into(), serde_json::Value::from(now_ms));
+        meta.remove(wire::perms::TIMEOUT_SECS_META);
+        meta.remove(wire::perms::DEADLINE_MS_META);
+        now_ms
+    }
+
+    /// Stamp an authoritative server timeout and deadline onto a Gateway-timed permission request.
+    pub fn stamp_gate_deadline(
+        req: &mut agent_client_protocol_schema::v1::RequestPermissionRequest,
+        requested_at_ms: u64,
+        timeout: std::time::Duration,
+    ) -> u64 {
+        let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+        let deadline_ms = requested_at_ms.saturating_add(timeout_ms);
+        let timeout_secs = if timeout.subsec_nanos() > 0 {
+            timeout.as_secs().saturating_add(1)
+        } else {
+            timeout.as_secs()
+        };
+        let meta = req.meta.get_or_insert_with(Default::default);
+        meta.insert(wire::perms::TIMEOUT_SECS_META.into(), serde_json::Value::from(timeout_secs));
+        meta.insert(wire::perms::DEADLINE_MS_META.into(), serde_json::Value::from(deadline_ms));
+        deadline_ms
+    }
+
+    fn should_restore_working(&self, session_id: &SessionId) -> bool {
+        if !self.running.lock().unwrap().contains(session_id.0.as_ref()) {
+            return false;
+        }
+        !self
+            .open_gates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, req)| &req.session_id == session_id)
+    }
+
+    /// Restore `SessionState::Working` when a turn is still running and no open gates remain.
+    pub(crate) async fn restore_working_if_unblocked(&self, session_id: &SessionId) {
+        if self.should_restore_working(session_id) {
+            self.touch(session_id, Some(SessionState::Working)).await;
+        }
+    }
+
+    /// Attempt to restore `SessionState::Working` synchronously via `try_write` (safe inside `Drop`
+    /// and sync callers). Returns `false` only if `sessions` lock was contended.
+    fn try_restore_working_sync(&self, session_id: &SessionId) -> bool {
+        if !self.should_restore_working(session_id) {
+            return true;
+        }
+        let Ok(mut list) = self.sessions.try_write() else {
+            return false;
+        };
+        if let Some(i) = list.iter().position(|s| &s.session_id == session_id) {
+            let mut entry = list.remove(i);
+            let mut changed = i != 0 || entry.state != SessionState::Working;
+            entry.state = SessionState::Working;
+            entry.updated_at = crate::now_rfc3339();
+            list.insert(0, entry);
+            changed |= crate::fork::release(&mut list, session_id.0.as_ref());
+            crate::fork::place(&mut list);
+            if changed {
+                self.mark_dirty();
+                self.publish_sessions(&list);
+            }
+        }
+        true
+    }
+
+    /// Clear all remaining `open_gates` for `session` and broadcast `HostToPage::Answered(reject_once)`
+    /// for every cleared gate so no page retains a stale inline card or Global Approval Tray entry.
+    pub(crate) fn clear_open_gates_for_session(&self, session: &SessionId) {
+        let removed: Vec<String> = {
+            let mut gates = self.open_gates.lock().unwrap();
+            let mut ids = Vec::new();
+            gates.retain(|(_, req)| {
+                if &req.session_id == session {
+                    let tcid = req.tool_call.tool_call_id.0.to_string();
+                    if !ids.contains(&tcid) {
+                        ids.push(tcid);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            ids
+        };
+        if !removed.is_empty() {
+            self.flush_restart_recovery_sync();
+            for tool_call_id in removed {
+                let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
+                    session_id: session.0.to_string(),
+                    tool_call_id,
+                    option_id: "reject_once".into(),
+                }));
+            }
+        }
     }
 
     /// Open a Gateway-native manual-approval card in `session_id` for `pioneer/host_exec` and await the user's click.
     pub async fn request_host_exec_approval(
-        &self,
+        self: &Arc<Self>,
         session_id: &SessionId,
         command: &str,
         cwd: Option<&str>,
@@ -2946,26 +3278,116 @@ impl HostState {
             command,
             cwd,
             reason,
-            std::time::Duration::from_secs(300),
+            HOST_EXEC_APPROVAL_TIMEOUT,
         )
         .await
     }
 
     pub(crate) async fn request_host_exec_approval_with_timeout(
-        &self,
+        self: &Arc<Self>,
         session_id: &SessionId,
         command: &str,
         cwd: Option<&str>,
         reason: &str,
         timeout: std::time::Duration,
     ) -> HostExecDecision {
+        self.request_host_exec_approval_with_timeout_and_mcp(
+            session_id,
+            command,
+            cwd,
+            reason,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn request_host_exec_approval_with_timeout_and_mcp(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        command: &str,
+        cwd: Option<&str>,
+        reason: &str,
+        timeout: std::time::Duration,
+        mcp_req: Option<(&str, &str)>,
+    ) -> HostExecDecision {
         use agent_client_protocol_schema::v1::{
             PermissionOption, PermissionOptionKind, RequestPermissionRequest, ToolCallId, ToolCallUpdate,
             ToolCallUpdateFields, ToolKind,
         };
+
+        /// RAII cleanup guard ensuring that if an MCP HTTP client disconnects and Hyper/Axum drops
+        /// this future mid-await, the pending gate is removed immediately, the card is settled, and
+        /// `SessionState::Working` is restored when no other gates remain.
+        struct HostExecGateDropGuard {
+            host: Arc<HostState>,
+            req_id_str: String,
+            session_id: SessionId,
+            tool_call_id: String,
+            armed: bool,
+        }
+
+        impl Drop for HostExecGateDropGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let removed = self.host.host_exec_gates.lock().unwrap().remove(&self.req_id_str).is_some();
+                self.host.open_gates.lock().unwrap().retain(|(k, _)| k != &self.req_id_str);
+                self.host.flush_restart_recovery_sync();
+                if removed {
+                    let _ = self.host.to_page.send(HostToPage::Answered(wire::Answered {
+                        session_id: self.session_id.0.to_string(),
+                        tool_call_id: self.tool_call_id.clone(),
+                        option_id: "reject_once".into(),
+                    }));
+                    self.host.finish_host_exec(
+                        &self.session_id,
+                        &self.tool_call_id,
+                        false,
+                        "Approval cancelled (caller disconnected)",
+                    );
+                } else {
+                    // Narrow race: another thread removed the gate (e.g. answered Approved) right
+                    // as the caller disconnected before this future resumed to execute it. Settle
+                    // cleanly so the card cannot stick as "approved" without running.
+                    self.host.finish_host_exec(
+                        &self.session_id,
+                        &self.tool_call_id,
+                        false,
+                        "Approval cancelled (caller disconnected)",
+                    );
+                }
+                if !self.host.try_restore_working_sync(&self.session_id) {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let host = Arc::clone(&self.host);
+                        let sid = self.session_id.clone();
+                        handle.spawn(async move {
+                            host.restore_working_if_unblocked(&sid).await;
+                        });
+                    }
+                }
+            }
+        }
+
         let n = self.host_exec_seq.fetch_add(1, Ordering::Relaxed);
         let req_id_str = format!("host-exec-{n}");
         let tool_call_id = ToolCallId::new(req_id_str.clone());
+        if let Some((mcp_key, id_key)) = mcp_req {
+            let inflight = self.mcp_inflight.lock().unwrap();
+            let k = (mcp_key.to_owned(), id_key.to_owned());
+            if matches!(inflight.get(&k), Some(McpInFlight::Cancelled)) {
+                return HostExecDecision {
+                    approved: false,
+                    cancelled: true,
+                    timed_out: false,
+                    outcome: HostExecOutcome::Cancelled,
+                    password: None,
+                    tool_call_id: tool_call_id.0.to_string(),
+                };
+            }
+        }
+
         let cwd_clean = cwd.map(str::trim).filter(|s| !s.is_empty());
         let mut fields = ToolCallUpdateFields::new();
         fields.title = Some(command.to_owned());
@@ -3008,21 +3430,85 @@ impl HostState {
             }],
         };
         let mut req = crate::perms::break_glass_card(base_req, &card, &bg);
-        Self::stamp_gate_requested_at(&mut req);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.host_exec_gates
-            .lock()
-            .unwrap()
-            .insert(req_id_str.clone(), (session_id.clone(), tool_call_id.0.to_string(), tx));
+        let requested_at_ms = Self::stamp_gate_requested_at(&mut req);
+        let _deadline_ms = Self::stamp_gate_deadline(&mut req, requested_at_ms, timeout);
+        let deadline = std::time::Instant::now() + timeout;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        self.host_exec_gates.lock().unwrap().insert(
+            req_id_str.clone(),
+            HostExecGate {
+                session_id: session_id.clone(),
+                tool_call_id: tool_call_id.0.to_string(),
+                deadline,
+                tx,
+            },
+        );
         self.open_gates.lock().unwrap().push((req_id_str.clone(), req.clone()));
+
+        // Register `WaitingGate` ONLY after inserting into `host_exec_gates` (and re-check for
+        // `Cancelled`) so a `notifications/cancelled` arriving in the microsecond window never
+        // misses the gate or opens a 180s card.
+        if let Some((mcp_key, id_key)) = mcp_req {
+            let mut inflight = self.mcp_inflight.lock().unwrap();
+            let k = (mcp_key.to_owned(), id_key.to_owned());
+            if matches!(inflight.get(&k), Some(McpInFlight::Cancelled)) {
+                drop(inflight);
+                self.host_exec_gates.lock().unwrap().remove(&req_id_str);
+                self.open_gates.lock().unwrap().retain(|(gk, _)| gk != &req_id_str);
+                self.flush_restart_recovery_sync();
+                return HostExecDecision {
+                    approved: false,
+                    cancelled: true,
+                    timed_out: false,
+                    outcome: HostExecOutcome::Cancelled,
+                    password: None,
+                    tool_call_id: tool_call_id.0.to_string(),
+                };
+            }
+            inflight.insert(k, McpInFlight::WaitingGate(req_id_str.clone()));
+        }
         self.flush_restart_recovery_sync();
-        let _ = self.to_page.send(HostToPage::RequestPermission {
-            id: RequestId::Str(req_id_str.clone()),
-            request: req,
-        });
-        match tokio::time::timeout(timeout, rx).await {
+
+        let mut guard = HostExecGateDropGuard {
+            host: Arc::clone(self),
+            req_id_str: req_id_str.clone(),
+            session_id: session_id.clone(),
+            tool_call_id: tool_call_id.0.to_string(),
+            armed: true,
+        };
+
+        self.touch(session_id, Some(SessionState::WaitingOnYou)).await;
+        if self.host_exec_gates.lock().unwrap().contains_key(&req_id_str) {
+            let _ = self.to_page.send(HostToPage::RequestPermission {
+                id: RequestId::Str(req_id_str.clone()),
+                request: req,
+            });
+        }
+
+        let decision = match tokio::time::timeout(timeout, &mut rx).await {
             Ok(Ok(dec)) => dec,
-            _ => {
+            Ok(Err(_)) => {
+                let removed = self.host_exec_gates.lock().unwrap().remove(&req_id_str).is_some();
+                self.open_gates.lock().unwrap().retain(|(k, _)| k != &req_id_str);
+                self.flush_restart_recovery_sync();
+                if removed {
+                    let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
+                        session_id: session_id.0.to_string(),
+                        tool_call_id: tool_call_id.0.to_string(),
+                        option_id: "reject_once".into(),
+                    }));
+                    self.finish_host_exec(session_id, tool_call_id.0.as_ref(), false, "Approval cancelled");
+                }
+                HostExecDecision {
+                    approved: false,
+                    cancelled: true,
+                    timed_out: false,
+                    outcome: HostExecOutcome::Cancelled,
+                    password: None,
+                    tool_call_id: tool_call_id.0.to_string(),
+                }
+            }
+            Err(_) => {
                 let removed = self.host_exec_gates.lock().unwrap().remove(&req_id_str).is_some();
                 self.open_gates.lock().unwrap().retain(|(k, _)| k != &req_id_str);
                 self.flush_restart_recovery_sync();
@@ -3033,15 +3519,35 @@ impl HostState {
                         option_id: "reject_once".into(),
                     }));
                     self.finish_host_exec(session_id, tool_call_id.0.as_ref(), false, "Approval timed out");
-                }
-                HostExecDecision {
-                    approved: false,
-                    cancelled: true,
-                    password: None,
-                    tool_call_id: tool_call_id.0.to_string(),
+                    HostExecDecision {
+                        approved: false,
+                        cancelled: true,
+                        timed_out: true,
+                        outcome: HostExecOutcome::TimedOut,
+                        password: None,
+                        tool_call_id: tool_call_id.0.to_string(),
+                    }
+                } else if let Ok(dec) = rx.try_recv() {
+                    // Another path (answer or cancel) won the lock immediately before timeout removal.
+                    dec
+                } else {
+                    // Narrow race: gate was already removed before timeout removal and no decision
+                    // was delivered. Settle cleanly so the card cannot stick as "approved".
+                    self.finish_host_exec(session_id, tool_call_id.0.as_ref(), false, "Approval timed out");
+                    HostExecDecision {
+                        approved: false,
+                        cancelled: true,
+                        timed_out: true,
+                        outcome: HostExecOutcome::TimedOut,
+                        password: None,
+                        tool_call_id: tool_call_id.0.to_string(),
+                    }
                 }
             }
-        }
+        };
+        guard.armed = false;
+        self.restore_working_if_unblocked(session_id).await;
+        decision
     }
 
     /// Settle a `pioneer/host_exec` UI card with `Completed` / `Failed` status and its real stdout/stderr output
@@ -3067,14 +3573,103 @@ impl HostState {
         let _ = self.to_page.send(HostToPage::SessionUpdate(notif));
     }
 
-    /// Cancel all pending `pioneer/host_exec` approval gates for `session_id` immediately (e.g. on `Esc Esc`
-    /// `PageToHost::Cancel` or session shutdown) so `request_host_exec_approval` never hangs for 300s.
+    /// Cancel one specific pending `pioneer/host_exec` gate by its request id (e.g. from MCP
+    /// `notifications/cancelled`), settling the card immediately and waking the awaiting call.
+    pub(crate) fn cancel_host_exec_gate_by_id(&self, req_id_str: &str, reason: &str) -> bool {
+        let Some(gate) = self.host_exec_gates.lock().unwrap().remove(req_id_str) else {
+            return false;
+        };
+        self.open_gates.lock().unwrap().retain(|(k, _)| k != req_id_str);
+        self.flush_restart_recovery_sync();
+        let HostExecGate { session_id, tool_call_id, tx, .. } = gate;
+        let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
+            session_id: session_id.0.to_string(),
+            tool_call_id: tool_call_id.clone(),
+            option_id: "reject_once".into(),
+        }));
+        self.finish_host_exec(&session_id, &tool_call_id, false, reason);
+        let _ = tx.send(HostExecDecision {
+            approved: false,
+            cancelled: true,
+            timed_out: false,
+            outcome: HostExecOutcome::Cancelled,
+            password: None,
+            tool_call_id,
+        });
+        let _ = self.try_restore_working_sync(&session_id);
+        true
+    }
+
+    /// Record that a passworded break-glass host command ran so shutdown can run synchronous `sudo -k`.
+    pub fn note_sudo_break_glass_used(&self) {
+        self.sudo_break_glass_used.store(true, Ordering::Release);
+    }
+
+    /// Cancel one specific approved, currently running `pioneer/host_exec` task by its `tool_call_id`.
+    pub(crate) fn cancel_running_host_exec_by_id(&self, tool_call_id: &str, reason: &str) -> bool {
+        let Some(running) = self.running_host_execs.lock().unwrap().remove(tool_call_id) else {
+            return false;
+        };
+        let _ = running.cancel_tx.send(reason.to_owned());
+        true
+    }
+
+    /// Handle an MCP `notifications/cancelled` for `(mcp_key, id_key)` by cancelling any pending
+    /// manual-approval gate OR already-approved running host command owned by that request (or
+    /// marking the request cancelled before a gate opens).
+    pub(crate) fn cancel_mcp_request(&self, mcp_key: &str, id_key: &str) -> bool {
+        enum CancelTarget {
+            Gate(String),
+            Running(String),
+            None,
+        }
+        let target = {
+            let mut inflight = self.mcp_inflight.lock().unwrap();
+            let k = (mcp_key.to_owned(), id_key.to_owned());
+            match inflight.get_mut(&k) {
+                Some(state) => {
+                    let prev = std::mem::replace(state, McpInFlight::Cancelled);
+                    match prev {
+                        McpInFlight::WaitingGate(gid) => CancelTarget::Gate(gid),
+                        McpInFlight::Running(tid) => CancelTarget::Running(tid),
+                        McpInFlight::Started | McpInFlight::Cancelled => CancelTarget::None,
+                    }
+                }
+                None => CancelTarget::None,
+            }
+        };
+        match target {
+            CancelTarget::Gate(gid) => self.cancel_host_exec_gate_by_id(&gid, "Approval cancelled by caller"),
+            CancelTarget::Running(tid) => self.cancel_running_host_exec_by_id(&tid, "Host command cancelled by caller"),
+            CancelTarget::None => false,
+        }
+    }
+
+    /// Cancel all pending `pioneer/host_exec` approval gates AND any running approved `host_exec`
+    /// commands for `session_id` immediately (e.g. on `Esc Esc` `PageToHost::Cancel`, `turn_finished`,
+    /// or session shutdown) so neither approval waits nor running commands hang.
     pub fn cancel_host_exec_gates(&self, session_id: &SessionId) {
+        let running_cancels: Vec<tokio::sync::oneshot::Sender<String>> = {
+            let mut map = self.running_host_execs.lock().unwrap();
+            let run_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, r)| &r.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            run_keys
+                .into_iter()
+                .filter_map(|k| map.remove(&k).map(|r| r.cancel_tx))
+                .collect()
+        };
+        for cancel_tx in running_cancels {
+            let _ = cancel_tx.send("Cancelled by owner".into());
+        }
+
         let keys: Vec<String> = {
             let gates = self.host_exec_gates.lock().unwrap();
             gates
                 .iter()
-                .filter(|(_, (sid, _, _))| sid == session_id)
+                .filter(|(_, g)| &g.session_id == session_id)
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -3092,7 +3687,7 @@ impl HostState {
         }
         self.open_gates.lock().unwrap().retain(|(k, _)| !keys.contains(k));
         self.flush_restart_recovery_sync();
-        for (_req_id, (sid, tool_call_id, tx)) in cancelled {
+        for (_req_id, HostExecGate { session_id: sid, tool_call_id, tx, .. }) in cancelled {
             let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
                 session_id: sid.0.to_string(),
                 tool_call_id: tool_call_id.clone(),
@@ -3102,14 +3697,18 @@ impl HostState {
             let _ = tx.send(HostExecDecision {
                 approved: false,
                 cancelled: true,
+                timed_out: false,
+                outcome: HostExecOutcome::Cancelled,
                 password: None,
                 tool_call_id,
             });
         }
+        let _ = self.try_restore_working_sync(session_id);
     }
 
     /// Answer a pending `pioneer/host_exec` gate if `id` matches one. Takes `response` mutably so any
-    /// one-time host elevation secret is moved (never cloned) out of `_meta` and zeroized on refusal/deny.
+    /// one-time host elevation secret is moved (never cloned) out of `_meta` and zeroized on refusal,
+    /// deny, expiry, or dropped receiver.
     pub fn answer_host_exec_gate(
         &self,
         id: &RequestId,
@@ -3132,7 +3731,7 @@ impl HostState {
             eprintln!("host_exec: answer from an unrendered connection refused ({key})");
             return true;
         }
-        let Some((session_id, tool_call_id, tx)) = self.host_exec_gates.lock().unwrap().remove(&key) else {
+        let Some(gate) = self.host_exec_gates.lock().unwrap().remove(&key) else {
             if let Some(pw) = secret {
                 crate::policy::zeroize_string(pw);
             }
@@ -3140,17 +3739,36 @@ impl HostState {
         };
         self.open_gates.lock().unwrap().retain(|(k, _)| k != &key);
         self.flush_restart_recovery_sync();
+
+        let HostExecGate { session_id, tool_call_id, deadline, tx } = gate;
+
+        // Hard server-side expiry check: once past the authoritative deadline, NEVER approve.
+        if std::time::Instant::now() >= deadline {
+            if let Some(pw) = secret {
+                crate::policy::zeroize_string(pw);
+            }
+            let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
+                session_id: session_id.0.to_string(),
+                tool_call_id: tool_call_id.clone(),
+                option_id: "reject_once".into(),
+            }));
+            self.finish_host_exec(&session_id, &tool_call_id, false, "Approval timed out");
+            let _ = tx.send(HostExecDecision {
+                approved: false,
+                cancelled: true,
+                timed_out: true,
+                outcome: HostExecOutcome::TimedOut,
+                password: None,
+                tool_call_id,
+            });
+            let _ = self.try_restore_working_sync(&session_id);
+            return true;
+        }
+
         let picked = match &response.outcome {
             agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(s) => s.option_id.0.to_string(),
             _ => String::new(),
         };
-        if !picked.is_empty() {
-            let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
-                session_id: session_id.0.to_string(),
-                tool_call_id: tool_call_id.clone(),
-                option_id: picked.clone(),
-            }));
-        }
         let approved = picked == wire::perms::BREAK_GLASS_ID;
         let password = if approved {
             secret
@@ -3160,20 +3778,50 @@ impl HostState {
             }
             None
         };
-        if approved {
-            let _ = self.to_page.send(HostToPage::PioneerAnswered(wire::perms::PioneerAnswered {
-                session_id: session_id.0.to_string(),
-                tool_call_id: tool_call_id.clone(),
-                by: wire::perms::AnsweredBy::BreakGlass,
-                reason: None,
-            }));
-        }
-        let _ = tx.send(HostExecDecision {
+        let decision = HostExecDecision {
             approved,
             cancelled: false,
+            timed_out: false,
+            outcome: if approved { HostExecOutcome::Approved } else { HostExecOutcome::Denied },
             password,
-            tool_call_id,
-        });
+            tool_call_id: tool_call_id.clone(),
+        };
+        match tx.send(decision) {
+            Ok(()) => {
+                if !picked.is_empty() {
+                    let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
+                        session_id: session_id.0.to_string(),
+                        tool_call_id: tool_call_id.clone(),
+                        option_id: picked,
+                    }));
+                }
+                if approved {
+                    let _ = self.to_page.send(HostToPage::PioneerAnswered(wire::perms::PioneerAnswered {
+                        session_id: session_id.0.to_string(),
+                        tool_call_id: tool_call_id.clone(),
+                        by: wire::perms::AnsweredBy::BreakGlass,
+                        reason: None,
+                    }));
+                }
+            }
+            Err(_returned) => {
+                // Receiver already dropped (timeout/disconnect): `_returned` drops here and zeroizes
+                // any password via `Drop for HostExecDecision`, and we settle cleanly without
+                // leaving the card spinning in `running`.
+                let _ = self.to_page.send(HostToPage::Answered(wire::Answered {
+                    session_id: session_id.0.to_string(),
+                    tool_call_id: tool_call_id.clone(),
+                    option_id: "reject_once".into(),
+                }));
+                self.finish_host_exec(
+                    &session_id,
+                    &tool_call_id,
+                    false,
+                    "Approval expired or caller disconnected",
+                );
+            }
+        }
+        let _ = self.try_restore_working_sync(&session_id);
         true
     }
 
@@ -3297,7 +3945,6 @@ impl HostState {
         about.memory.caught_up = self.caught_up.lock().unwrap().clone();
         about.memory.pending = self.memory_pending.lock().unwrap().shown();
         about.memory.pending.extend(self.names_pending.lock().unwrap().shown());
-        about.memory.pending.extend(self.icons_pending.lock().unwrap().shown());
         about.memory.sweep = self.last_sweep.lock().unwrap().clone();
         about.memory.public_id_name = Some(crate::memory::m2::words(&self.memory_store));
         about.memory.every_agent = Some(self.every_agent.lock().unwrap().clone().unwrap_or_else(|| "not asked yet: memory's client is asked whether it takes the list a minute after start".to_owned()));
@@ -3317,6 +3964,11 @@ impl HostState {
         }
         about.dictation = crate::speech::info(&eff_dictation);
         about.gateway = self.gateway_hosts();
+        about.governance = self.governance.about(
+            &settings.governance,
+            self.flag_on(wire::devflags::AGENT_BUILD_GOVERNANCE),
+            self.cache_shims_dir.is_some(),
+        );
         HostToPage::Settings(wire::SettingsState { settings, about, rev, refused: None })
     }
 
@@ -3341,7 +3993,7 @@ impl HostState {
     }
 
     /// An "always" answer for a folder: kept as the folder's rule only once a person allows it in an
-    /// Editor page (turn 99; the answer itself has already answered this call once).
+    /// Editor page (the answer itself has already answered this call once).
     pub fn keep_rule(&self, folder: &Folder, agent: &AgentId, decision: Decision, scope: Scope) {
         self.folders.lock().unwrap().touch(folder);
         let what = format!("Keep {}'s Always answer as a rule in {}: {}", crate::confirm::agent_short(&agent.0), folder.display, crate::confirm::scope_words(&scope));
@@ -3356,7 +4008,7 @@ impl HostState {
         let _ = self.to_page.send(HostToPage::Pending(wire::PendingList::default()));
     }
 
-    /// Hold a change of an Editor-only setting (turn 99), described in plain words.
+    /// Hold a change of an Editor-only setting, described in plain words.
     pub fn hold_write(&self, key: &str, value: Option<serde_json::Value>, origin: crate::confirm::Origin, page: Option<u64>) -> String {
         use crate::confirm::{scope_words, service_words, speech_words};
         let (old, default) = {
@@ -3509,12 +4161,37 @@ impl HostState {
                 let _ = self.to_page.send(self.settings_msg());
                 Ok(())
             }
+            Held::MemoryBackupSetting { key, value, old } => {
+                crate::memory_backup::apply_confirmed_setting(self, &key, &value, &old).await
+            }
         }
     }
 
     /// Settings changed (by a call, a page or the host): every page hears, the folder list when a folder's
     /// own changed, the agents when an agent's defaults did.
     pub async fn settings_changed(&self, keys: &[String]) {
+        let mut broadcast_registry = false;
+        let pfw_key = format!("prototype.{}", wire::devflags::PROJECT_FIRST_WORKSPACES);
+        let pfw_changed = keys.iter().any(|k| k == &pfw_key);
+        if keys.iter().any(|k| k.starts_with("prototype.")) {
+            self.sync_prototype_flags(keys);
+            crate::features::on_prototype_flags_changed(keys);
+            broadcast_registry = true;
+        }
+        if pfw_changed && self.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
+            self.seed_default_project_async().await;
+        }
+        let gov_flag_key = format!("prototype.{}", wire::devflags::AGENT_BUILD_GOVERNANCE);
+        let gov_changed = keys.iter().any(|k| k.starts_with("governance.") || k == &gov_flag_key);
+        if gov_changed && self.flag_on(wire::devflags::AGENT_BUILD_GOVERNANCE) {
+            use crate::build_queue::BuildScheduler;
+            let gov_settings = self.settings.lock().unwrap().get().governance;
+            let limits = self.governance.effective_limits(&gov_settings);
+            self.build_queue
+                .set_limits(limits.build_slots as usize, limits.jobs_per_build as usize);
+            let gov_mgr = Arc::clone(&self.governance);
+            let _ = tokio::task::spawn_blocking(move || gov_mgr.apply_live_limits(&gov_settings)).await;
+        }
         let _ = self.to_page.send(self.settings_msg());
         if keys.iter().any(|k| k.starts_with("folders.")) {
             let _ = self.to_page.send(self.folders_msg());
@@ -3523,8 +4200,94 @@ impl HostState {
             if keys.iter().any(|k| k.starts_with("agents.") && k.ends_with(".folder")) {
                 self.publish_agent_folders();
             }
+            broadcast_registry = true;
+        }
+        if broadcast_registry {
             let _ = self.to_page.send(self.registry_msg().await);
         }
+        if pfw_changed {
+            // Each connected page socket intercepts this sentinel and sends its own window's
+            // workspace for the new project-first mode.
+            let _ = self.to_page.send(HostToPage::Workspace(wire::Workspace::default()));
+        }
+    }
+
+    /// Run one-shot idempotent Default project seeding asynchronously (resolving worktree main
+    /// repo roots off Tokio worker threads).
+    async fn seed_default_project_async(&self) {
+        let needs = {
+            let w = self.workspace.lock().unwrap();
+            !w.store.default_seeded
+                && !w
+                    .store
+                    .deleted
+                    .iter()
+                    .any(|d| d == crate::workspace::DEFAULT_PROJECT_ID)
+        };
+        if !needs {
+            return;
+        }
+        let raw: Vec<(String, String, bool)> = self
+            .sessions
+            .read()
+            .await
+            .iter()
+            .map(|e| (e.session_id.0.to_string(), e.folder.path.clone(), e.archived_at.is_some()))
+            .collect();
+        let seed_chats = tokio::task::spawn_blocking(move || {
+            raw.into_iter()
+                .map(|(id, folder, archived)| {
+                    let mut places = vec![folder.clone()];
+                    if let Some(root) = crate::branches::root_of(std::path::Path::new(&folder))
+                        .map(|r| r.display().to_string())
+                    {
+                        if root != folder {
+                            places.push(root);
+                        }
+                    }
+                    crate::workspace::SeedChat { id, folder, places, archived }
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let listed = self.folders.lock().unwrap().listed_paths();
+        self.workspace
+            .lock()
+            .unwrap()
+            .seed_default_project(&seed_chats, &listed);
+    }
+
+    /// Attach a newly discovered external/CLI session under `project-first-workspaces` priority.
+    async fn attach_discovered_session(&self, session_id: &str, folder: &str) {
+        if !self.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
+            return;
+        }
+        let folder_owned = folder.to_owned();
+        let places = tokio::task::spawn_blocking(move || {
+            let mut at = if folder_owned.is_empty() { vec![] } else { vec![folder_owned.clone()] };
+            if !folder_owned.is_empty() {
+                if let Some(root) = crate::branches::root_of(std::path::Path::new(&folder_owned))
+                    .map(|r| r.display().to_string())
+                {
+                    if root != folder_owned {
+                        at.push(root);
+                    }
+                }
+            }
+            at
+        })
+        .await
+        .unwrap_or_default();
+        let msg = {
+            let mut w = self.workspace.lock().unwrap();
+            if !w.store.attach_discovered_session(session_id, folder, &places) {
+                return;
+            }
+            w.save();
+            HostToPage::Projects(wire::Projects { projects: w.store.projects.clone() })
+        };
+        let _ = self.to_page.send(msg);
     }
 
     /// Bump and return a session's monotonic restart epoch (Lock-In #1).
@@ -3552,8 +4315,15 @@ impl HostState {
     }
 
     async fn shutdown_inner(&self, session: &SessionId) {
-        self.open_gates.lock().unwrap().retain(|(_, r)| &r.session_id != session);
-        if self.running.lock().unwrap().remove(session.0.as_ref()) {
+        let was_running = self.running.lock().unwrap().remove(session.0.as_ref());
+        self.cancel_host_exec_gates(session);
+        self.clear_open_gates_for_session(session);
+        if self.running_host_execs.lock().unwrap().is_empty()
+            && self.sudo_break_glass_used.swap(false, Ordering::AcqRel)
+        {
+            crate::policy::invalidate_sudo_timestamp_sync(&self.state_dir);
+        }
+        if was_running {
             let _ = self.to_page.send(HostToPage::Turn(wire::TurnNote { session_id: session.0.to_string(), running: false, stop_reason: Some(agent_client_protocol_schema::v1::StopReason::Cancelled), error: None, held: false }));
         }
         self.flush_restart_recovery_async().await;
@@ -3564,6 +4334,12 @@ impl HostState {
             drop(c);
         }
         self.mirror_running_here(session, false);
+        self.build_queue.revoke_session(session.0.as_ref());
+        {
+            let gov = Arc::clone(&self.governance);
+            let sid = session.0.to_string();
+            tokio::task::spawn_blocking(move || gov.stop_scopes_for_session(&sid));
+        }
         self.closed(session).await;
         eprintln!("sessions: {} shut down", session.0);
     }
@@ -3607,7 +4383,7 @@ impl HostState {
         expected_epoch: u64,
         ctx: &RestartContinueContext,
     ) -> bool {
-        if !self.dev_flags.on(wire::devflags::PERM_SAVE_RESTART_AUTO_CONTINUE) {
+        if !self.flag_on(wire::devflags::PERM_SAVE_RESTART_AUTO_CONTINUE) {
             return false;
         }
         if self.restart_epoch_of(session.0.as_ref()) != expected_epoch {
@@ -3802,9 +4578,10 @@ impl HostState {
         if let wire::ProjectOp::Delete { id, stop_services: true } = &op {
             self.stop_project_services(id).await;
         }
+        let project_first = self.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES);
         let msg = {
             let mut w = self.workspace.lock().unwrap();
-            if !w.store.apply(&op, &|c| places.get(c).cloned().unwrap_or_default()) {
+            if !w.store.apply_for(&op, &|c| places.get(c).cloned().unwrap_or_default(), project_first) {
                 return;
             }
             w.save();
@@ -3838,13 +4615,12 @@ impl HostState {
         // from its agent's latest report (the one the page shows).
         let g = &self.registry.guard;
         let then_load = crate::agent::report::fork_decision(spec.def(), g.report_of(spec.def()).as_ref())?;
-        // What was said elsewhere since it last ran here goes into its transcript first (turn 41).
+        // What was said elsewhere since it last ran here goes into its transcript first.
         self.sync_mirror(from, false).await;
         // A rewound chat is forked from the session its agent goes on in.
         let open = crate::agents::Open::Fork { from: entry.agent_session_id().clone(), then_load, at: None, history: from.clone() };
         let alias = self
-            .dev_flags
-            .on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
+            .flag_on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
             .then(|| crate::agents::Alias {
                 chat: crate::memory_capture::mint_pio_session_id(),
                 rewind: None,
@@ -3882,7 +4658,7 @@ impl HostState {
                 held: None,
                 ..entry.clone()
             };
-            // Its icon is a copy of its original's (turn 108): a picture copied into the fork's own place.
+            // Its icon is a copy of its original's: a picture copied into the fork's own place.
             let mut fork = fork;
             if let Some(wire::icon::Icon::Picture(f)) = &fork.icon {
                 fork.icon = crate::attach::copy_kept_image(&self.state_dir.join("images"), f, fork.session_id.0.as_ref()).map(wire::icon::Icon::Picture);
@@ -3911,7 +4687,6 @@ impl HostState {
         }
         self.publish_sessions(&*self.sessions.read().await);
         let _ = self.to_page.send(self.settings_msg());
-        self.hold_icon(&fork.session_id).await;
         eprintln!("sessions: {} forked from {} ({})", fork.session_id.0, from.0, fork.shown_name());
         Ok(fork)
     }
@@ -3945,7 +4720,7 @@ impl HostState {
         let (spec, ran_in) = self.spec_for_chat(&entry)?;
         let def = spec.def();
         let (Some(fork), Some(rw)) = (def.fork.as_ref(), def.rewind.as_ref()) else { return Err(crate::agent::CANT_REWIND.into()) };
-        // What was said elsewhere since it last ran here goes into its record first (turn 41).
+        // What was said elsewhere since it last ran here goes into its record first.
         self.sync_mirror(chat, false).await;
         // Its messages and turns only, never the whole record.
         let events = self.transcripts.read_messages(&chat.0);
@@ -4069,7 +4844,7 @@ impl HostState {
     /// picture kept with the chat as pasted pictures are (`<state>/images/<chat>/<sha256>.<ext>`, served
     /// at `/images/<chat>/<file>`); `None` removes it. A value that is not one emoji, or bytes that are
     /// not a picture, are refused and the chat is left as it was. Every page hears of it, as of a rename;
-    /// the memory gets it with the chat's name (held until it takes one).
+    /// chat icons stay strictly local in Gateway (`sessions.json` and `state/images/`).
     pub async fn set_icon(self: &Arc<Self>, session: &SessionId, input: Option<wire::icon::IconInput>) -> Result<(), String> {
         use wire::icon::{Icon, IconInput};
         if !self.sessions.read().await.iter().any(|e| &e.session_id == session) {
@@ -4094,40 +4869,7 @@ impl HostState {
             }
         };
         self.update_entry(session, |e| e.icon = icon).await;
-        self.hold_icon(session).await;
         Ok(())
-    }
-
-    /// A chat's icon, held for the memory with its name (turn 108): the memory's name call takes a name
-    /// only today, so the icon waits as an unsent name waits, and Settings → Memory counts it. Shaped so
-    /// that sending it later is one field: the emoji's text, or `asset:<sha256>` for a picture (sent as an
-    /// asset first, from `file`). A chat with no icon holds nothing.
-    async fn hold_icon(self: &Arc<Self>, session: &SessionId) {
-        if !self.capturing_now() || self.memory_store.store.is_none() {
-            return;
-        }
-        let entry = self.sessions.read().await.iter().find(|e| &e.session_id == session).cloned();
-        let sid = session.0.to_string();
-        let changed = {
-            let mut p = self.icons_pending.lock().unwrap();
-            match entry.as_ref().and_then(|e| e.icon.clone().map(|i| (e, i))) {
-                Some((e, icon)) => {
-                    // The id the name goes under (one seam, `icon-held-under-its-store-id`, B4).
-                    let id = crate::memory::icon_id(e);
-                    let file = match &icon {
-                        wire::icon::Icon::Picture(f) => f.split_once('/').and_then(|(s, n)| crate::attach::image_path(&self.state_dir.join("images"), s, n)).map(|p| p.display().to_string()).unwrap_or_default(),
-                        wire::icon::Icon::Emoji(_) => String::new(),
-                    };
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                    p.icon_held(&sid, &id, &icon.memory_value(), &file, now);
-                    true
-                }
-                None => p.done(&sid),
-            }
-        };
-        if changed {
-            let _ = self.to_page.send(self.settings_msg());
-        }
     }
 
     async fn update_entry(&self, session: &SessionId, f: impl FnOnce(&mut SessionEntry)) {
@@ -4200,7 +4942,7 @@ impl HostState {
             MaybeUndefined::Undefined => None,
         };
         let child = update.session_id.clone();
-        // An agent that finishes while no page shows its chat is counted until one does (turn 77); one
+        // An agent that finishes while no page shows its chat is counted until one does; one
         // that finishes in view, or in a load's replay, never is.
         let unnoticed = !self.starting(parent.0.as_ref()) && !self.is_showing(parent.0.as_ref()) && !self.loading.lock().unwrap().contains(parent.0.as_ref());
         // Sets the state the update gives; returns whether that changed the state held (a stop reason the
@@ -4542,14 +5284,14 @@ impl HostState {
             changed |= crate::fork::release(&mut list, session.0.as_ref());
         }
         crate::fork::place(&mut list);
-        // Only the moved chat's entry goes (item 65); the page places it at the top itself.
+        // Only the moved chat's entry goes; the page places it at the top itself.
         if changed {
             self.publish_sessions(&list);
         }
         drop(list);
     }
 
-    /// A chat's title is set once (turn 92, `crate::title`): its placeholder (the first message) is replaced,
+    /// A chat's title is set once (`crate::title`): its placeholder (the first message) is replaced,
     /// by the agent's own placeholder or its first real title; a real title is never replaced by the agent,
     /// rewound or not. The host's own placeholder comes here too (`title_if_untitled`).
     pub async fn set_title(&self, session: &SessionId, title: String) {
@@ -4583,7 +5325,7 @@ impl HostState {
         drop(list);
     }
 
-    async fn add_session(&self, entry: SessionEntry, conn: AgentConnection) {
+    pub(crate) async fn add_session(&self, entry: SessionEntry, conn: AgentConnection) {
         self.mark_dirty();
         self.connections.write().await.insert(entry.session_id.clone(), conn);
         self.idle_touch(entry.session_id.0.as_ref());
@@ -4636,7 +5378,7 @@ impl HostState {
             a.guide = crate::guidance::guide(&a.id.0);
         }
         let caps_all = self.capabilities.lock().unwrap().all();
-        let show_protocol_badge = self.dev_flags.on(wire::devflags::SETTINGS_AGENTS_PROTOCOL_BADGE);
+        let show_protocol_badge = self.flag_on(wire::devflags::SETTINGS_AGENTS_PROTOCOL_BADGE);
         for (a, spec) in agents.iter_mut().zip(reg.specs.iter()) {
             if a.modes.is_empty() {
                 if let Some(m) = learned.get(&a.id) {
@@ -4686,7 +5428,8 @@ impl HostState {
             agents,
             recent_folders: self.recent_folders.read().await.clone(),
             homes: Self::homes(),
-            dev_flags: self.dev_flags.clone(),
+            dev_flags: self.dev_flags_snapshot(),
+            prototype_catalog: wire::devflags::prototype_catalog(),
             agents_checked: self.agent_guidance.checks(),
             sources: crate::agent::source_looks(),
             read_only_sources: crate::agent::read_only_sources(),
@@ -4807,7 +5550,7 @@ impl HostState {
 
 /// Request extension populated by `guard_layer` recording whether the TCP peer is loopback.
 #[derive(Clone, Copy)]
-struct PeerLoopback(bool);
+pub(crate) struct PeerLoopback(pub(crate) bool);
 
 /// The routes: `/ws`, `/auth/*`, read-only asset routes, `/settings*`, `/lab/*`, and the static page.
 pub fn router(state: Arc<HostState>, page_dir: PathBuf) -> Router {
@@ -4833,10 +5576,29 @@ pub fn router(state: Arc<HostState>, page_dir: PathBuf) -> Router {
         .route(crate::webmedia::PATH, get(serve_web_media))
         // The service tool every chat is given: MCP over HTTP, keyed per chat.
         .route("/mcp/{key}", axum::routing::post(services_serve::mcp_post).get(services_serve::mcp_get).delete(services_serve::mcp_delete))
+        // Cooperative Rust build slot queue (narrow per-session token, loopback only, no Origin header, hard 256-byte cap).
+        .route(
+            "/build-slot/acquire",
+            axum::routing::post(build_slot_acquire)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::build_queue::MAX_ACQUIRE_BODY_BYTES)),
+        )
+        // Owner-only build-queue status & slot release endpoints (never callable with build-slot token;
+        // status accepts both GET for Bearer CLI/tests and POST for same-origin browser fetch with Origin header).
+        .route("/api/build-queue/status", get(build_queue_status).post(build_queue_status))
+        .route("/api/build-queue/release", axum::routing::post(build_queue_release))
         // The settings calls: authenticated via Bearer `<settings-key>` (CLI) or exact same-origin browser request.
         .route("/settings", get(settings_all))
         .route("/settings/events", get(settings_events))
         .route("/settings/{key}", get(setting_get).put(setting_put).delete(setting_delete))
+        // Isolated prototype feature RPC endpoints (fail-closed 404 when the prototype flag is OFF).
+        .route(
+            "/api/features/{flag}/{method}",
+            get(crate::features::http_feature_get)
+                .post(crate::features::http_feature_post)
+                .put(crate::features::http_feature_put),
+        )
+        .merge(crate::features::feature_routes())
+        .merge(crate::memory_backup::routes())
         // Non-production self-I/O diagnostic counter (`rchar` only, behind settings-key + scratch/test allow-list).
         .route("/_diag/io", get(diag_io))
         // Browser experiments (`/lab/<name>/`): dynamically resolved from `labs_dir`, gated on read-only asset tokens.
@@ -4856,6 +5618,11 @@ pub fn router(state: Arc<HostState>, page_dir: PathBuf) -> Router {
         .route("/index.html", get({
             let dir = page_dir.clone();
             move || page_index(dir.clone())
+        }))
+        // Same-origin AudioWorklet module for dictation capture (loaded under strict `script-src 'self'`).
+        .route("/assets/dictation-worklet.js", get({
+            let dir = page_dir.clone();
+            move || page_dictation_worklet(dir.clone())
         }))
         // The page's code and styles: precompressed (build.sh) when the browser takes it; a content-hashed asset
         // cached for good. index.html is never cached (page_index), so a new release's page names new asset files.
@@ -5012,6 +5779,24 @@ async fn page_index(dir: PathBuf) -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_SECURITY_POLICY, SHELL_CSP),
             (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Serve the Editor's same-origin `AudioWorklet` module with `application/javascript`,
+/// `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+async fn page_dictation_worklet(dir: PathBuf) -> Response {
+    let Ok(bytes) = tokio::fs::read(dir.join("assets/dictation-worklet.js")).await else {
+        return (StatusCode::NOT_FOUND, "no dictation worklet").into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
@@ -5435,6 +6220,187 @@ async fn settings_all(
     no_store_json(StatusCode::OK, v)
 }
 
+/// `POST /build-slot/acquire`: cooperative Rust build-slot lease stream for `shims/cargo`.
+///
+/// Security invariants:
+/// - Loopback peer only; refuses ANY request carrying an `Origin` header (`403`).
+/// - Strict 256-byte body cap (`413`) and `deny_unknown_fields` (`token`, `subcommand`, `reclaim` only).
+/// - Narrow per-session `PIONEER_BUILD_SLOT_TOKEN` verified in constant time (75 ms delay on mismatch).
+/// - Per-token & global open-connection caps; instant `Drop` EOF slot release on client disconnect.
+async fn build_slot_acquire(
+    State(state): State<Arc<HostState>>,
+    axum::Extension(PeerLoopback(peer_loopback)): axum::Extension<PeerLoopback>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !peer_loopback || headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if body.len() > crate::build_queue::MAX_ACQUIRE_BODY_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+    }
+    let req: crate::build_queue::AcquireRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid request").into_response(),
+    };
+    let Some(subcommand) = crate::build_queue::sanitize_subcommand(&req.subcommand) else {
+        return (StatusCode::BAD_REQUEST, "invalid subcommand").into_response();
+    };
+    let Some(info) = state.build_queue.verify_token(&req.token) else {
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    };
+    let Some(conn_guard) = state.build_queue.track_connection(&req.token) else {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many open connections").into_response();
+    };
+
+    let pool = Arc::clone(&state.build_queue);
+    let outcome = pool.try_acquire_or_enqueue(&info, subcommand, req.reclaim);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+
+    tokio::spawn(async move {
+        let _conn = conn_guard;
+        let lease_guard = match outcome {
+            crate::build_queue::AcquireOutcome::Granted { guard, jobs } => {
+                let line = format!("{{\"granted\":true,\"jobs\":{jobs}}}\n");
+                if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                    return;
+                }
+                guard
+            }
+            crate::build_queue::AcquireOutcome::Queued {
+                mut waiter_guard,
+                position,
+                rx: mut wait_rx,
+            } => {
+                let qline = format!("{{\"queued\":true,\"position\":{position}}}\n");
+                if tx.send(Ok(axum::body::Bytes::from(qline))).await.is_err() {
+                    return;
+                }
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+                tick.tick().await;
+                let (lease_id, jobs) = loop {
+                    tokio::select! {
+                        res = &mut wait_rx => match res {
+                            Ok(pair) => {
+                                waiter_guard.disarm();
+                                break pair;
+                            }
+                            Err(_) => return,
+                        },
+                        _ = tick.tick() => {
+                            pool.sweep_expired();
+                            if tx.send(Ok(axum::body::Bytes::from_static(b"\n"))).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tx.closed() => return,
+                    }
+                };
+                let guard = pool.wrap_granted_lease(lease_id);
+                let gline = format!("{{\"granted\":true,\"jobs\":{jobs}}}\n");
+                if tx.send(Ok(axum::body::Bytes::from(gline))).await.is_err() {
+                    return;
+                }
+                guard
+            }
+        };
+
+        // Hold the slot until the client disconnects (EOF -> `tx.closed()`) or max-hold sweeps it.
+        let _lease = lease_guard;
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                _ = keepalive.tick() => {
+                    pool.sweep_expired();
+                    if tx.send(Ok(axum::body::Bytes::from_static(b"\n"))).await.is_err() {
+                        break;
+                    }
+                }
+                _ = tx.closed() => break,
+            }
+        }
+    });
+
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// `GET /api/build-queue/status`: owner-only build queue snapshot with server-side Privacy Mode masking.
+async fn build_queue_status(
+    State(state): State<Arc<HostState>>,
+    axum::Extension(PeerLoopback(peer_loopback)): axum::Extension<PeerLoopback>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    use crate::build_queue::BuildScheduler;
+    if let Err(e) = state.guard.check_settings_auth_for_peer(&uri, &headers, peer_loopback) {
+        return settings_auth_error(e);
+    }
+    let any_safe_share = state
+        .workspace
+        .lock()
+        .unwrap()
+        .store
+        .windows
+        .values()
+        .any(|w| w.safe_share);
+    let private_sessions: std::collections::HashSet<String> = {
+        let ws = state.workspace.lock().unwrap();
+        ws.store
+            .projects
+            .iter()
+            .filter(|p| p.private)
+            .flat_map(|p| p.chats.iter().cloned())
+            .collect()
+    };
+    let snap = state
+        .build_queue
+        .snapshot(&|sid| any_safe_share && private_sessions.contains(sid));
+    no_store_json(StatusCode::OK, serde_json::to_value(snap).unwrap_or_default())
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseSlotReq {
+    #[serde(default)]
+    lease_id: Option<u64>,
+}
+
+/// `POST /api/build-queue/release`: owner-only slot release (never kills the running build).
+async fn build_queue_release(
+    State(state): State<Arc<HostState>>,
+    axum::Extension(PeerLoopback(peer_loopback)): axum::Extension<PeerLoopback>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    use crate::build_queue::BuildScheduler;
+    if let Err(e) = state.guard.check_settings_auth_for_peer(&uri, &headers, peer_loopback) {
+        return settings_auth_error(e);
+    }
+    let req: ReleaseSlotReq = if body.is_empty() {
+        ReleaseSlotReq { lease_id: None }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid release payload").into_response(),
+        }
+    };
+    let released = match req.lease_id {
+        Some(id) => state.build_queue.release_slot(id),
+        None => state.build_queue.release_oldest_slot(),
+    };
+    no_store_json(StatusCode::OK, serde_json::json!({ "released": released }))
+}
+
 /// `GET /settings/<key>`: one setting.
 async fn setting_get(
     State(state): State<Arc<HostState>>,
@@ -5517,6 +6483,10 @@ async fn setting_write(
     match done {
         Ok((rev, value)) => {
             state.settings_changed(std::slice::from_ref(&key)).await;
+            if key == format!("prototype.{}", wire::devflags::ROLL_AGENT_PREVIEW) && !state.flag_on(wire::devflags::ROLL_AGENT_PREVIEW) {
+                let m = state.clone();
+                tokio::spawn(async move { m.mail_scan().await; });
+            }
             settings_json(200, serde_json::json!({ "key": key, "value": value, "rev": rev }))
         }
         Err(r) => settings_refused(r),
@@ -5653,7 +6623,7 @@ pub async fn stream_file(abs: &std::path::Path, content_type: &'static str, meth
 /// Bind and serve until the process is stopped.
 pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
     let state = HostState::new(&cfg);
-    // The copies `/web-media` kept last run go (turn 105).
+    // The copies `/web-media` kept last run go.
     crate::webmedia::clear(&cfg.state_dir);
     // The settings calls' key, for the menu (owner-only, in this host's state).
     state.guard.write_key(&cfg.state_dir);
@@ -5673,7 +6643,7 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
     // runs elsewhere) on their own tasks, and none of it is read before the port answers (the test start stall).
     let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
     eprintln!("agent-chat-host: http://{} (page {})", cfg.addr, cfg.page_dir.display());
-    // Pending changes nobody answered expire (turn 99); every page hears it.
+    // Pending changes nobody answered expire; every page hears it.
     let expirer = state.clone();
     tokio::spawn(async move {
         loop {
@@ -5699,7 +6669,7 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
     });
     // Project services startup reconciliation & interrupted-chat auto-wake (
     // behind `gateway-restart-recovery`): runs asynchronously right after HTTP/WS bind.
-    if state.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
+    if state.flag_on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
         let recon = state.clone();
         tokio::spawn(async move {
             recon.reconcile_services_on_startup().await;
@@ -5761,7 +6731,7 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
         }
     });
     // Told to stop (systemd's SIGTERM on a stop or restart, Ctrl C): the session list is written first, so a
-    // chat made in the last two seconds is still listed after a restart (turn 69: a builder chat made 1 s
+    // chat made in the last two seconds is still listed after a restart (a builder chat made 1 s
     // before a restart was gone after it).
     let closer = state.clone();
     tokio::spawn(async move {
@@ -5773,7 +6743,7 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
         }
         closer.mark_dirty();
         closer.save_sessions().await;
-        if closer.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
+        if closer.flag_on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
             closer.flush_restart_recovery_async().await;
             let svc = closer.clone();
             let _ = tokio::task::spawn_blocking(move || svc.services.record_running_before_shutdown()).await;
@@ -5798,9 +6768,9 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     });
-    // The memory sweep (turn 55): a minute after start and every ten minutes, what this instance's
+    // The memory sweep: a minute after start and every ten minutes, what this instance's
     // store lacks of every Claude and Codex conversation on the machine is sent (terminal and Zed
-    // sessions included), then the after-switch check (`HostState::memory_sweep`, turn 60). Nothing
+    // sessions included), then the after-switch check (`HostState::memory_sweep`). Nothing
     // on a host whose instance names no store.
     // `PIONEER_CHAT_MEMORY_SWEEP_SECS=0` turns the sweep off (a check that runs with the real home
     // and must not read the owner's conversations).
@@ -5852,7 +6822,7 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
             let _ = st.to_page.send(st.registry_msg().await);
         });
     }
-    // Sends of our harness's chats that failed: tried again when due, with backoff, until in (turn 56).
+    // Sends of our harness's chats that failed: tried again when due, with backoff, until in.
     if state.memory_store.store.is_some() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -5885,7 +6855,7 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
             }
         });
     }
-    // A steer has landed: what waited behind it goes as the next one (item 53).
+    // A steer has landed: what waited behind it goes as the next one.
     if let Some(mut rx) = state.steer_next_rx.lock().unwrap().take() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -6139,7 +7109,7 @@ fn pioneer_answer(r: &agent_client_protocol_schema::v1::RequestPermissionRespons
 async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<HostState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     // The page's browser window (its tabs and layouts are its own); an old page sends none.
     let window = q.get("window").filter(|w| !w.is_empty() && w.len() <= 80).cloned().unwrap_or_else(|| "default".into());
-    // Opened by a page load (its render mark), or by something that only speaks the socket (turn 99).
+    // Opened by a page load (its render mark), or by something that only speaks the socket.
     let rendered = q.get("render").is_some_and(|m| state.confirms.lock().unwrap().take_render(m));
     ws.on_upgrade(move |socket| page_socket(socket, state, window, rendered))
 }
@@ -6153,9 +7123,10 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
     let inflight_transcriptions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let page_id = state.next_page_id();
 
+    let project_first = state.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES);
     let workspace = {
         let mut w = state.workspace.lock().unwrap();
-        let ws = w.store.connect(&window, crate::workspace::now_ms());
+        let ws = w.store.connect_for(&window, crate::workspace::now_ms(), project_first);
         w.save();
         ws
     };
@@ -6164,8 +7135,10 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, q)| !q.is_empty())
-        .map(|(s, q)| HostToPage::Queue(wire::QueueState { session_id: s.clone(), items: q.clone(), note: None }))
+        .filter_map(|(s, q)| {
+            let items = HostState::visible_queue_items(q);
+            (!items.is_empty()).then(|| HostToPage::Queue(wire::QueueState { session_id: s.clone(), items, note: None }))
+        })
         .collect();
     let running: Vec<String> = state.running.lock().unwrap().iter().cloned().collect();
     let running: Vec<HostToPage> = running
@@ -6200,6 +7173,17 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
                     let v = HostToPage::Pending(state.confirms.lock().unwrap().view(page_id, rendered));
                     if tx.send(Message::Text(v.to_frame().into())).await.is_err() { break }
                 }
+                // Per-window workspace refresh (e.g. toggling `project-first-workspaces`).
+                Ok(HostToPage::Workspace(_)) => {
+                    let pf = state.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES);
+                    let ws = {
+                        let mut w = state.workspace.lock().unwrap();
+                        let ws = w.store.connect_for(&window, crate::workspace::now_ms(), pf);
+                        w.save();
+                        ws
+                    };
+                    if tx.send(Message::Text(HostToPage::Workspace(ws).to_frame().into())).await.is_err() { break }
+                }
                 Ok(m) => if tx.send(Message::Text(m.to_frame().into())).await.is_err() { break },
                 Err(broadcast::error::RecvError::Lagged(n)) => eprintln!("page lagged {n} messages"),
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -6226,7 +7210,7 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
                     // Settings, per key with the page's base revision (Stage 1 of the settings format).
                     Ok(PageToHost::SetSettings { id, request }) => {
                         let mut changes: Vec<(String, Option<serde_json::Value>)> = request.changes.into_iter().map(|c| (c.key, c.value)).collect();
-                        // The Editor-only settings are never written by a message: each is held for a person's Allow (turn 99).
+                        // The Editor-only settings are never written by a message: each is held for a person's Allow.
                         let editor_only: Vec<(String, Option<serde_json::Value>)> = {
                             let s = state.settings.lock().unwrap();
                             changes.iter().filter(|(k, v)| crate::settings::editor_only(&s, k, v.as_ref()).is_some()).cloned().collect()
@@ -6249,6 +7233,10 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
                                 let _ = reply_tx.send(HostToPage::Response { id, outcome: Ok(serde_json::json!({ "rev": rev, "held": held })) });
                                 if !keys.is_empty() {
                                     state.settings_changed(&keys).await;
+                                    if keys.iter().any(|k| k == &format!("prototype.{}", wire::devflags::ROLL_AGENT_PREVIEW)) && !state.flag_on(wire::devflags::ROLL_AGENT_PREVIEW) {
+                                        let m = state.clone();
+                                        tokio::spawn(async move { m.mail_scan().await; });
+                                    }
                                 }
                             }
                             // Refused: said to this page plainly, which then shows the settings as they are.
@@ -6259,7 +7247,7 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
                             }
                         }
                     }
-                    // A revoke of a kept rule is held for a person's Allow (turn 99).
+                    // A revoke of a kept rule is held for a person's Allow.
                     Ok(PageToHost::Revoke { id, rule_id }) => {
                         let origin = if rendered { crate::confirm::Origin::Settings } else { crate::confirm::Origin::Connection };
                         let _ = reply_tx.send(match state.hold_revoke(&rule_id, origin, Some(page_id)) {
@@ -6461,8 +7449,7 @@ async fn handle(
             let (state, reply) = (state.clone(), reply.clone());
             tokio::spawn(async move {
                 let alias = state
-                    .dev_flags
-                    .on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
+                    .flag_on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
                     .then(|| crate::agents::Alias {
                         chat: crate::memory_capture::mint_pio_session_id(),
                         rewind: None,
@@ -6483,9 +7470,11 @@ async fn handle(
                         if crate::memory_capture::is_pio_session(&sid) {
                             state.flush_sessions_now().await;
                         }
-                        // Started in a project's tab (P2): on that project's list, before the page hears.
+                        // Started in a project's tab: on that project's list, before the page hears.
                         if let Some(project) = request.project {
                             state.project_op(wire::ProjectOp::AddChat { id: project, session_id: sid, folder: folder.path.clone() }).await;
+                        } else {
+                            state.attach_discovered_session(&sid, &folder.path).await;
                         }
                         let _ = reply.send(HostToPage::Response { id, outcome: Ok(value) });
                     }
@@ -6503,7 +7492,7 @@ async fn handle(
         PageToHost::History { id, request } => {
             let limit = request.limit.clamp(1, 2000) as usize;
             // A Codex or Claude chat that has not run here (brought in, or from before the
-            // transcript of record) is read from its agent's own file (turn 41): nothing starts.
+            // transcript of record) is read from its agent's own file: nothing starts.
             let sid = SessionId::new(request.session_id.clone());
             let first_open = request.before.is_none() && request.from.is_none();
             // Opening a chat is asking for it: mail waiting on a failed start tries again.
@@ -6528,7 +7517,7 @@ async fn handle(
             };
             // Its title and task: from its agent's own records only for one this host never recorded (a
             // chat from elsewhere, or from before the transcript of record); one that ran here has them
-            // from the protocol, on its card (turn 111: its task as the parent's `session_message`).
+            // from the protocol, on its card (its task as the parent's `session_message`).
             let about = match &parent {
                 Some((kind, pid, _)) if first_open && host_id.is_none() => {
                     let (kind, pid, sid, home) = (*kind, pid.clone(), request.session_id.clone(), parent_home.clone().unwrap_or_else(crate::agent::home));
@@ -6656,6 +7645,10 @@ async fn handle(
         // Taken in the page's socket (it needs the page's id); never here.
         PageToHost::SetSettings { .. } => {}
         PageToHost::CheckAgents => state.check_agents().await,
+        PageToHost::FeatureRpc { id, request } => {
+            let outcome = crate::features::dispatch_rpc(state, &request).await;
+            let _ = reply.send(HostToPage::Response { id, outcome });
+        }
         PageToHost::SetFolderPrefs { folder, subagents, tools } => {
             let p = std::path::Path::new(&folder);
             let f = crate::folder(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
@@ -6664,8 +7657,9 @@ async fn handle(
             state.settings_changed(&[format!("folders.{}", f.path)]).await;
         }
         PageToHost::SaveLayout(l) => {
+            let project_first = state.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES);
             let mut w = state.workspace.lock().unwrap();
-            w.store.save_layout(&l.window, l.tabs, l.active, crate::workspace::now_ms());
+            w.store.save_layout_for(&l.window, l.tabs, l.active, crate::workspace::now_ms(), project_first);
             w.save();
         }
         // Safe-Share: one window's switch, kept with its layout; every page hears whether any is on.
@@ -6873,7 +7867,7 @@ async fn handle(
                 }
             }
         }
-        // Held for a person's Allow, in the page's socket (it needs the page's id); never here (turn 99).
+        // Held for a person's Allow, in the page's socket (it needs the page's id); never here.
         PageToHost::Revoke { .. } | PageToHost::AnswerChange { .. } | PageToHost::DismissChange { .. } | PageToHost::SetAllowedHosts { .. } => {}
         PageToHost::SetStartMode { id, request } => {
             let folder = crate::folder(&PathBuf::from(&request.folder));
@@ -6995,7 +7989,7 @@ impl HostState {
                 return;
             }
         }
-        // The record keeps pasted images as files in the host's state, not their bytes (turn 47).
+        // The record keeps pasted images as files in the host's state, not their bytes.
         let recorded = crate::attach::record_blocks(&self.state_dir.join("images"), &sid.0, &request.prompt);
         for b in &recorded {
             let mut chunk = agent_client_protocol_schema::v1::ContentChunk::new(b.clone());
@@ -7106,7 +8100,7 @@ impl HostState {
     /// Sync flush called immediately from `turn_started()` and `open_gates` transitions (BLOCK #2A:
     /// never gated on `sessions_dirty`).
     pub fn flush_restart_recovery_sync(&self) {
-        if !self.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
+        if !self.flag_on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
             return;
         }
         let guard = self.sessions.try_read().ok();
@@ -7116,7 +8110,7 @@ impl HostState {
 
     /// Authoritative async flush called from `turn_finished()`, `shutdown_inner()`, and `SIGTERM`.
     pub async fn flush_restart_recovery_async(&self) {
-        if !self.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
+        if !self.flag_on(wire::devflags::GATEWAY_RESTART_RECOVERY) {
             return;
         }
         let guard = self.sessions.read().await;
@@ -7156,7 +8150,7 @@ impl HostState {
     /// Wake each eligible interrupted session with concurrency bounded to 3, reusing `send_system_prompt`
     /// so `_meta.agentChatSystem` (`kind: "restart-wake"`) is persisted cleanly and untitled chats keep their title.
     pub async fn wake_interrupted_sessions(self: &Arc<Self>, session_ids: Vec<String>) {
-        if !self.dev_flags.on(wire::devflags::GATEWAY_RESTART_RECOVERY) || session_ids.is_empty() {
+        if !self.flag_on(wire::devflags::GATEWAY_RESTART_RECOVERY) || session_ids.is_empty() {
             return;
         }
         let sem = Arc::new(tokio::sync::Semaphore::new(3));
@@ -7246,6 +8240,35 @@ impl HostState {
         }
     }
 
+    /// Append a **display-only** Gateway system notice to a session's transcript and push a
+    /// `HostToPage::SessionUpdate` to connected pages — with **ZERO `PromptRequest`** so the
+    /// agent is never woken or given a turn (used for transparent draft audit rows).
+    pub fn record_display_notice(
+        &self,
+        sid: &SessionId,
+        text: String,
+        system_meta: serde_json::Map<String, serde_json::Value>,
+    ) -> u64 {
+        let block = agent_client_protocol_schema::v1::ContentBlock::from(text);
+        let mut chunk = agent_client_protocol_schema::v1::ContentChunk::new(block);
+        chunk.meta = Some(system_meta);
+        let mut n = agent_client_protocol_schema::v1::SessionNotification::new(
+            sid.clone(),
+            agent_client_protocol_schema::v1::SessionUpdate::UserMessageChunk(chunk),
+        );
+        let at = crate::now_ms();
+        let line_at = self.stamp_live_at(sid.0.as_ref()).then(crate::now_rfc3339);
+        let mut meta = serde_json::Map::new();
+        meta.insert("agentChat".into(), serde_json::json!({ "at": at }));
+        n.meta = Some(meta);
+        let seq = self.transcripts.update_at(&n, line_at);
+        if let Some(m) = n.meta.as_mut() {
+            m.insert("agentChat".into(), serde_json::json!({ "seq": seq, "at": at }));
+        }
+        let _ = self.to_page.send(HostToPage::SessionUpdate(n));
+        seq
+    }
+
     /// Record that OS file protection auto-denied a secret root during the active turn.
     /// Resets `post_deny_reply_chars` so only assistant text emitted *after* this refusal counts
     /// as recovery.
@@ -7276,10 +8299,22 @@ impl HostState {
     }
 
     /// Mark that the owner explicitly cancelled/stopped the active turn so turn-end never
-    /// auto-wakes after a manual stop.
+    /// auto-wakes or flashes cancel errors after a manual stop.
     pub fn note_user_cancel(&self, session: &str) {
+        self.cancel_requested.lock().unwrap().insert(session.to_owned());
         let mut map = self.sandbox_autodeny.lock().unwrap();
         map.entry(session.to_owned()).or_default().user_cancelled = true;
+    }
+
+    /// Whether the owner explicitly cancelled/stopped the active turn for `session`.
+    pub fn is_cancel_requested(&self, session: &str) -> bool {
+        self.cancel_requested.lock().unwrap().contains(session)
+    }
+
+    /// Whether an adapter error string indicates request/turn cancellation.
+    pub(crate) fn is_cancel_error_message(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("cancel") || lower.contains("aborted") || lower.contains("interrupted")
     }
 
     /// Reset the sandbox-auto-deny wake chain when a new real user/queued/mail message is sent.
@@ -7302,7 +8337,7 @@ impl HostState {
     /// continuation prompt if the agent stopped without a substantive post-denial reply and the
     /// user did not cancel the turn.
     pub async fn maybe_dispatch_sandbox_autodeny_wake(self: &Arc<Self>, session: &SessionId) -> bool {
-        if !self.dev_flags.on(wire::devflags::PERM_AUTO_DENY_SECRET_ROOTS) {
+        if !self.flag_on(wire::devflags::PERM_AUTO_DENY_SECRET_ROOTS) {
             return false;
         }
         let sid_str = session.0.as_ref();
@@ -7385,8 +8420,25 @@ impl HostState {
         sent
     }
 
+    /// Load `queues.json` on startup, clearing any stale `mid_turn` flag because no steer RPC is
+    /// still in flight across a Gateway restart.
+    fn load_queues_file(path: &std::path::Path) -> HashMap<String, Vec<wire::Queued>> {
+        let mut map: HashMap<String, Vec<wire::Queued>> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for items in map.values_mut() {
+            for item in items.iter_mut() {
+                item.mid_turn = false;
+            }
+        }
+        map
+    }
+
     /// A chat's turn started: every page shows it running.
     pub fn turn_started(&self, session: &SessionId) {
+        self.cancel_requested.lock().unwrap().remove(session.0.as_ref());
+        self.send_now_pending.lock().unwrap().remove(session.0.as_ref());
         self.begin_sandbox_autodeny_turn(session.0.as_ref());
         self.running.lock().unwrap().insert(session.0.to_string());
         self.flush_restart_recovery_sync();
@@ -7421,27 +8473,49 @@ impl HostState {
     /// A chat's turn ended: every page is told (once, from here), then the next queued message goes.
     pub async fn turn_finished(self: &Arc<Self>, session: &SessionId, outcome: Result<agent_client_protocol_schema::v1::StopReason, String>) {
         self.running.lock().unwrap().remove(session.0.as_ref());
+        self.cancel_host_exec_gates(session);
+        self.clear_open_gates_for_session(session);
         self.flush_restart_recovery_async().await;
         // Commands the turn left running are background commands now.
         for n in self.left_running(session).await {
             self.forward_note(n);
         }
+        let user_cancelled = self.cancel_requested.lock().unwrap().remove(session.0.as_ref());
+        let drain_after_cancel = self.send_now_pending.lock().unwrap().remove(session.0.as_ref());
         let (stop_reason, error) = match outcome {
             Ok(r) => (Some(r), None),
+            Err(e) if user_cancelled && Self::is_cancel_error_message(&e) => {
+                (Some(agent_client_protocol_schema::v1::StopReason::Cancelled), None)
+            }
             Err(e) => (None, Some(e)),
         };
         let _ = self.to_page.send(HostToPage::Turn(wire::TurnNote { session_id: session.0.to_string(), running: false, stop_reason, error, held: false }));
-        let (next, told) = {
+        let should_drain = !user_cancelled || drain_after_cancel;
+        let (next, restored_mid_turn) = {
             let mut q = self.queues.lock().unwrap();
-            // What was told mid-turn has been delivered (turn 46).
-            let told = q.get_mut(session.0.as_ref()).map(|v| {
-                let n = v.len();
-                v.retain(|m| !m.mid_turn);
-                n != v.len()
-            }).unwrap_or(false);
-            (q.get_mut(session.0.as_ref()).filter(|v| !v.is_empty()).map(|v| v.remove(0)), told)
+            // Accepted steers are already removed in `steered()`. Any entry still marked
+            // `mid_turn` when the turn finishes was never confirmed by the adapter, so restore it
+            // back to ordinary queued state (and mark its mail "queued") instead of deleting it.
+            let mut restored = false;
+            if let Some(v) = q.get_mut(session.0.as_ref()) {
+                for m in v.iter_mut() {
+                    if m.mid_turn {
+                        m.mid_turn = false;
+                        restored = true;
+                        if let Some(mm) = &m.mail {
+                            self.mail_mark(mm, session.0.as_ref(), "queued");
+                        }
+                    }
+                }
+            }
+            let next = if should_drain {
+                q.get_mut(session.0.as_ref()).filter(|v| !v.is_empty()).map(|v| v.remove(0))
+            } else {
+                None
+            };
+            (next, restored)
         };
-        if told && next.is_none() {
+        if restored_mid_turn && next.is_none() {
             self.queue_changed(session.0.as_ref());
         }
         // The mail this turn had is filed.
@@ -7505,6 +8579,13 @@ impl HostState {
         self.send_prompt_mails(id, request, None, mails).await;
     }
 
+    /// Only untold (pending) queued messages are surfaced to pages as chips above the composer.
+    /// In-flight mid-turn injections (`mid_turn == true`) stay tracked internally on the host for
+    /// single-flight ordering and failure recovery without rendering a holding chip.
+    fn visible_queue_items(items: &[wire::Queued]) -> Vec<wire::Queued> {
+        items.iter().filter(|m| !m.mid_turn).cloned().collect()
+    }
+
     fn queue_changed(&self, session: &str) {
         self.queue_changed_note(session, None);
     }
@@ -7512,7 +8593,14 @@ impl HostState {
     fn queue_changed_note(&self, session: &str, note: Option<String>) {
         let (items, all) = {
             let q = self.queues.lock().unwrap();
-            (q.get(session).cloned().unwrap_or_default(), serde_json::to_string_pretty(&*q).unwrap_or_default())
+            let visible = q.get(session).map(|v| Self::visible_queue_items(v)).unwrap_or_default();
+            // Persist all queued entries (including in-flight mid-turn items) on disk so a Gateway
+            // restart mid-steer never loses user words or mail; only the page view hides them.
+            let persist: HashMap<&String, &Vec<wire::Queued>> = q
+                .iter()
+                .filter(|(_, v)| !v.is_empty())
+                .collect();
+            (visible, serde_json::to_string_pretty(&persist).unwrap_or_default())
         };
         let tmp = self.state_dir.join("queues.json.tmp");
         if std::fs::write(&tmp, all).is_ok() {
@@ -7521,7 +8609,7 @@ impl HostState {
         let _ = self.to_page.send(HostToPage::Queue(wire::QueueState { session_id: session.to_owned(), items, note }));
     }
 
-    /// Tell the running turn now (turn 46): what is queued and not yet told goes to the supervisor as new
+    /// Tell the running turn now: what is queued and not yet told goes to the supervisor as new
     /// information; running sub-agents go on. `only_mail`: mail that arrived while the agent works goes in by
     /// itself, as a steer; the owner's own queued messages stay for his Enter.
     pub async fn tell_now(self: &Arc<Self>, session: &str, only_mail: bool) {
@@ -7544,18 +8632,26 @@ impl HostState {
         }
         // Claude's and Codex's adapters take a message's images and files mid-turn with its
         // words; for any other agent a message with attachments waits for the turn's
-        // end (turn 47) and only words are told.
+        // end and only words are told.
         let with_atts = !running || entry.as_ref().is_some_and(|e| steer_takes_attachments(e.kind));
         let (told, held, told_mail) = {
             let mut q = self.queues.lock().unwrap();
             let v = q.entry(session.to_owned()).or_default();
             if running && v.iter().any(|m| m.mid_turn) {
-                // One steer in flight per chat (item 53): this goes as the next steer, sent from
+                // One steer in flight per chat: this goes as the next steer, sent from
                 // `steered` once the one on its way has landed. An owner's press outranks mail's.
+                let has_untold = v.iter().any(|m| !m.mid_turn);
                 drop(q);
                 let mut again = self.steer_again.lock().unwrap();
                 let e = again.entry(session.to_owned()).or_insert(only_mail);
                 *e = *e && only_mail;
+                drop(again);
+                if !only_mail && has_untold {
+                    self.queue_changed_note(
+                        session,
+                        Some("An earlier mid-turn message is still waiting on the current step; queued items will follow right after (Stop and send interrupts now).".into()),
+                    );
+                }
                 return;
             }
             let goes = |m: &wire::Queued| !m.mid_turn && (with_atts || m.blocks.is_empty()) && (!only_mail || m.mail.is_some());
@@ -7609,7 +8705,7 @@ impl HostState {
             self.mail_changed();
         }
         // Each message's words, then what it carries, as a prompt's blocks are; kept images
-        // go with their bytes (turn 76), or the message is not told.
+        // go with their bytes, or the message is not told.
         let blocks: Vec<agent_client_protocol_schema::v1::ContentBlock> =
             told.into_iter().flat_map(|(t, b)| std::iter::once(agent_client_protocol_schema::v1::ContentBlock::from(t)).chain(b)).collect();
         let prompt = match crate::attach::fill_images(&self.state_dir.join("images"), &blocks) {
@@ -7621,7 +8717,32 @@ impl HostState {
         };
         self.queue_changed(session);
         match self.connections.read().await.get(&sid) {
-            Some(c) => c.send(PageToHost::Steer { session_id: session.to_owned(), text, prompt }),
+            Some(c) => {
+                c.send(PageToHost::Steer { session_id: session.to_owned(), text, prompt });
+                let host_wait = Arc::clone(self);
+                let session_wait = session.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if host_wait.takes_a_prompt(&session_wait) {
+                        return;
+                    }
+                    let (still_inflight, has_untold) = host_wait
+                        .queues
+                        .lock()
+                        .unwrap()
+                        .get(&session_wait)
+                        .map(|v| (v.iter().any(|m| m.mid_turn), v.iter().any(|m| !m.mid_turn)))
+                        .unwrap_or((false, false));
+                    if still_inflight {
+                        let msg = if has_untold {
+                            "An earlier mid-turn message is still waiting on the current step; queued items will follow right after (Stop and send interrupts now)."
+                        } else {
+                            "Waiting for the current step to finish before delivering your mid-turn message."
+                        };
+                        host_wait.queue_changed_note(&session_wait, Some(msg.into()));
+                    }
+                });
+            }
             None => self.steered(&sid, prompt, Err("its agent is not running".into())).await,
         }
     }
@@ -7656,7 +8777,7 @@ impl HostState {
                 }
                 self.queue_changed(session);
             }
-            // Tell the running turn now (turn 46): what is queued and not yet told goes to the
+            // Tell the running turn now: what is queued and not yet told goes to the
             // supervisor as new information; running sub-agents go on.
             wire::QueueOp::TellNow => self.tell_now(session, false).await,
             wire::QueueOp::SendNow { id } => {
@@ -7671,6 +8792,8 @@ impl HostState {
                 self.queue_changed(session);
                 if running {
                     // It goes when the stopped turn has ended (a steer never lands inside a turn).
+                    self.send_now_pending.lock().unwrap().insert(session.to_owned());
+                    self.note_user_cancel(session);
                     if let Some(c) = self.connections.read().await.get(&sid) {
                         c.send(PageToHost::Cancel(agent_client_protocol_schema::v1::CancelNotification::new(sid.clone())));
                     }
@@ -7692,14 +8815,14 @@ impl HostState {
         }
     }
 
-    /// The agent's answer to a mid-turn message (turn 46). Injected: it is recorded in the
+    /// The agent's answer to a mid-turn message. Injected: it is recorded in the
     /// transcript where it landed, marked `midTurn`, and every page draws it. No turn running any
     /// more: it goes as the next message. Refused: the chips are untold again, with why.
     pub async fn steered(self: &Arc<Self>, sid: &SessionId, prompt: Vec<agent_client_protocol_schema::v1::ContentBlock>, outcome: Result<String, String>) {
         match outcome.as_deref() {
             Ok("injected") | Ok("startedNewTurn") => {
                 let mail = self.steer_mail.lock().unwrap().remove(sid.0.as_ref()).unwrap_or_default();
-                // Its words and what they carry, as a prompt is recorded (images as kept files, turn 47).
+                // Its words and what they carry, as a prompt is recorded (images as kept files).
                 for b in crate::attach::record_blocks(&self.state_dir.join("images"), &sid.0, &prompt) {
                     let mut chunk = agent_client_protocol_schema::v1::ContentChunk::new(b.clone());
                     if let agent_client_protocol_schema::v1::ContentBlock::Text(t) = &b {
@@ -7731,13 +8854,16 @@ impl HostState {
                 if told {
                     self.queue_changed(sid.0.as_ref());
                 }
-                // What waited behind this steer goes now as the next one (item 53).
+                // What waited behind this steer goes now as the next one.
                 if let Some(only_mail) = self.steer_again.lock().unwrap().remove(sid.0.as_ref()) {
                     let _ = self.steer_next.send((sid.0.to_string(), only_mail));
                 }
             }
             Ok(_) => {
-                // The turn ended before it arrived: untold, it goes as the next message.
+                // The turn ended before it arrived: restore every in-flight entry (both mail and
+                // user text) to ordinary queued state so nothing is ever lost. If the owner
+                // explicitly cancelled via Escape, leave it queued silently without starting a new
+                // turn; otherwise drain it as the next message.
                 let _ = prompt;
                 self.steer_again.lock().unwrap().remove(sid.0.as_ref());
                 self.steer_mail.lock().unwrap().remove(sid.0.as_ref());
@@ -7745,32 +8871,45 @@ impl HostState {
                     let mut q = self.queues.lock().unwrap();
                     if let Some(v) = q.get_mut(sid.0.as_ref()) {
                         for m in v.iter_mut() {
-                            m.mid_turn = false;
-                            if let Some(mm) = &m.mail {
-                                self.mail_mark(mm, sid.0.as_ref(), "queued");
+                            if m.mid_turn {
+                                m.mid_turn = false;
+                                if let Some(mm) = &m.mail {
+                                    self.mail_mark(mm, sid.0.as_ref(), "queued");
+                                }
                             }
                         }
                     }
                 }
                 self.queue_changed(sid.0.as_ref());
-                let _ = self.drain.send(sid.clone());
+                if !self.is_cancel_requested(sid.0.as_ref()) {
+                    let _ = self.drain.send(sid.clone());
+                }
             }
             Err(e) => {
-                // Not taken: what waited behind it stays for the turn's end too (never retried in a loop).
+                // Not taken: restore every in-flight entry (both mail and user text) to ordinary
+                // queued state so nothing is ever lost or silently filed to done/. When the owner
+                // explicitly pressed Escape, keep it queued silently with no refusal flash; real
+                // unrequested failures always surface the reason.
                 self.steer_again.lock().unwrap().remove(sid.0.as_ref());
                 self.steer_mail.lock().unwrap().remove(sid.0.as_ref());
                 {
                     let mut q = self.queues.lock().unwrap();
                     if let Some(v) = q.get_mut(sid.0.as_ref()) {
                         for m in v.iter_mut() {
-                            m.mid_turn = false;
-                            if let Some(mm) = &m.mail {
-                                self.mail_mark(mm, sid.0.as_ref(), "queued");
+                            if m.mid_turn {
+                                m.mid_turn = false;
+                                if let Some(mm) = &m.mail {
+                                    self.mail_mark(mm, sid.0.as_ref(), "queued");
+                                }
                             }
                         }
                     }
                 }
-                self.queue_changed_note(sid.0.as_ref(), Some(format!("It couldn't take it mid-turn ({e}). Stop and send stops the turn, then sends.")));
+                if self.is_cancel_requested(sid.0.as_ref()) {
+                    self.queue_changed(sid.0.as_ref());
+                } else {
+                    self.queue_changed_note(sid.0.as_ref(), Some(format!("It couldn't take it mid-turn ({e}). Stop and send stops the turn, then sends.")));
+                }
             }
         }
     }
@@ -7852,7 +8991,7 @@ impl HostState {
     }
 
     /// Mark the chats running outside this manager (Claude Code, Zed, Codex, another chat host), from
-    /// a fresh look at the running processes (turn 43: light, so it runs every 2 s). Returns the chats
+    /// a fresh look at the running processes (light, so it runs every 2 s). Returns the chats
     /// to follow: those live elsewhere now, and those just let go (one last read).
     pub async fn mark_elsewhere(self: &Arc<Self>) -> Vec<SessionId> {
         let g = self.registry.guard.clone();
@@ -7885,7 +9024,7 @@ impl HostState {
         follow
     }
 
-    /// Follow the chats live in another program (turn 43): what they add to their own file is read
+    /// Follow the chats live in another program: what they add to their own file is read
     /// into the transcript and streamed to the pages, read only. Nothing is started.
     pub async fn follow_elsewhere(self: &Arc<Self>) {
         for sid in self.mark_elsewhere().await {
@@ -7959,12 +9098,13 @@ impl HostState {
             }
         }
         self.mark_dirty();
+        self.attach_discovered_session(sid.0.as_ref(), &path.display().to_string()).await;
         let def = self.chat_def(&sid).await;
         self.ensure_running(&sid).await.map_err(|e| in_use_elsewhere(def, e))?;
         self.sessions.read().await.iter().find(|e| e.session_id == sid).cloned().ok_or_else(|| "not listed".into())
     }
 
-    /// Bring a Claude Code or Codex conversation in as a shut-down chat (turn 41): it is listed,
+    /// Bring a Claude Code or Codex conversation in as a shut-down chat: it is listed,
     /// its folder joins the folders, and its history is read from the agent's own file. Nothing is
     /// started, and the agent's records are not written. A conversation already here is returned as
     /// it is.
@@ -8031,11 +9171,12 @@ impl HostState {
             drop(list);
         }
         self.mark_dirty();
+        self.attach_discovered_session(sid.0.as_ref(), &path.display().to_string()).await;
         self.sync_mirror(&sid, false).await;
         self.sessions.read().await.iter().find(|e| e.session_id == sid).cloned().ok_or_else(|| "not listed".into())
     }
 
-    /// Read what is new in a Claude Code or Codex chat's own file into its transcript (turn 41), if
+    /// Read what is new in a Claude Code or Codex chat's own file into its transcript, if
     /// it is not running here. The first time, a chat with no transcript is read from the start; one
     /// that already has a transcript (it ran here) starts at the file's end. With `forward`, each new
     /// event also goes to the pages, numbered, as if it had streamed. Returns how many were added.
@@ -8154,7 +9295,7 @@ impl HostState {
     }
 
     /// Put a folder first among the recent folders, and tell the pages.
-    async fn remember_folder(&self, folder: &Folder) {
+    pub(crate) async fn remember_folder(&self, folder: &Folder) {
         let mut recent = self.recent_folders.write().await;
         recent.retain(|f| f.path != folder.path);
         recent.insert(0, folder.clone());
@@ -8277,16 +9418,23 @@ impl Dictation {
             let mut read_len = 0usize;
             while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) || crate::speech::is_busy() {
+                    continue;
+                }
                 let samples = audio.lock().unwrap().clone();
                 if samples.len() == read_len || stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
-                read_len = samples.len();
-                match crate::speech::transcribe(&to, samples).await {
-                    Ok(text) => {
+                let next_len = samples.len();
+                match crate::speech::transcribe_live(&to, samples).await {
+                    Ok(Some(text)) => {
+                        read_len = next_len;
                         if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
                             let _ = reply.send(HostToPage::Dictation(wire::DictationText { id, text, done: false, error: None }));
                         }
+                    }
+                    Ok(None) => {
+                        // Local speech engine is busy; skip this tick without advancing `read_len`.
                     }
                     Err(e) => {
                         let _ = reply.send(HostToPage::Dictation(wire::DictationText { id, text: String::new(), done: true, error: Some(e) }));
@@ -8373,6 +9521,87 @@ mod dictation_guard_tests {
         assert_eq!(ctr.load(Ordering::Acquire), 0);
     }
 
+    #[tokio::test]
+    async fn dictation_worklet_asset_served_under_strict_shell_csp() {
+        assert!(SHELL_CSP.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!SHELL_CSP.contains("script-src 'self' 'wasm-unsafe-eval' blob:"));
+
+        let base = std::env::temp_dir().join(format!(
+            "agent-chat-worklet-csp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let state_dir = base.join("state");
+        let page_dir = base.join("page");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(page_dir.join("assets")).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat/assets/dictation-worklet.js");
+        let js = std::fs::read_to_string(&src).expect("chat/assets/dictation-worklet.js exists");
+        std::fs::write(page_dir.join("index.html"), "<!doctype html><html><body>ok</body></html>").unwrap();
+        std::fs::write(page_dir.join("assets/dictation-worklet.js"), &js).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = HostConfig {
+            addr,
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir: page_dir.clone(),
+            registry: AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir,
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: base.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: Some("test".into()),
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("services"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::default(),
+        };
+        let state = HostState::new(&cfg);
+        let app = router(state, page_dir.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let root = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(root.status().as_u16(), 200);
+        assert_eq!(root.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(), SHELL_CSP);
+
+        let asset = client.get(format!("http://{addr}/assets/dictation-worklet.js")).send().await.unwrap();
+        assert_eq!(asset.status().as_u16(), 200);
+        let ct = asset.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        assert!(ct.starts_with("application/javascript"), "unexpected content-type: {ct}");
+        assert_eq!(asset.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(asset.headers().get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+        assert_eq!(asset.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let body = asset.text().await.unwrap();
+        assert!(body.contains("PioneerDictationProcessor"));
+        assert!(body.contains("registerProcessor('pioneer-dictation-processor'"));
+
+        // Removing the bundled asset returns 404 (never silently falls back to HTML).
+        std::fs::remove_file(page_dir.join("assets/dictation-worklet.js")).unwrap();
+        let missing = client.get(format!("http://{addr}/assets/dictation-worklet.js")).send().await.unwrap();
+        assert_eq!(missing.status().as_u16(), 404);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn dictation_push_caps_samples_and_cancel_live_stops_previous() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -8394,7 +9623,7 @@ mod dictation_guard_tests {
     }
 }
 
-/// The Git and Code widgets' requests (turn 35), off the async runtime.
+/// The Git and Code widgets' requests, off the async runtime.
 async fn git_request(state: &Arc<HostState>, request: wire::GitRequest) -> Result<serde_json::Value, String> {
     use wire::GitRequest as G;
     // The Services view: no folder of its own.
@@ -8566,7 +9795,7 @@ async fn git_request(state: &Arc<HostState>, request: wire::GitRequest) -> Resul
             G::Stat { path, .. } => Ok(serde_json::json!(crate::git::stat(&folder, &path)?)),
             G::Write { path, text, .. } => v(serde_json::to_value(crate::git::write(&folder, &path, &text)?)),
             G::SetCheckin { .. } => Ok(serde_json::Value::Null),
-            // `@/…` and `@~/…` list the machine, under the file links' rules (turn 48).
+            // `@/…` and `@~/…` list the machine, under the file links' rules.
             G::List { dir, .. } if dir.starts_with('/') || dir.starts_with('~') => v(serde_json::to_value(crate::attach::list_abs(&dir, &crate::links::Roots::current())?)),
             G::List { dir, .. } => v(serde_json::to_value(crate::attach::list(&folder, &dir, &crate::links::Roots::current())?)),
             G::Upload { session, name, data, .. } => v(serde_json::to_value(crate::attach::upload(&uploads, &session, &name, &data)?)),
@@ -9819,7 +11048,7 @@ mod recent_tests {
     }
 }
 
-/// The first wait before a failed memory send is tried again, doubled each time (turn 56).
+/// The first wait before a failed memory send is tried again, doubled each time.
 fn retry_base() -> u64 {
     std::env::var("PIONEER_CHAT_MEMORY_RETRY_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(30)
 }
@@ -10092,6 +11321,422 @@ mod host_exec_tests {
     }
 
     #[tokio::test]
+    async fn dropped_host_exec_approval_future_cleans_gates_broadcasts_answered_and_restores_working() {
+        let (state, base) = test_host_state("drop-host-exec");
+        let mut page_rx = state.to_page.subscribe();
+        let sid = SessionId::new("chat-drop");
+        let entry: SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "chat-drop",
+            "agent": "codex",
+            "kind": "standin",
+            "folder": { "path": "/tmp/proj", "name": "proj", "display": "/tmp/proj", "branch": null },
+            "title": "Drop test",
+            "state": "working",
+            "updated_at": ""
+        }))
+        .unwrap();
+        state.sessions.write().await.push(entry);
+        state.running.lock().unwrap().insert("chat-drop".into());
+
+        let st = state.clone();
+        let sid_c = sid.clone();
+        let task = tokio::spawn(async move {
+            st.request_host_exec_approval_with_timeout(
+                &sid_c,
+                "sudo systemctl status sshd",
+                Some("/tmp/proj"),
+                "disconnect test",
+                std::time::Duration::from_secs(60),
+            )
+            .await
+        });
+
+        for _ in 0..80 {
+            if state.host_exec_gates.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.host_exec_gates.lock().unwrap().len(), 1);
+        assert_eq!(state.open_gates.lock().unwrap().len(), 1);
+
+        // Wait briefly for WaitingOnYou transition before aborting.
+        for _ in 0..50 {
+            let cur = state.sessions.read().await.iter().find(|s| s.session_id == sid).map(|s| s.state);
+            if cur == Some(SessionState::WaitingOnYou) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.sessions.read().await.iter().find(|s| s.session_id == sid).map(|s| s.state),
+            Some(SessionState::WaitingOnYou),
+            "opening a host_exec gate must transition session state to WaitingOnYou"
+        );
+
+        // Drop the awaiting future mid-approval (simulating Axum/Hyper dropping mcp_post on disconnect).
+        task.abort();
+        let _ = task.await;
+
+        assert!(state.host_exec_gates.lock().unwrap().is_empty(), "Drop guard must clear host_exec_gates");
+        assert!(state.open_gates.lock().unwrap().is_empty(), "Drop guard must clear open_gates");
+        assert_eq!(
+            state.sessions.read().await.iter().find(|s| s.session_id == sid).map(|s| s.state),
+            Some(SessionState::Working),
+            "Drop guard must restore SessionState::Working when turn is still running and no other gates remain"
+        );
+
+        let mut saw_answered = false;
+        let mut saw_failed_disconnect = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            match msg {
+                HostToPage::Answered(a) if a.session_id == "chat-drop" && a.option_id == "reject_once" => {
+                    saw_answered = true;
+                }
+                HostToPage::SessionUpdate(n) if n.session_id == sid => {
+                    if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                        if u.fields.status == Some(agent_client_protocol_schema::v1::ToolCallStatus::Failed)
+                            && u.fields
+                                .raw_output
+                                .as_ref()
+                                .and_then(|v| v.get("hostOutput"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains("caller disconnected"))
+                        {
+                            saw_failed_disconnect = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_answered, "Drop guard must broadcast HostToPage::Answered(reject_once)");
+        assert!(saw_failed_disconnect, "Drop guard must settle card with disconnect reason");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn answer_host_exec_gate_refuses_late_allow_after_deadline_and_handles_dropped_receiver() {
+        let (state, base) = test_host_state("hard-expiry");
+        let mut page_rx = state.to_page.subscribe();
+        let sid = SessionId::new("chat-expiry");
+
+        // 1. Insert a gate whose deadline is already in the past; attempt late BREAK_GLASS_ID Allow with password.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let gate_id = "host-exec-late-1".to_owned();
+        let tc = agent_client_protocol_schema::v1::ToolCallUpdate::new(
+            agent_client_protocol_schema::v1::ToolCallId::new(gate_id.clone()),
+            agent_client_protocol_schema::v1::ToolCallUpdateFields::new(),
+        );
+        let dummy_req = agent_client_protocol_schema::v1::RequestPermissionRequest::new(sid.clone(), tc, vec![]);
+        state.host_exec_gates.lock().unwrap().insert(
+            gate_id.clone(),
+            HostExecGate {
+                session_id: sid.clone(),
+                tool_call_id: gate_id.clone(),
+                deadline: std::time::Instant::now() - std::time::Duration::from_millis(5),
+                tx,
+            },
+        );
+        state.open_gates.lock().unwrap().push((gate_id.clone(), dummy_req.clone()));
+
+        let mut resp = agent_client_protocol_schema::v1::RequestPermissionResponse::new(
+            agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new(wire::perms::BREAK_GLASS_ID),
+            ),
+        );
+        let mut meta = serde_json::Map::new();
+        meta.insert(wire::perms::BREAK_GLASS_SECRET_META.into(), serde_json::Value::from("LateSecret1234"));
+        resp.meta = Some(meta);
+
+        assert!(state.answer_host_exec_gate(&RequestId::Str(gate_id.clone()), &mut resp, true));
+        assert!(
+            resp.meta.as_ref().and_then(|m| m.get(wire::perms::BREAK_GLASS_SECRET_META)).is_none(),
+            "late approval must strip host auth secret from response._meta"
+        );
+        assert!(state.host_exec_gates.lock().unwrap().is_empty());
+        assert!(state.open_gates.lock().unwrap().is_empty());
+
+        let dec = rx.try_recv().expect("gate sender must deliver TimedOut decision");
+        assert!(!dec.approved && dec.cancelled && dec.timed_out && dec.outcome == HostExecOutcome::TimedOut);
+        assert!(dec.password.is_none(), "expired gate must NEVER forward password");
+
+        let mut saw_pioneer_bg = false;
+        let mut saw_timeout_finish = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            match msg {
+                HostToPage::PioneerAnswered(p) if p.tool_call_id == gate_id => saw_pioneer_bg = true,
+                HostToPage::SessionUpdate(n) => {
+                    if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                        if u.tool_call_id.0.as_ref() == gate_id
+                            && u.fields.status == Some(agent_client_protocol_schema::v1::ToolCallStatus::Failed)
+                            && u.fields.raw_output.as_ref().and_then(|v| v.get("hostOutput")).and_then(|v| v.as_str())
+                                == Some("Approval timed out")
+                        {
+                            saw_timeout_finish = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_pioneer_bg, "expired gate must NEVER broadcast optimistic PioneerAnswered(BreakGlass)");
+        assert!(saw_timeout_finish, "expired gate must settle card with Approval timed out");
+
+        // 2. When receiver was already dropped before answer arrives, answer_host_exec_gate must NOT
+        //    broadcast optimistic PioneerAnswered(BreakGlass) and must settle card cleanly as Failed.
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        drop(rx2);
+        let gate_id2 = "host-exec-dropped-rx".to_owned();
+        state.host_exec_gates.lock().unwrap().insert(
+            gate_id2.clone(),
+            HostExecGate {
+                session_id: sid.clone(),
+                tool_call_id: gate_id2.clone(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                tx: tx2,
+            },
+        );
+        state.open_gates.lock().unwrap().push((gate_id2.clone(), dummy_req));
+
+        let mut resp2 = agent_client_protocol_schema::v1::RequestPermissionResponse::new(
+            agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new(wire::perms::BREAK_GLASS_ID),
+            ),
+        );
+        let mut meta2 = serde_json::Map::new();
+        meta2.insert(wire::perms::BREAK_GLASS_SECRET_META.into(), serde_json::Value::from("DroppedRxSecret"));
+        resp2.meta = Some(meta2);
+
+        assert!(state.answer_host_exec_gate(&RequestId::Str(gate_id2.clone()), &mut resp2, true));
+        let mut saw_bg2 = false;
+        let mut saw_failed2 = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            match msg {
+                HostToPage::PioneerAnswered(p) if p.tool_call_id == gate_id2 => saw_bg2 = true,
+                HostToPage::SessionUpdate(n) => {
+                    if let agent_client_protocol_schema::v1::SessionUpdate::ToolCallUpdate(u) = n.update {
+                        if u.tool_call_id.0.as_ref() == gate_id2
+                            && u.fields.status == Some(agent_client_protocol_schema::v1::ToolCallStatus::Failed)
+                        {
+                            saw_failed2 = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_bg2, "dropped receiver must NEVER emit optimistic PioneerAnswered(BreakGlass)");
+        assert!(saw_failed2, "dropped receiver must settle card as Failed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_exec_decision_drop_and_zeroize_in_place_scrub_password_bytes() {
+        assert!(std::mem::needs_drop::<HostExecDecision>());
+        let mut s = String::from("SuperSecretPassword42!");
+        let orig_len = s.len();
+        crate::policy::break_glass::zeroize_string_in_place(&mut s);
+        assert!(s.is_empty());
+        // Verify backing spare capacity bytes were actually overwritten with 0s.
+        let bytes = s.into_bytes();
+        assert!(bytes.capacity() >= orig_len);
+        let ptr = bytes.as_ptr();
+        for i in 0..orig_len {
+            // SAFETY: `zeroize_string_in_place` wrote 0 into every byte `0..orig_len` of `bytes`'s live buffer.
+            assert_eq!(unsafe { *ptr.add(i) }, 0u8);
+        }
+
+        // Constructing and dropping `HostExecDecision` with a password exercises `Drop` cleanly.
+        let dec = HostExecDecision {
+            approved: true,
+            cancelled: false,
+            timed_out: false,
+            outcome: HostExecOutcome::Approved,
+            password: Some("AnotherSecret99".into()),
+            tool_call_id: "tc-zero".into(),
+        };
+        drop(dec);
+    }
+
+    #[tokio::test]
+    async fn zombie_gate_cleanup_clears_open_and_host_exec_gates_on_turn_finished_shutdown_and_agent_ended() {
+        let (state, base) = test_host_state("zombie-gates");
+        let mut page_rx = state.to_page.subscribe();
+
+        let mk_acp_req = |sid: &SessionId, tcid: &str| {
+            let tc = agent_client_protocol_schema::v1::ToolCallUpdate::new(
+                agent_client_protocol_schema::v1::ToolCallId::new(tcid.to_owned()),
+                agent_client_protocol_schema::v1::ToolCallUpdateFields::new(),
+            );
+            agent_client_protocol_schema::v1::RequestPermissionRequest::new(sid.clone(), tc, vec![])
+        };
+
+        // Case 1: `turn_finished` clears both host_exec_gates and ACP open_gates for the session, leaving other sessions intact.
+        let sid1 = SessionId::new("sess-tf");
+        let sid_keep = SessionId::new("sess-keep");
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        state.host_exec_gates.lock().unwrap().insert(
+            "he-tf".into(),
+            HostExecGate {
+                session_id: sid1.clone(),
+                tool_call_id: "he-tf".into(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                tx: tx1,
+            },
+        );
+        state.open_gates.lock().unwrap().push(("he-tf".into(), mk_acp_req(&sid1, "he-tf")));
+        state.open_gates.lock().unwrap().push(("acp-tf".into(), mk_acp_req(&sid1, "acp-tf")));
+        state.open_gates.lock().unwrap().push(("acp-keep".into(), mk_acp_req(&sid_keep, "acp-keep")));
+
+        state.turn_finished(&sid1, Ok(agent_client_protocol_schema::v1::StopReason::EndTurn)).await;
+        assert!(rx1.try_recv().is_ok_and(|d| d.outcome == HostExecOutcome::Cancelled));
+        assert!(state.host_exec_gates.lock().unwrap().is_empty());
+        assert_eq!(state.open_gates.lock().unwrap().len(), 1);
+        assert_eq!(state.open_gates.lock().unwrap()[0].0, "acp-keep");
+
+        let mut answered_tf = Vec::new();
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::Answered(a) = msg {
+                if a.session_id == "sess-tf" {
+                    answered_tf.push(a.tool_call_id);
+                }
+            }
+        }
+        assert!(answered_tf.contains(&"he-tf".to_owned()) && answered_tf.contains(&"acp-tf".to_owned()));
+
+        // Case 2: `shutdown_inner` clears both host_exec_gates and ACP open_gates and emits Answered.
+        let sid2 = SessionId::new("sess-sd");
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        state.host_exec_gates.lock().unwrap().insert(
+            "he-sd".into(),
+            HostExecGate {
+                session_id: sid2.clone(),
+                tool_call_id: "he-sd".into(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                tx: tx2,
+            },
+        );
+        state.open_gates.lock().unwrap().push(("he-sd".into(), mk_acp_req(&sid2, "he-sd")));
+        state.open_gates.lock().unwrap().push(("acp-sd".into(), mk_acp_req(&sid2, "acp-sd")));
+
+        state.shutdown_inner(&sid2).await;
+        assert!(rx2.try_recv().is_ok_and(|d| d.outcome == HostExecOutcome::Cancelled));
+        assert!(state.host_exec_gates.lock().unwrap().is_empty());
+        assert_eq!(state.open_gates.lock().unwrap().len(), 1);
+
+        let mut answered_sd = Vec::new();
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::Answered(a) = msg {
+                if a.session_id == "sess-sd" {
+                    answered_sd.push(a.tool_call_id);
+                }
+            }
+        }
+        assert!(answered_sd.contains(&"he-sd".to_owned()) && answered_sd.contains(&"acp-sd".to_owned()));
+
+        // Case 3: `agent_ended` clears open_gates and emits Answered for removed ACP gates.
+        let sid3 = SessionId::new("sess-ae");
+        let (conn3, _rx3) = crate::agents::AgentConnection::test_channel(sid3.clone());
+        let opening3 = conn3.opening;
+        state.connections.write().await.insert(sid3.clone(), conn3);
+        state.open_gates.lock().unwrap().push(("acp-ae".into(), mk_acp_req(&sid3, "acp-ae")));
+
+        state.agent_ended(&sid3, opening3).await;
+        assert_eq!(state.open_gates.lock().unwrap().len(), 1);
+        let mut saw_ae = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::Answered(a) = msg {
+                if a.session_id == "sess-ae" && a.tool_call_id == "acp-ae" {
+                    saw_ae = true;
+                }
+            }
+        }
+        assert!(saw_ae, "agent_ended must broadcast HostToPage::Answered for cleared open_gates");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn host_exec_approval_stamps_deadline_and_transitions_waiting_on_you_to_working() {
+        let (state, base) = test_host_state("waiting-on-you");
+        let mut page_rx = state.to_page.subscribe();
+        let sid = SessionId::new("chat-state");
+        let entry: SessionEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "chat-state",
+            "agent": "codex",
+            "kind": "standin",
+            "folder": { "path": "/tmp/proj", "name": "proj", "display": "/tmp/proj", "branch": null },
+            "title": "State test",
+            "state": "working",
+            "updated_at": ""
+        }))
+        .unwrap();
+        state.sessions.write().await.push(entry);
+        state.running.lock().unwrap().insert("chat-state".into());
+
+        let st = state.clone();
+        let sid_c = sid.clone();
+        let task = tokio::spawn(async move {
+            st.request_host_exec_approval_with_timeout(
+                &sid_c,
+                "sudo -n true",
+                Some("/tmp/proj"),
+                "state check",
+                std::time::Duration::from_secs(180),
+            )
+            .await
+        });
+
+        let mut gate_key = None;
+        for _ in 0..80 {
+            gate_key = state.host_exec_gates.lock().unwrap().keys().next().cloned();
+            if gate_key.is_some()
+                && state.sessions.read().await.iter().find(|s| s.session_id == sid).map(|s| s.state)
+                    == Some(SessionState::WaitingOnYou)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let gate_key = gate_key.expect("gate registered");
+        assert_eq!(
+            state.sessions.read().await.iter().find(|s| s.session_id == sid).map(|s| s.state),
+            Some(SessionState::WaitingOnYou)
+        );
+
+        // Verify RequestPermission carried authoritative requestedAtMs, timeoutSecs=180, and deadlineMs.
+        let mut saw_full_meta = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::RequestPermission { request, .. } = msg {
+                let req_ms = wire::perms::requested_at_ms(request.meta.as_ref());
+                let to_s = wire::perms::timeout_secs(request.meta.as_ref());
+                let dl_ms = wire::perms::deadline_ms(request.meta.as_ref());
+                if let (Some(r), Some(180), Some(d)) = (req_ms, to_s, dl_ms) {
+                    if d == r + 180_000 {
+                        saw_full_meta = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_full_meta, "RequestPermission must stamp agentChatRequestedAtMs, agentChatTimeoutSecs=180, and agentChatDeadlineMs");
+
+        // Deny the gate -> session restores back to Working because turn is still running and no other gates remain.
+        let mut deny_resp = agent_client_protocol_schema::v1::RequestPermissionResponse::new(
+            agent_client_protocol_schema::v1::RequestPermissionOutcome::Selected(
+                agent_client_protocol_schema::v1::SelectedPermissionOutcome::new("reject_once"),
+            ),
+        );
+        assert!(state.answer_host_exec_gate(&RequestId::Str(gate_key), &mut deny_resp, true));
+        let dec = task.await.unwrap();
+        assert_eq!(dec.outcome, HostExecOutcome::Denied);
+        assert_eq!(
+            state.sessions.read().await.iter().find(|s| s.session_id == sid).map(|s| s.state),
+            Some(SessionState::Working)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn allowed_hosts_router_accepts_listed_host_and_rejects_unlisted_403() {
         // Tier 0 replacement for Playwright `allowedhosts` group (UI editing stays E2E in `allowedhostsedit`).
         let base = std::env::temp_dir().join(format!(
@@ -10360,6 +12005,7 @@ mod host_exec_tests {
             machine_folders: Vec::new(),
             homes: Vec::new(),
             dev_flags: wire::DevFlags::default(),
+            prototype_catalog: Vec::new(),
             agents_checked: 0,
             sources: Vec::new(),
             read_only_sources: Vec::new(),
@@ -11263,6 +12909,298 @@ mod restart_auto_continue_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn fresh_empty_state_dir_seeds_default_project_on_startup() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-fresh-default-seed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        assert!(!state_dir.join("sessions.json").exists(), "fresh install has no sessions.json");
+
+        let make_cfg = |dev_flags: wire::DevFlags| HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir: base.clone(),
+            registry: AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: state_dir.clone(),
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: base.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("svc"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags,
+        };
+
+        // 1. Flag OFF on empty state_dir: must NOT seed Default.
+        {
+            let host = HostState::new(&make_cfg(wire::DevFlags::none()));
+            let w = host.workspace.lock().unwrap();
+            assert!(!w.store.default_seeded);
+            assert!(w.store.projects.is_empty());
+        }
+
+        // 1b. Corrupt/unparseable sessions.json present: must NOT prematurely seed Default or flip
+        //     default_seeded = true so a later repair/restore can still adopt those chats.
+        {
+            std::fs::write(state_dir.join("sessions.json"), "{not valid json").unwrap();
+            let host = HostState::new(&make_cfg(wire::DevFlags::default_on_with(&[])));
+            let w = host.workspace.lock().unwrap();
+            assert!(!w.store.default_seeded, "unparseable sessions.json must skip seeding");
+            assert!(w.store.projects.is_empty());
+            std::fs::remove_file(state_dir.join("sessions.json")).unwrap();
+        }
+
+        // 2. Graduated 0.1.1 defaults (project-first-workspaces ON) on empty state_dir (no sessions.json):
+        //    must seed Default project, persist workspace.json, and open Default for a new window.
+        {
+            let host = HostState::new(&make_cfg(wire::DevFlags::default_on_with(&[])));
+            let mut w = host.workspace.lock().unwrap();
+            assert!(w.store.default_seeded, "fresh install must mark default_seeded = true");
+            assert!(
+                w.store.projects.iter().any(|p| p.id == crate::workspace::DEFAULT_PROJECT_ID && p.name == "Default"),
+                "fresh install must create the Default project"
+            );
+            assert!(state_dir.join("workspace.json").exists(), "seeded workspace must be saved to disk");
+            assert!(
+                state_dir.join("workspace.before-project-first.json").exists(),
+                "pre-seeding backup must be created"
+            );
+            let ws = w.store.connect_for("win-fresh", 1000, true);
+            assert!(
+                ws.tabs.iter().any(|t| t.project.as_deref() == Some(crate::workspace::DEFAULT_PROJECT_ID)),
+                "new window on fresh install must open the Default project tab"
+            );
+            assert!(!ws.active.is_empty(), "active project tab must be selected so New chat is enabled");
+
+            // 3. Delete Default and persist: a subsequent restart (still with no sessions.json)
+            //    must NOT resurrect Default.
+            assert!(w.store.apply_for(
+                &wire::ProjectOp::Delete {
+                    id: crate::workspace::DEFAULT_PROJECT_ID.into(),
+                    stop_services: false,
+                },
+                &|_| vec![],
+                true,
+            ));
+            w.save();
+        }
+        {
+            let host = HostState::new(&make_cfg(wire::DevFlags::default_on_with(&[])));
+            let w = host.workspace.lock().unwrap();
+            assert!(w.store.default_seeded);
+            assert!(
+                !w.store.projects.iter().any(|p| p.id == crate::workspace::DEFAULT_PROJECT_ID),
+                "deleted Default project must never resurrect on restart"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn build_slot_acquire_enforces_origin_body_token_isolation_and_instant_eof_release() {
+        use crate::build_queue::BuildScheduler;
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-build-slot-route-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let page_dir = base.join("page");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&page_dir).unwrap();
+        std::fs::write(page_dir.join("index.html"), "<html></html>").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = HostConfig {
+            addr,
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir: page_dir.clone(),
+            registry: AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: state_dir.clone(),
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: base.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("svc"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::default(),
+        };
+        let state = HostState::new(&cfg);
+        state.build_queue.set_limits(1, 2);
+        let tok_a = state.build_queue.mint_token("sess-a", "Chat A");
+        let tok_b = state.build_queue.mint_token("sess-b", "Chat B");
+        let owner_secret = state.guard.secret.clone();
+
+        let app = router(Arc::clone(&state), page_dir);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/build-slot/acquire");
+
+        // 1. Origin header MUST be rejected (403 Forbidden).
+        let r_orig = client
+            .post(&url)
+            .header(header::ORIGIN, format!("http://{addr}"))
+            .body(format!(r#"{{"token":"{tok_a}","subcommand":"test"}}"#))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_orig.status(), StatusCode::FORBIDDEN);
+
+        // 2. Oversized body (>256 bytes) MUST be rejected (413).
+        let r_big = client
+            .post(&url)
+            .body("x".repeat(300))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Unknown fields (`cwd` / `args`) MUST be rejected (400).
+        let r_extra = client
+            .post(&url)
+            .body(format!(r#"{{"token":"{tok_a}","subcommand":"test","args":["--token=secret"]}}"#))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_extra.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Invalid token MUST be rejected (401).
+        let r_bad = client
+            .post(&url)
+            .body(r#"{"token":"00000000000000000000000000000000","subcommand":"test"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Narrow PIONEER_BUILD_SLOT_TOKEN MUST be rejected on /settings, /mcp/{tok}, and /api/build-queue/release!
+        let r_set = client
+            .get(format!("http://{addr}/settings"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(r_set.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN));
+        let r_rel = client
+            .post(format!("http://{addr}/api/build-queue/release"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(r_rel.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN));
+        let r_mcp = client
+            .post(format!("http://{addr}/mcp/{tok_a}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(r_mcp.status(), StatusCode::OK, "build-slot token must never authenticate /mcp");
+
+        // 6. Live streaming acquire -> second waiter queues -> drop first stream releases instantly -> second granted!
+        let mut resp_a = client
+            .post(&url)
+            .body(format!(r#"{{"token":"{tok_a}","subcommand":"build"}}"#))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let chunk_a = resp_a.chunk().await.unwrap().unwrap();
+        let text_a = String::from_utf8_lossy(&chunk_a);
+        assert!(text_a.contains("\"granted\":true"), "first slot must grant immediately: {text_a}");
+        assert!(!text_a.contains("Chat A"), "acquire response must never echo session labels");
+
+        let mut resp_b = client
+            .post(&url)
+            .body(format!(r#"{{"token":"{tok_b}","subcommand":"test"}}"#))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let chunk_b1 = resp_b.chunk().await.unwrap().unwrap();
+        let text_b1 = String::from_utf8_lossy(&chunk_b1);
+        assert!(text_b1.contains("\"queued\":true") && text_b1.contains("\"position\":1"), "second must queue: {text_b1}");
+
+        // Owner-authenticated status shows 1/1 active, 1 waiting (both Bearer GET and same-origin browser POST).
+        let r_stat_post = client
+            .post(format!("http://{addr}/api/build-queue/status"))
+            .header(header::ORIGIN, format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_stat_post.status(),
+            StatusCode::OK,
+            "same-origin browser POST /api/build-queue/status must succeed without Bearer token"
+        );
+        let r_stat = client
+            .get(format!("http://{addr}/api/build-queue/status"))
+            .header(header::AUTHORIZATION, format!("Bearer {owner_secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_stat.status(), StatusCode::OK);
+        let snap: crate::build_queue::BuildQueueSnapshot =
+            serde_json::from_slice(&r_stat.bytes().await.unwrap()).unwrap();
+        assert_eq!(snap.active_slots, 1);
+        assert_eq!(snap.waiting_count, 1);
+
+        // Drop A's stream -> EOF releases slot instantaneously -> B receives granted!
+        drop(resp_a);
+        let chunk_b2 = tokio::time::timeout(std::time::Duration::from_secs(3), resp_b.chunk())
+            .await
+            .expect("B must wake quickly on A EOF")
+            .unwrap()
+            .unwrap();
+        let text_b2 = String::from_utf8_lossy(&chunk_b2);
+        assert!(text_b2.contains("\"granted\":true"), "B must receive grant on A EOF: {text_b2}");
+
+        drop(resp_b);
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
 
 #[cfg(test)]
@@ -12066,6 +14004,507 @@ port = 9706
         }
         c_srv.abort();
         v_srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod steering_and_cancel_tests {
+    use super::*;
+    use agent_client_protocol_schema::v1::{ContentBlock, SessionUpdate, StopReason};
+
+    fn mk_host(tag: &str) -> (Arc<HostState>, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-steer-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let state_dir = base.join("state");
+        let page_dir = base.join("page");
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&page_dir).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let cfg = HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base.clone(),
+            allowed_hosts_override: false,
+            page_dir,
+            registry: AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir,
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: base.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: Some("test".into()),
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base.join("services"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        (HostState::new(&cfg), base)
+    }
+
+    fn mk_entry(sid: &str, folder: &str, steering: bool) -> SessionEntry {
+        SessionEntry {
+            session_id: SessionId::new(sid),
+            agent: wire::AgentId("claude".into()),
+            kind: wire::AgentKind::of("claude"),
+            folder: wire::Folder {
+                path: folder.to_owned(),
+                name: "proj".into(),
+                display: folder.to_owned(),
+                branch: None,
+            },
+            title: None,
+            state: wire::SessionState::Working,
+            updated_at: "2026-12-25T00:00:00Z".into(),
+            modes: None,
+            subagents: vec![],
+            config_options: None,
+            usage: None,
+            commands: vec![],
+            name: None,
+            archived_at: None,
+            elsewhere: None,
+            steering: Some(steering),
+            prompt_caps: None,
+            parent: None,
+            tasks: vec![],
+            agent_session: None,
+            branches: vec![],
+            icon: None,
+            keep_running: false,
+            chosen: Default::default(),
+            commands_ref: None,
+            options_ref: None,
+            ran_in: None,
+            held: None,
+        }
+    }
+
+    fn drain_broadcast(rx: &mut broadcast::Receiver<HostToPage>) -> Vec<HostToPage> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn mid_turn_steer_inserts_directly_without_holding_chip_and_recovers_on_refusal() {
+        let (state, base) = mk_host("direct-insert");
+        let sid = SessionId::new("sess-steer-direct");
+        state.sessions.write().await.push(mk_entry(
+            "sess-steer-direct",
+            &base.join("proj").display().to_string(),
+            true,
+        ));
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        let mut page_rx = state.to_page.subscribe();
+
+        state.turn_started(&sid);
+        let _ = drain_broadcast(&mut page_rx);
+
+        // 1. Queuing while running emits one untold queued chip (`mid_turn: false`).
+        state
+            .queue_op(
+                "sess-steer-direct",
+                wire::QueueOp::Add { text: "also check foo".into(), blocks: vec![] },
+            )
+            .await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.session_id == "sess-steer-direct"
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].text == "also check foo"
+            )),
+            "expected untold queued chip before TellNow: {msgs:?}"
+        );
+
+        // 2. TellNow dispatches `PageToHost::Steer` and NEVER emits a `mid_turn: true` holding chip.
+        state.queue_op("sess-steer-direct", wire::QueueOp::TellNow).await;
+        let steer_prompt = match agent_rx.try_recv().expect("expected PageToHost::Steer") {
+            PageToHost::Steer { text, prompt, .. } => {
+                assert_eq!(text, "also check foo");
+                prompt
+            }
+            other => panic!("expected PageToHost::Steer, got {other:?}"),
+        };
+        let msgs = drain_broadcast(&mut page_rx);
+        for m in &msgs {
+            if let HostToPage::Queue(q) = m {
+                assert!(
+                    q.items.iter().all(|i| !i.mid_turn),
+                    "must NEVER surface a sent mid-turn holding chip: {q:?}"
+                );
+                assert!(q.items.is_empty(), "queued chip clears immediately on inject: {q:?}");
+            }
+        }
+
+        // 3. Adapter accepts -> message is inserted directly into the thread (`midTurn: true`)
+        //    and persisted once in `.jsonl`, with zero lingering queue chips.
+        state.steered(&sid, steer_prompt, Ok("injected".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        let user_updates: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                HostToPage::SessionUpdate(n) => match &n.update {
+                    SessionUpdate::UserMessageChunk(c) => Some((n, c)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_updates.len(), 1, "expected exactly one mid-turn UserMessageChunk broadcast");
+        assert!(wire::mid_turn_of(user_updates[0].0), "expected midTurn meta on injected bubble");
+        assert!(
+            matches!(&user_updates[0].1.content, ContentBlock::Text(t) if t.text == "also check foo"),
+            "unexpected text in injected bubble"
+        );
+        let (events, _) = state.transcripts.page("sess-steer-direct", None, None, 50);
+        let recorded_user = events
+            .iter()
+            .filter(|e| matches!(e.update.as_ref().map(|u| &u.update), Some(SessionUpdate::UserMessageChunk(_))))
+            .count();
+        assert_eq!(recorded_user, 1, "expected exactly one UserMessageChunk recorded in transcript");
+
+        // 4. Adapter refuses a later steer -> recovers cleanly as normal queued chip so user's words are never lost.
+        state
+            .queue_op(
+                "sess-steer-direct",
+                wire::QueueOp::Add { text: "keep my words".into(), blocks: vec![] },
+            )
+            .await;
+        let _ = drain_broadcast(&mut page_rx);
+        state.queue_op("sess-steer-direct", wire::QueueOp::TellNow).await;
+        let second_prompt = match agent_rx.try_recv().expect("expected second Steer") {
+            PageToHost::Steer { prompt, .. } => prompt,
+            other => panic!("expected PageToHost::Steer, got {other:?}"),
+        };
+        let _ = drain_broadcast(&mut page_rx);
+        state.steered(&sid, second_prompt, Err("busy compacting".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.session_id == "sess-steer-direct"
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].text == "keep my words"
+                        && q.note.as_deref().is_some_and(|n| n.contains("busy compacting"))
+            )),
+            "refused steer must recover as a normal queued chip with reason: {msgs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn non_steering_harness_keeps_normal_turn_end_queueing() {
+        let (state, base) = mk_host("no-steer");
+        let sid = SessionId::new("sess-no-steer");
+        state.sessions.write().await.push(mk_entry(
+            "sess-no-steer",
+            &base.join("proj").display().to_string(),
+            false,
+        ));
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        let mut page_rx = state.to_page.subscribe();
+
+        state.turn_started(&sid);
+        let _ = drain_broadcast(&mut page_rx);
+
+        state
+            .queue_op("sess-no-steer", wire::QueueOp::Add { text: "after turn".into(), blocks: vec![] })
+            .await;
+        state.queue_op("sess-no-steer", wire::QueueOp::TellNow).await;
+
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "non-steering harness must NOT dispatch PageToHost::Steer"
+        );
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].text == "after turn"
+                        && q.note.as_deref().is_some_and(|n| n.contains("can't take new information"))
+            )),
+            "non-steering harness must keep item queued with explanation: {msgs:?}"
+        );
+
+        // Turn ends -> queued message drains normally as a `PageToHost::Prompt`.
+        state.turn_finished(&sid, Ok(StopReason::EndTurn)).await;
+        let prompt = tokio::time::timeout(std::time::Duration::from_secs(2), agent_rx.recv())
+            .await
+            .expect("queued prompt should dispatch after turn end")
+            .expect("channel open");
+        match prompt {
+            PageToHost::Prompt { request, .. } => {
+                assert!(matches!(
+                    request.prompt.first(),
+                    Some(ContentBlock::Text(t)) if t.text == "after turn"
+                ));
+            }
+            other => panic!("expected PageToHost::Prompt, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn escape_cancel_mid_turn_and_in_flight_steer_emits_zero_error_flash() {
+        let (state, base) = mk_host("escape-clean");
+        let sid = SessionId::new("sess-esc-clean");
+        state.sessions.write().await.push(mk_entry(
+            "sess-esc-clean",
+            &base.join("proj").display().to_string(),
+            true,
+        ));
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        let mut page_rx = state.to_page.subscribe();
+
+        state.turn_started(&sid);
+        state
+            .queue_op("sess-esc-clean", wire::QueueOp::Add { text: "steer in flight".into(), blocks: vec![] })
+            .await;
+        state.queue_op("sess-esc-clean", wire::QueueOp::TellNow).await;
+        let steer_prompt = match agent_rx.try_recv().expect("expected Steer") {
+            PageToHost::Steer { prompt, .. } => prompt,
+            other => panic!("expected PageToHost::Steer, got {other:?}"),
+        };
+        let _ = drain_broadcast(&mut page_rx);
+
+        // User presses Escape (`PageToHost::Cancel`).
+        state.note_user_cancel("sess-esc-clean");
+
+        // 1. Adapter aborts the in-flight steer with a cancel error -> ZERO "It couldn't take it mid-turn" flash,
+        //    and user words are preserved safely as an ordinary queued chip rather than deleted.
+        state
+            .steered(&sid, steer_prompt.clone(), Err("Request cancelled".into()))
+            .await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.note.is_none()
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].text == "steer in flight"
+            )),
+            "cancelled steer must stay queued silently with zero error flash: {msgs:?}"
+        );
+
+        // 2. Mail in flight during Escape cancel must also be restored to queued (never dropped or filed to done/).
+        {
+            let mail_meta = wire::mail::MailMeta {
+                mailbox: "supervisor".into(),
+                file: "peer-ping.md".into(),
+                path: base.join("mail/to-supervisor/peer-ping.md").display().to_string(),
+                header: wire::mail::MailHeader::default(),
+                words: "Mail body".into(),
+                project: None,
+                sender_chat: None,
+            };
+            let mut q = state.queues.lock().unwrap();
+            let v = q.entry("sess-esc-clean".into()).or_default();
+            v.clear();
+            v.push(wire::Queued {
+                id: "q-mail-1".into(),
+                text: "Mail body".into(),
+                blocks: vec![],
+                mid_turn: true,
+                mail: Some(mail_meta),
+            });
+        }
+        // Verify queues.json keeps in-flight items on disk while the page hides them,
+        // and reloading queues.json clears stale `mid_turn` so restarts never hide or strand items.
+        state.queue_changed("sess-esc-clean");
+        let saved_queues_path = state.state_dir.join("queues.json");
+        let saved_queues = std::fs::read_to_string(&saved_queues_path).unwrap();
+        assert!(saved_queues.contains("q-mail-1"), "queues.json must retain in-flight steer for crash safety");
+        let reloaded = HostState::load_queues_file(&saved_queues_path);
+        assert!(
+            reloaded.get("sess-esc-clean").is_some_and(|v| v.len() == 1 && !v[0].mid_turn),
+            "reloading queues.json must clear stale mid_turn flags: {reloaded:?}"
+        );
+        let _ = drain_broadcast(&mut page_rx);
+
+        state.steered(&sid, steer_prompt.clone(), Ok("promptRequired".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.note.is_none()
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].mail.as_ref().is_some_and(|mm| mm.file == "peer-ping.md")
+            )),
+            "in-flight mail during Escape must return to queued without error flash: {msgs:?}"
+        );
+
+        // 3. Running turn settles with a cancel error string -> normalized to clean `StopReason::Cancelled` with `error: None`,
+        //    cancel_requested clears, and plain Escape does NOT auto-drain the restored queued item into a new turn.
+        state.turn_finished(&sid, Err("Request cancelled by client".into())).await;
+        assert!(!state.is_cancel_requested("sess-esc-clean"), "cancel_requested must clear after turn_finished");
+        assert!(agent_rx.try_recv().is_err(), "plain Escape cancel must NOT auto-start a new turn");
+        assert_eq!(
+            state.queues.lock().unwrap().get("sess-esc-clean").map(Vec::len),
+            Some(1),
+            "restored queued item must stay safely in queue after plain Escape"
+        );
+        let msgs = drain_broadcast(&mut page_rx);
+        let turn_note = msgs.iter().find_map(|m| match m {
+            HostToPage::Turn(t) if t.session_id == "sess-esc-clean" => Some(t),
+            _ => None,
+        });
+        let turn_note = turn_note.expect("expected HostToPage::Turn on turn_finished");
+        assert!(!turn_note.running);
+        assert_eq!(turn_note.stop_reason, Some(StopReason::Cancelled));
+        assert!(turn_note.error.is_none(), "Escape cancel must NOT emit TurnNote.error: {turn_note:?}");
+
+        // 3b. Opposite callback order: turn_finished arrives BEFORE steered() refusal while an
+        //     unconfirmed mid_turn item is still in flight -> turn_finished restores it to queued
+        //     instead of deleting it.
+        state.turn_started(&sid);
+        {
+            let mut q = state.queues.lock().unwrap();
+            let v = q.entry("sess-esc-clean".into()).or_default();
+            v.clear();
+            v.push(wire::Queued {
+                id: "q-race-1".into(),
+                text: "in-flight when turn ends first".into(),
+                blocks: vec![],
+                mid_turn: true,
+                mail: None,
+            });
+        }
+        state.note_user_cancel("sess-esc-clean");
+        let _ = drain_broadcast(&mut page_rx);
+        state.turn_finished(&sid, Ok(StopReason::Cancelled)).await;
+        assert!(agent_rx.try_recv().is_err(), "plain Escape must not auto-send on turn_finished");
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.note.is_none()
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].text == "in-flight when turn ends first"
+            )),
+            "turn_finished arriving before steered() must restore unconfirmed mid_turn item: {msgs:?}"
+        );
+        state.queues.lock().unwrap().remove("sess-esc-clean");
+
+        // 4. Unrequested failure containing "aborted" or "interrupted" is NOT swallowed when nobody cancelled.
+        state.turn_started(&sid);
+        let _ = drain_broadcast(&mut page_rx);
+        state.turn_finished(&sid, Err("connection aborted by peer".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        let err_note = msgs.iter().find_map(|m| match m {
+            HostToPage::Turn(t) if t.session_id == "sess-esc-clean" => Some(t),
+            _ => None,
+        }).expect("expected TurnNote");
+        assert_eq!(err_note.error.as_deref(), Some("connection aborted by peer"));
+
+        // 5. Auth / sign-in error is NOT swallowed even when user_cancelled is set.
+        state.turn_started(&sid);
+        state.note_user_cancel("sess-esc-clean");
+        let _ = drain_broadcast(&mut page_rx);
+        state.turn_finished(&sid, Err("Authentication required".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        let auth_note = msgs.iter().find_map(|m| match m {
+            HostToPage::Turn(t) if t.session_id == "sess-esc-clean" => Some(t),
+            _ => None,
+        }).expect("expected TurnNote");
+        assert_eq!(auth_note.error.as_deref(), Some("Authentication required"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tell_now_while_steer_in_flight_emits_waiting_note_instead_of_silent_noop() {
+        let (state, base) = mk_host("tell-inflight");
+        let sid = SessionId::new("sess-steer-wait");
+        state.sessions.write().await.push(mk_entry(
+            "sess-steer-wait",
+            &base.join("proj").display().to_string(),
+            true,
+        ));
+        let (conn, _agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        state.turn_started(&sid);
+
+        // Simulate an earlier mid-turn steer still waiting on a blocked/slow tool call,
+        // plus an untold user message queued behind it.
+        {
+            let mut q = state.queues.lock().unwrap();
+            let v = q.entry("sess-steer-wait".into()).or_default();
+            v.push(wire::Queued {
+                id: "q-inflight".into(),
+                text: "earlier mail".into(),
+                blocks: vec![],
+                mid_turn: true,
+                mail: None,
+            });
+            v.push(wire::Queued {
+                id: "q-next".into(),
+                text: "owner follow-up".into(),
+                blocks: vec![],
+                mid_turn: false,
+                mail: None,
+            });
+        }
+        let mut page_rx = state.to_page.subscribe();
+
+        // Clicking `Tell it now` (`only_mail = false`) must NOT silently no-op: it must emit a
+        // Queue update with a clear note (which also exposes Stop and send) and queue `steer_again`.
+        state.tell_now("sess-steer-wait", false).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.session_id == "sess-steer-wait"
+                        && q.items.len() == 1
+                        && q.items[0].text == "owner follow-up"
+                        && q.note.as_deref().is_some_and(|n| n.contains("waiting on the current step"))
+            )),
+            "clicking Tell it now behind an in-flight steer must emit a waiting note: {msgs:?}"
+        );
+        assert_eq!(
+            state.steer_again.lock().unwrap().get("sess-steer-wait").copied(),
+            Some(false),
+            "owner Tell it now must still record steer_again=false"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

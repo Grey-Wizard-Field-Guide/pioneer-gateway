@@ -12,6 +12,7 @@
 pub mod about;
 pub mod acp_core;
 pub mod bootstrap;
+pub mod build_queue;
 pub mod capabilities;
 pub mod agent;
 pub mod agent_rules;
@@ -20,6 +21,7 @@ pub mod attach;
 pub mod compat;
 pub mod confirm;
 pub mod discover;
+pub mod features;
 pub mod files;
 pub mod folders;
 pub mod fork;
@@ -28,6 +30,7 @@ pub mod rewind;
 pub mod title;
 pub mod frame;
 pub mod git;
+pub mod governance;
 pub mod heat;
 pub mod links;
 pub mod guard;
@@ -44,6 +47,7 @@ pub mod webmedia;
 pub mod branches;
 pub mod workspace;
 pub mod memory;
+pub mod memory_backup;
 pub mod memory_capture;
 pub mod sweep;
 pub mod dtview;
@@ -109,6 +113,11 @@ pub fn rfc3339(secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Milliseconds since the epoch as canonical RFC 3339 UTC.
+pub fn rfc3339_ms(ms: u64) -> String {
+    rfc3339((ms / 1_000) as i64)
 }
 
 /// The path as `~/…` when it is under the home folder, either directly or through a link in the

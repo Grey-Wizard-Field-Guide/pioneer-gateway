@@ -39,6 +39,8 @@ pub enum Held {
     Keep { folder: String, agent: AgentId, decision: Decision, scope: Scope },
     /// A change to Pioneer's permission overrides that gives an agent more (`pioneer-permission-overrides`).
     Permissions { op: wire::perms::PermissionsOp },
+    /// A confirmed change to a Datalake Memory backup setting (`backup.destination`, or decreased retention).
+    MemoryBackupSetting { key: String, value: Value, old: Value },
 }
 
 impl Held {
@@ -68,6 +70,7 @@ impl Held {
                 Op::SetDeviceDefault { category, .. } => format!("perm-device-default:{}", category.id()),
                 Op::SetFolderDevice { folder, category, .. } => format!("perm-device-folder:{folder}:{}", category.id()),
             },
+            Held::MemoryBackupSetting { key, .. } => format!("memory-backup:{key}"),
         }
     }
 }

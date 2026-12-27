@@ -598,7 +598,13 @@ mod tests {
         for af in &default_agent_flags {
             assert!(f.on(af), "clean default must enable {af}");
         }
-        assert_eq!(f.names().count(), 17, "clean default must enable all 17 graduated flags: {:?}", f.names().collect::<Vec<_>>());
+        assert_eq!(f.names().count(), 20, "clean default must enable all 20 graduated flags: {:?}", f.names().collect::<Vec<_>>());
+        assert!(f.active_prototypes().is_empty(), "clean default must have zero Prototype flags active: {:?}", f.active_prototypes());
+        assert!(!f.on(wire::devflags::WORKSPACE_ZOOM), "prototype flags must stay OFF on clean default boot");
+        assert!(!f.on(wire::devflags::ROUND_TABLE_2D), "prototype flags must stay OFF on clean default boot");
+        assert!(f.on(wire::devflags::ROLL_AGENT_PREVIEW), "roll-agent-preview is graduated ON by default");
+        assert!(f.on(wire::devflags::MEMORY_BACKUP_UI), "memory-backup-ui is graduated ON by default");
+        assert!(f.on(wire::devflags::PROJECT_FIRST_WORKSPACES), "project-first-workspaces is graduated ON by default");
         assert!(f.on(wire::devflags::TOPBAR_TWO_STRIP), "topbar-two-strip is graduated ON by default");
         assert!(f.on(wire::devflags::APPEARANCE_COLOR_PALETTES), "appearance-color-palettes is graduated ON by default");
         assert!(!f.on("attach-while-steering"), "experimental agent change flag stays OFF by default");

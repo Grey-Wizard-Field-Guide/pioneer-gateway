@@ -47,7 +47,7 @@ pub struct MachineIndex {
     /// Where copies of the agents' databases go.
     scratch: PathBuf,
     repo: PathBuf,
-    /// Each recorded folder's real path (turn 41), so a found conversation's folder is the same
+    /// Each recorded folder's real path, so a found conversation's folder is the same
     /// string as a project's or a chat's (`~/Projects` is a link here).
     canon: HashMap<PathBuf, PathBuf>,
     /// Every call into an agent's slots goes through it (step 4, `agent-slots-guarded`).
@@ -201,6 +201,12 @@ impl MachineIndex {
 
     pub fn get(&self, source: &str, id: &str) -> Option<Found> {
         self.sorted.iter().find(|f| f.source == source && f.id == id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn set_found_for_test(&mut self, found: Vec<Found>) {
+        self.sorted = found;
+        self.refreshed = Some(Instant::now());
     }
 
     /// A conversation as its agent lists it in the records of `home` (a chat's own folder, [`HostState::

@@ -1,4 +1,4 @@
-//! A chat's unsent message (turn 63): its text, the tray's images and file chips, and the `@` paths
+//! A chat's unsent message: its text, the tray's images and file chips, and the `@` paths
 //! picked. It belongs to the chat, not to a message box: [`crate::model::SessionLog::draft`] holds
 //! it, so it outlives any one box (a pane opened beside it, a split, another tab, a moved pane), and
 //! every box showing the chat (two panes, two windows) shows the same one. It is kept in the page's

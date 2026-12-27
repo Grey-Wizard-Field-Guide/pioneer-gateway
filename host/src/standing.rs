@@ -20,21 +20,20 @@
 //! Sent only when the agent advertises the route its entry names and the `pioneer` server is given
 //! to the session, so it never names a tool the agent lacks. It changes no setting or mode of the session.
 //!
-//! Behind `standing-conditional` ("you introduce the suggestion to use the tools when in
-//! pioneer... so if the ai recognizes it's not in pioneer it knows those tools are not there by default. it gives the
-//! pattern to manage the situation. the tools carry the details and don't pollute unnecessarily."): each agent saves
+//! Behind `standing-conditional`, the standing line introduces the tools conditionally for Pioneer
+//! sessions so an agent reopened outside Pioneer recognizes those tools are not present by default and
+//! avoids polluting non-Pioneer prompts: each agent saves
 //! the line with its session (Codex in its thread file, Claude in its saved system prompt), and that session may
 //! later be opened outside Pioneer, so the line is [`CONDITIONAL`], one sentence naming no tool, and the details are
 //! [`MCP_DETAILS`], the `pioneer` MCP server's own `instructions`, present only while it is connected. The seam is
 //! [`text`] and [`mcp_instructions`]; off, both are exactly as before.
 //!
-//! Behind `every-agent-knows-the-editor` ("why is this agent so clueless about mailboxes?"):
-//! the same text is followed by the Editor guidance, [`guided`]: what the Editor is, how its file links work, and its
+//! Behind `every-agent-knows-the-editor`, every agent receives consistent Editor guidance via [`guided`]:
+//! what the Editor is, how its file links work, and its
 //! mail (the folder and how mail goes in and out, or, with this instance's mail off, that the chat has no mailbox and
 //! why). One route for every agent, this one: the standard field, or the agent's own `_meta` where its entry's
 //! `instruction_route` names it (Antigravity), so no agent is named here and nothing is written into any agent's own
-//! folder (Claude's and Codex's `working-in-the-editor` skills were the owner's own files, installed by hand; Antigravity
-//! had none). Every sentence is conditional on being in the Editor, as [`CONDITIONAL`] is, since a session may later be
+//! folder. Every sentence is conditional on being in the Editor, as [`CONDITIONAL`] is, since a session may later be
 //! opened outside it. Off: [`guided`] returns the text it is given.
 
 use agent_client_protocol_schema::v1::{

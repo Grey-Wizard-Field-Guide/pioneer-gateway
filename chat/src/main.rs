@@ -49,24 +49,24 @@ enum Waiting {
     /// A shut-down chat starting again: opened once its agent runs.
     Resume(SessionId),
     /// A fork of this chat: its entry, opened in a new pane beside the original's once its
-    /// agent runs (turn 104: the original's pane is never replaced).
+    /// agent runs (the original's pane is never replaced).
     Fork(SessionId),
     /// A page of Recent from this offset.
     /// The offset, and the filter generation it was asked under.
     Recent(u32, u32),
     /// A conversation brought in from the machine: opened once it runs here.
     Import,
-    /// A conversation brought in shut down ("Add to this project", turn 41).
+    /// A conversation brought in shut down ("Add to this project").
     BringIn,
     /// A read-only conversation's messages.
     ReadOnly(chat::wire::RecentRow),
     /// A read-only conversation a restored pane shows (after a reload): drawn there, not opened.
     ReadOnlyRestore(SessionId),
-    /// The conversations in the Folders list's folders (turn 37).
+    /// The conversations in the Folders list's folders.
     FolderRows,
     /// A chat being rewound: once it is, the message (its words and what it carries) goes.
     Rewind(SessionId, u64, String, Vec<ContentBlock>),
-    /// Open…'s "On this machine" for this query (turn 40).
+    /// Open…'s "On this machine" for this query.
     Found(String),
     /// A `host/git` answer, for the widget that asked.
     Git(futures::channel::oneshot::Sender<Result<serde_json::Value, String>>),
@@ -92,7 +92,7 @@ enum Hist {
 /// How many events one catch-up asks for; a longer gap asks again from where the page got to.
 const CATCH_UP: u32 = 2000;
 
-/// The chats this window shows (turn 77): every pane's chat in its open tab, none while the window is
+/// The chats this window shows: every pane's chat in its open tab, none while the window is
 /// hidden; told to the host whenever that changes and again on every connect (`host/showing_chats`).
 #[derive(Default)]
 struct Showing {
@@ -143,7 +143,7 @@ impl Out {
         }
     }
 
-    /// A prompt: its text, then what it carries (turn 47: images, files, `@` references).
+    /// A prompt: its text, then what it carries (images, files, `@` references).
     fn prompt(&self, log: SessionLog, text: String, extra: Vec<ContentBlock>) {
         let entry = log.entry.peek().clone();
         let atts = extra.iter().filter_map(|b| chat::model::att_of(b, &text)).collect();
@@ -181,7 +181,7 @@ fn App() -> Element {
     let mut folders = use_signal(Folders::default);
     // The app-wide settings and the host's facts; and whether folds are kept per chat.
     let mut settings = use_signal(chat::wire::SettingsState::default);
-    // Changes of the Editor-only settings waiting on a person's Allow (turn 99).
+    // Changes of the Editor-only settings waiting on a person's Allow.
     let mut pending = use_signal(Vec::<chat::wire::PendingChange>::new);
     // Mail: the mailboxes, what waits and is held, the grants; which panes show the mail view.
     let mut mail_state = use_signal(chat::wire::mail::MailState::default);
@@ -216,14 +216,14 @@ fn App() -> Element {
     let mut workspace = use_signal(|| None::<chat::wire::Workspace>);
     // Counts every "show this chat", even the same chat again (the page places it in a pane).
     let mut open_tick = use_signal(|| 0u64);
-    // The chat the chat being opened was forked from (turn 104): the page opens the fork in a new pane
+    // The chat the chat being opened was forked from: the page opens the fork in a new pane
     // beside the one showing it, never in its place.
     let mut open_beside = use_signal(|| None::<SessionId>);
     // Recent across the machine, paged in; the offset being fetched, if any.
     let mut recent = use_signal(|| None::<chat::wire::RecentPage>);
-    // The machine's conversations in the folders the Folders list shows (turn 37).
+    // The machine's conversations in the folders the Folders list shows.
     let mut folder_rows = use_signal(|| None::<chat::wire::RecentPage>);
-    // Open…'s conversations on this machine, for the last query asked (turn 40).
+    // Open…'s conversations on this machine, for the last query asked.
     let mut found = use_signal(|| None::<chat::wire::RecentPage>);
     let found_query: Rc<RefCell<String>> = use_hook(|| Rc::new(RefCell::new(String::new())));
     let recent_loading = use_hook(|| Rc::new(Cell::new(None::<u32>)));
@@ -269,6 +269,8 @@ fn App() -> Element {
     let gates = use_hook(|| Rc::new(RefCell::new(Gates::new())));
     let mut tray_gates = use_signal(Vec::<chat::components::TrayGate>::new);
     use_context_provider(|| chat::components::TrayGatesCtx(tray_gates.into()));
+    let mut ws_epoch = use_signal(|| 0u64);
+    use_context_provider(|| chat::components::WorkspaceEpoch(ws_epoch.into()));
     let (out, events) = use_hook(|| {
         let (tx, rx) = mpsc::unbounded();
         let link = HostLink::connect(tx, &window_id).ok().map(Rc::new);
@@ -281,7 +283,7 @@ fn App() -> Element {
         move || chat::safeshare::set_sender(Rc::new(move |on| out.send(&PageToHost::SetSafeShare(chat::wire::SetSafeShare { window: window.clone(), on }))))
     });
 
-    // "Allow this change?" (turn 99): the pending changes, a person's answer with its token, an expired one put away.
+    // "Allow this change?": the pending changes, a person's answer with its token, an expired one put away.
     {
         let (out_a, out_d) = (out.clone(), out.clone());
         let inline_open = use_signal(|| 0u32);
@@ -320,7 +322,7 @@ fn App() -> Element {
         }
     });
     let file_links = use_context_provider(|| FileLinks::new(path_cache, ask));
-    // The Git and Code widgets ask the host through this (turn 35).
+    // The Git and Code widgets ask the host through this.
     {
         let out = out.clone();
         use_context_provider(move || chat::components::widgets::GitCall(Rc::new(move |request| {
@@ -363,7 +365,7 @@ fn App() -> Element {
         })));
     }
 
-    // The icon picker sets a chat's icon through this (turn 108), and hears the host's answer (a
+    // The icon picker sets a chat's icon through this, and hears the host's answer (a
     // refusal says why). Answered as the Git widgets' questions are.
     {
         let out = out.clone();
@@ -415,7 +417,7 @@ fn App() -> Element {
             use wasm_bindgen::{JsCast, closure::Closure};
             let on_storage = Closure::<dyn FnMut(web_sys::StorageEvent)>::new(move |e: web_sys::StorageEvent| {
                 let Some(key) = e.key() else { return };
-                // A chat's unsent message, typed in another window (turn 63).
+                // A chat's unsent message, typed in another window.
                 if let Some(sid) = key.strip_prefix("agent-chat.draft.") {
                     let d = chat::drafts::Draft::from_json(&e.new_value().unwrap_or_default());
                     if let Some(log) = logs.borrow().get(&SessionId::new(sid.to_owned())) {
@@ -520,12 +522,12 @@ fn App() -> Element {
     let recent_gen_rx2 = recent_gen.clone();
     let sessions_seen_rx2 = sessions_seen.clone();
     let sub_views_rx2 = sub_views.clone();
-    let (host_projects_rx, queues_rx, running_rx, seed_rx, gates_rx) = (host_projects.clone(), queues.clone(), running.clone(), seed_log.clone(), gates.clone());
+    let (host_projects_rx, saved_layout_rx, queues_rx, running_rx, seed_rx, gates_rx) = (host_projects.clone(), saved_layout.clone(), queues.clone(), running.clone(), seed_log.clone(), gates.clone());
     let showing_rx0 = showing.clone();
     let dictation_queues_rx0 = dictation_queues.clone();
     use_future(move || {
         let showing_rx = showing_rx0.clone();
-        let (host_projects, queues, running, seed_log, gates) = (host_projects_rx.clone(), queues_rx.clone(), running_rx.clone(), seed_rx.clone(), gates_rx.clone());
+        let (host_projects, saved_layout, queues, running, seed_log, gates) = (host_projects_rx.clone(), saved_layout_rx.clone(), queues_rx.clone(), running_rx.clone(), seed_rx.clone(), gates_rx.clone());
         let (events, logs, out, adopt) = (events.clone(), logs_rx.clone(), out_rx.clone(), adopt_rx.clone());
         let found_query_rx = found_query_rx0.clone();
         let dirs_seen = dirs_seen_rx.clone();
@@ -541,12 +543,47 @@ fn App() -> Element {
             let mut states: HashMap<SessionId, SessionState> = HashMap::new();
             // Connected again: the next session list says which chats' turns still run.
             let mut resync_turns = false;
-            // The session list's revision, and the lists its entries name by key (item 65).
+            // The session list's revision, and the lists its entries name by key.
             let mut list_rev: u64 = 0;
             let mut shared = chat::wire::SharedLists::default();
+            // Coalesce rapid text/thought chunks across paint frames (~33 ms / next rAF) while
+            // preserving strict FIFO order before any non-chunk event for the same session.
+            let stream_batch = Rc::new(RefCell::new(chat::stream_batch::StreamBatcher::default()));
+            let flush_scheduled = Rc::new(std::cell::Cell::new(false));
+            let last_flush_ms = Rc::new(std::cell::Cell::new(0.0f64));
+            let apply_pending = |chunks: Vec<chat::stream_batch::PendingChunk>| {
+                for c in chunks {
+                    let log = logs.borrow().get(&c.session_id).copied();
+                    if let Some(log) = log {
+                        if let Some((child_id, title)) = log.apply_coalesced_chunk(
+                            &c.update,
+                            c.first_seq,
+                            c.last_seq,
+                            c.first_at,
+                            c.last_at,
+                            c.mid,
+                        ) {
+                            adopt(log, child_id, title, false);
+                        }
+                    }
+                }
+            };
+            let flush_session_chunks = |sid: &SessionId| {
+                let drained = stream_batch.borrow_mut().drain_session(sid);
+                if !drained.is_empty() {
+                    apply_pending(drained);
+                }
+            };
+            let flush_all_chunks = || {
+                let drained = stream_batch.borrow_mut().drain_all();
+                if !drained.is_empty() {
+                    apply_pending(drained);
+                }
+            };
             while let Some(ev) = rx.next().await {
                 match ev {
                     LinkEvent::Open { address, again } => {
+                        flush_all_chunks();
                         link_state.set(LinkState::Open { address });
                         showing_rx.tell(&out, true);
                         if again {
@@ -588,6 +625,7 @@ fn App() -> Element {
                         }
                     }
                     LinkEvent::Closed { reason } => {
+                        flush_all_chunks();
                         link_state.set(LinkState::Closed { reason });
                         let affected = dictation_queues_rx.borrow_mut().on_link_closed();
                         for sid in affected {
@@ -605,6 +643,7 @@ fn App() -> Element {
                     LinkEvent::BadFrame(e) => dioxus::logger::tracing::warn!("bad frame from host: {e}"),
                     LinkEvent::Message(HostToPage::Registry(r)) => {
                         chat::components::settings::set_host_home(&r.homes);
+                        chat::features::display_host::DisplayMountHost::reconcile_flags_global(&r.dev_flags);
                         registry.set(r);
                     }
                     LinkEvent::Message(HostToPage::SafeShare(f)) => chat::safeshare::set_found(&f),
@@ -633,7 +672,10 @@ fn App() -> Element {
                         chat::safeshare::set_projects(&w.projects);
                         chat::safeshare::set_known(w.safe_share);
                         *host_projects.borrow_mut() = Some(w.projects.clone());
+                        *saved_layout.borrow_mut() = Some((w.tabs.clone(), w.active.clone()));
                         workspace.set(Some(w));
+                        let next_ep = ws_epoch.peek().wrapping_add(1);
+                        ws_epoch.set(next_ep);
                     }
                     // Another page (or this one) changed the shared projects.
                     LinkEvent::Message(HostToPage::Projects(p)) => {
@@ -652,6 +694,8 @@ fn App() -> Element {
                         queues.borrow_mut().insert(q.session_id, q.items);
                     }
                     LinkEvent::Message(HostToPage::Turn(t)) => {
+                        let sid = SessionId::new(t.session_id.clone());
+                        flush_session_chunks(&sid);
                         if t.running {
                             running.borrow_mut().insert(t.session_id.clone(), t.held);
                         } else {
@@ -669,11 +713,13 @@ fn App() -> Element {
                         }
                     }
                     LinkEvent::Message(HostToPage::Answered(a)) => {
-                        if let Some(list) = gates.borrow_mut().get_mut(&SessionId::new(a.session_id.clone())) {
+                        let sid = SessionId::new(a.session_id.clone());
+                        flush_session_chunks(&sid);
+                        if let Some(list) = gates.borrow_mut().get_mut(&sid) {
                             list.retain(|(_, r)| r.tool_call.tool_call_id.0.as_ref() != a.tool_call_id);
                         }
                         tray_gates.write().retain(|g| !(g.session_id.0.as_ref() == a.session_id && g.tool_call_id == a.tool_call_id));
-                        if let Some(log) = logs.borrow().get(&SessionId::new(a.session_id)) {
+                        if let Some(log) = logs.borrow().get(&sid) {
                             log.answered(&a.tool_call_id, &a.option_id);
                         }
                     }
@@ -697,6 +743,11 @@ fn App() -> Element {
                         // A refused change stays said until this page's next change.
                         s.refused = settings.peek().refused.clone();
                         chat::safeshare::set_settings(&s.settings.safe_share);
+                        let mut live_flags = registry.peek().dev_flags.clone();
+                        for (k, v) in &s.settings.prototype {
+                            live_flags.set_prototype(k, *v);
+                        }
+                        chat::features::display_host::DisplayMountHost::reconcile_flags_global(&live_flags);
                         settings.set(s);
                     }
                     LinkEvent::Message(m @ (HostToPage::Sessions(_) | HostToPage::SessionsChanged(_))) => {
@@ -758,6 +809,7 @@ fn App() -> Element {
                                 let mut entry = log.entry;
                                 // Rewound, here or in another window: its rows from that message on go.
                                 if e.branches.len() > entry.peek().branches.len() {
+                                    flush_session_chunks(&e.session_id);
                                     if let Some(b) = e.branches.last() {
                                         log.truncate_from(b.seq);
                                     }
@@ -781,20 +833,85 @@ fn App() -> Element {
                         }
                     }
                     LinkEvent::Message(HostToPage::SessionUpdate(n)) => {
-                        // A finished tool call may have made a file a link can now point at.
+                        // A finished tool call may have made a file a link can now point at,
+                        // and any Completed/Failed tool call cannot still hold an open approval gate.
                         if let chat::wire::acp::v1::SessionUpdate::ToolCallUpdate(u) = &n.update {
                             if u.fields.status == Some(chat::wire::acp::v1::ToolCallStatus::Completed) {
                                 file_links.forget_missing(&n.session_id.0);
                             }
+                            if matches!(
+                                u.fields.status,
+                                Some(
+                                    chat::wire::acp::v1::ToolCallStatus::Completed
+                                        | chat::wire::acp::v1::ToolCallStatus::Failed
+                                )
+                            ) {
+                                let tcid = u.tool_call_id.0.as_ref();
+                                if let Some(list) = gates.borrow_mut().get_mut(&n.session_id) {
+                                    list.retain(|(_, r)| r.tool_call.tool_call_id.0.as_ref() != tcid);
+                                }
+                                tray_gates
+                                    .write()
+                                    .retain(|g| !(g.session_id == n.session_id && g.tool_call_id == tcid));
+                            }
                         }
+                        let seq = seq_of(&n);
+                        let at = Some(chat::wire::at_of(&n).unwrap_or_else(chat::model::now_ms));
+                        let mid = chat::wire::mid_turn_of(&n);
                         let log = logs.borrow().get(&n.session_id).copied();
                         if let Some(log) = log {
-                            if let Some((child_id, title)) = log.apply_seq_mid(&n.update, seq_of(&n), Some(chat::wire::at_of(&n).unwrap_or_else(chat::model::now_ms)), chat::wire::mid_turn_of(&n)) {
-                                adopt(log, child_id, title, false);
+                            let is_newer_seq = seq.is_none_or(|s| log.newest_recorded_seq().is_none_or(|n| s > n));
+                            if chat::stream_batch::StreamBatcher::is_coalescable(&n.update)
+                                && !*log.awaiting_history.peek()
+                                && is_newer_seq
+                            {
+                                stream_batch.borrow_mut().push(n.session_id, n.update, seq, at, mid);
+                                if !flush_scheduled.replace(true) {
+                                    let sb = stream_batch.clone();
+                                    let sched = flush_scheduled.clone();
+                                    let last_ms = last_flush_ms.clone();
+                                    let logs_f = logs.clone();
+                                    let adopt_f = adopt.clone();
+                                    spawn(async move {
+                                        const FRAME_MIN_MS: f64 = 33.0;
+                                        let elapsed = js_sys::Date::now() - last_ms.get();
+                                        if elapsed < FRAME_MIN_MS {
+                                            let wait = (FRAME_MIN_MS - elapsed).ceil() as i32;
+                                            if wait > 0 {
+                                                chat::clock::sleep_ms(wait).await;
+                                            }
+                                        }
+                                        chat::clock::next_frame_or_ms(50).await;
+                                        sched.set(false);
+                                        last_ms.set(js_sys::Date::now());
+                                        let drained = sb.borrow_mut().drain_all();
+                                        for c in drained {
+                                            let log = logs_f.borrow().get(&c.session_id).copied();
+                                            if let Some(log) = log {
+                                                if let Some((child_id, title)) = log.apply_coalesced_chunk(
+                                                    &c.update,
+                                                    c.first_seq,
+                                                    c.last_seq,
+                                                    c.first_at,
+                                                    c.last_at,
+                                                    c.mid,
+                                                ) {
+                                                    adopt_f(log, child_id, title, false);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            } else {
+                                flush_session_chunks(&n.session_id);
+                                if let Some((child_id, title)) = log.apply_seq_mid(&n.update, seq, at, mid) {
+                                    adopt(log, child_id, title, false);
+                                }
                             }
                         }
                     }
                     LinkEvent::Message(HostToPage::RequestPermission { id, request }) => {
+                        flush_session_chunks(&request.session_id);
                         let list = &mut *gates.borrow_mut();
                         let list = list.entry(request.session_id.clone()).or_default();
                         if !list.iter().any(|(i, _)| *i == id) {
@@ -823,6 +940,7 @@ fn App() -> Element {
                         }
                     }
                     LinkEvent::Message(HostToPage::AutoAnswered(a)) => {
+                        flush_session_chunks(&a.session_id);
                         if let Some(list) = gates.borrow_mut().get_mut(&a.session_id) {
                             list.retain(|(_, r)| r.tool_call.tool_call_id.0.as_ref() != a.tool_call_id);
                         }
@@ -891,6 +1009,7 @@ fn App() -> Element {
                                 }
                             }
                             (Waiting::History(sid, hist), Ok(v)) => {
+                                flush_session_chunks(&sid);
                                 let Ok(page) = serde_json::from_value::<HistoryPage>(v) else { continue };
                                 let Some(log) = logs.borrow().get(&sid).copied() else { continue };
                                 let children = match hist {
@@ -1090,6 +1209,7 @@ fn App() -> Element {
                             (Waiting::Resume(_), Err(e)) => notice.set(Some(format!("Could not start: {}", e.message))),
                             // Rewound: the rows from that message on go, then the message is sent.
                             (Waiting::Rewind(sid, seq, text, blocks), Ok(_)) => {
+                                flush_session_chunks(&sid);
                                 notice.set(None);
                                 if let Some(log) = logs.borrow().get(&sid).copied() {
                                     log.truncate_from(seq);
@@ -1161,7 +1281,7 @@ fn App() -> Element {
         }
     });
 
-    // The window hidden or shown again (turn 77): it shows no chats while hidden.
+    // The window hidden or shown again: it shows no chats while hidden.
     {
         let (out, showing) = (out.clone(), showing.clone());
         use_hook(move || {
@@ -1394,19 +1514,40 @@ fn App() -> Element {
                         out.send(&PageToHost::Project(op));
                     }
                 }
-                // What this window shows now: every pane's chat in its open tab (turn 77).
-                let tab = w.tabs.iter().find(|t| t.id == w.active).or(w.tabs.first());
+                // What this window shows now: every pane's chat in its open visible tab.
+                let tab = chat::components::shown_active(
+                    &w,
+                    chat::safeshare::project_absent_now,
+                )
+                .map(|i| &w.tabs[i]);
                 *showing.panes.borrow_mut() = tab.map(|t| chat::workspace::panes(&t).into_iter().filter_map(|(_, s)| s).collect()).unwrap_or_default();
                 showing.tell(&out, false);
                 // Tabs and layouts are this window's own.
                 let layout = (w.tabs, w.active);
-                if saved_layout.borrow().as_ref() != Some(&layout) {
+                let should_save = match saved_layout.borrow().as_ref() {
+                    None => true,
+                    Some(prev) => {
+                        let prev_snap = chat::features::display_host::LayoutSnapshot {
+                            active: prev.1.clone(),
+                            tabs: prev.0.clone(),
+                        };
+                        let next_snap = chat::features::display_host::LayoutSnapshot {
+                            active: layout.1.clone(),
+                            tabs: layout.0.clone(),
+                        };
+                        chat::features::display_host::DisplayMountHost::should_persist_layout_global(
+                            &prev_snap,
+                            &next_snap,
+                        )
+                    }
+                };
+                if should_save {
                     *saved_layout.borrow_mut() = Some(layout.clone());
                     out.send(&PageToHost::SaveLayout(chat::wire::WindowLayout { window: window_id.clone(), tabs: layout.0, active: layout.1 }));
                 }
             }
             // Placed by the page itself.
-            ChatIntent::OpenIn { .. } | ChatIntent::PaneSplit { .. } | ChatIntent::PaneClose { .. } | ChatIntent::PaneWidget { .. }
+            ChatIntent::OpenIn { .. } | ChatIntent::OpenRolled { .. } | ChatIntent::PaneSplit { .. } | ChatIntent::PaneClose { .. } | ChatIntent::PaneWidget { .. }
             | ChatIntent::ChangePane { .. } | ChatIntent::OpenBox(_) | ChatIntent::ClearView { .. } | ChatIntent::ShowAnother { .. } | ChatIntent::MovePane { .. } | ChatIntent::LockPane { .. } | ChatIntent::Act(_) | ChatIntent::FolderPicked { .. } | ChatIntent::OpenBeside { .. } | ChatIntent::OpenGitView { .. } | ChatIntent::OpenCopy { .. } | ChatIntent::NewChatIn { .. } | ChatIntent::ViewFolder { .. } | ChatIntent::RevealFolder { .. } | ChatIntent::FolderSettings { .. } | ChatIntent::ChooseFolder { .. } | ChatIntent::OpenInCode { .. } | ChatIntent::PictureInCode { .. } | ChatIntent::AddFolder { .. } | ChatIntent::RemoveFolder { .. }
             | ChatIntent::OpenSettings { .. } | ChatIntent::EditProject(_) | ChatIntent::ShowSubagent { .. } | ChatIntent::OpenBranch { .. }
             | ChatIntent::DeleteProject { confirmed: false, .. } | ChatIntent::OpenServices { .. } => {}
@@ -1567,11 +1708,11 @@ fn App() -> Element {
                             l.dictation_base
                                 .peek()
                                 .as_ref()
-                                .map(|(o, p, _)| (o.clone(), *p))
+                                .map(|(anc, _)| anc.clone())
                                 .unwrap_or_else(|| {
                                     let t = l.draft.peek().text.clone();
                                     let len = t.len();
-                                    (t, len)
+                                    chat::dictation_queue::DictationAnchor::caret(t, len)
                                 })
                         });
                         let st = dictation_queues.borrow_mut().start_job(
@@ -1581,13 +1722,13 @@ fn App() -> Element {
                             base.clone(),
                         );
                         if let Some(log) = log_of(sid) {
-                            if let Some((revert, pos)) = st.revert_draft_to {
-                                log.edit_draft(|d| d.text = revert);
-                                log.set_dictation_caret(pos, true);
+                            if let Some(revert_anc) = st.revert_draft_to {
+                                log.edit_draft(|d| d.text = revert_anc.orig.clone());
+                                log.set_dictation_selection(revert_anc.start, revert_anc.end, true);
                             }
                             let mut b = log.dictation_base;
                             if dictation_queues.borrow().pending_for(sid) == 0 {
-                                b.set(base.map(|(o, p)| (o, p, g)));
+                                b.set(base.map(|anc| (anc, g)));
                             } else {
                                 b.set(None);
                             }
@@ -1805,7 +1946,7 @@ fn App() -> Element {
                             out.send(&PageToHost::DictationStop { id: g, discard: true });
                         } else {
                             // Zero-hot-mic: tracks stop synchronously FIRST; give AudioWorklet
-                            // ~25 ms to flush the final partial < 512 sample tail before sending
+                            // ~25 ms to flush the final partial < 1024 sample tail before sending
                             // DictationStop (cancelled synchronously if a back-to-back Start arrives).
                             let tok = flush_seq.get().wrapping_add(1);
                             flush_seq.set(tok);
@@ -2066,37 +2207,49 @@ fn apply_dictation_drain(
     drained: Vec<chat::dictation_queue::DrainEvent>,
     pending: usize,
 ) {
-    let mut committed_caret: Option<(usize, bool)> = None;
+    let mut committed_caret: Option<(usize, usize, bool)> = None;
     for ev in drained {
         match ev {
-            chat::dictation_queue::DrainEvent::Commit { text, base, interim_applied, .. } => {
+            chat::dictation_queue::DrainEvent::Commit { id, text, base, interim_applied } => {
                 let mut res_caret = None;
                 log.edit_draft(|dr| {
                     let res = chat::dictation_queue::splice_or_append_with_caret(
                         &dr.text,
                         &text,
-                        base.as_ref().map(|(o, p)| (o.as_str(), *p)),
+                        base.as_ref(),
                         interim_applied,
                     );
                     dr.text = res.text;
-                    res_caret = Some((res.caret_byte, res.spliced_at_anchor));
+                    res_caret = Some((res.caret_byte, res.selection_end, res.spliced_at_anchor));
                 });
                 if let Some(c) = res_caret {
                     committed_caret = Some(c);
                 }
                 let mut b = log.dictation_base;
-                b.set(None);
+                if b.peek().as_ref().is_some_and(|(_, g)| *g == id) {
+                    b.set(None);
+                }
                 let mut e = log.dictation_error;
                 e.set(None);
             }
-            chat::dictation_queue::DrainEvent::Failed { error, .. } => {
+            chat::dictation_queue::DrainEvent::Failed { id, error, base, interim_applied } => {
+                if interim_applied {
+                    if let Some(anc) = base {
+                        log.edit_draft(|dr| dr.text = anc.orig.clone());
+                        committed_caret = Some((anc.start, anc.end, true));
+                    }
+                }
+                let mut b = log.dictation_base;
+                if b.peek().as_ref().is_some_and(|(_, g)| *g == id) {
+                    b.set(None);
+                }
                 let mut e = log.dictation_error;
                 e.set(Some(error));
             }
         }
     }
-    if let Some((byte_offset, spliced_at_anchor)) = committed_caret {
-        log.set_dictation_caret(byte_offset, spliced_at_anchor);
+    if let Some((start_byte, end_byte, spliced_at_anchor)) = committed_caret {
+        log.set_dictation_selection(start_byte, end_byte, spliced_at_anchor);
     }
     let mut p = log.dictation_pending;
     p.set(pending);

@@ -38,10 +38,10 @@ pub(crate) fn focus_dialog_on_mount(e: MountedEvent) {
     }
 }
 
-/// A menu kept inside the window (turn 110): opened near the bottom edge it moves up as far as it needs (never
+/// A menu kept inside the window: opened near the bottom edge it moves up as far as it needs (never
 /// above the window's top), and one taller than the window scrolls; the same at the left and right edges.
 /// One taller than the window opened in the upper half stays where it opened (under the button that opened
-/// it, turn 118) and scrolls in the room below; opened in the lower half it moves to the top and scrolls.
+/// it) and scrolls in the room below; opened in the lower half it moves to the top and scrolls.
 /// One running past the top moves down. It sets only `transform`, `max-height` and `overflow-y` on the box's
 /// own style (a menu placed at the pointer keeps its `left`/`top`), and clears them first, so it can be run
 /// again when the menu's contents change. Every menu's box is a [`MenuBox`], which runs it.
@@ -124,7 +124,7 @@ impl MenuWatch {
 
 type Watch = Rc<RefCell<Option<MenuWatch>>>;
 
-/// The box every menu in the Editor is drawn in (turn 118): the ⋯ and right-click menus (ActionMenu), the
+/// The box every menu in the Editor is drawn in: the ⋯ and right-click menus (ActionMenu), the
 /// tab bar's + and » menus, a tab's and the rail's right-click menus, the branch menu, a machine row's note
 /// and the player's speed menu. It is kept inside the window ([`fit_in_window`]) when it mounts, whenever
 /// its contents change while it is open (the + menu's projects can arrive after it opens), and when the
@@ -203,21 +203,25 @@ pub struct MenuItem {
 pub enum MenuAction {
     Intent(ChatIntent),
     Rename,
-    /// Put this text on the clipboard (turn 48: Copy, Copy link).
+    /// Put this text on the clipboard (Copy, Copy link).
     Copy(String),
     /// Open this address in a new browser tab (a web link's Open).
     OpenUrl(String),
-    /// A group's heading (turn 42): `label` is its title, `key` its note; not an item.
+    /// A group's heading: `label` is its title, `key` its note; not an item.
     Heading,
     /// Shown dimmed with why it can't be chosen now (Fork mid-turn, an agent that can't
     /// fork); a click does nothing.
     Off(String),
-    /// A part of the pane's header that did not fit and is in the menu instead (item 75): it does what the part
+    /// A part of the pane's header that did not fit and is in the menu instead: it does what the part
     /// does there. `label` is the part's name (Mail, Branch, Folder, Archived, read-only).
     Header(HeaderEntry),
+    /// Open the Roll dialog for this session (`roll-agent-preview` ON only).
+    Roll(SessionId),
+    /// Open the Convert-to-Agent modal for an unregistered session (`roll-agent-preview` ON only).
+    ConvertToAgent(SessionId),
 }
 
-/// A header part in the menu (item 75): what it shows beside its name, and what choosing it does.
+/// A header part in the menu: what it shows beside its name, and what choosing it does.
 #[derive(Clone, PartialEq, Debug)]
 pub struct HeaderEntry {
     /// The mailbox's name, the branch, the folder (as the header draws them; Safe-Share masks the folder).
@@ -244,7 +248,7 @@ pub enum HeaderAct {
     Folder,
 }
 
-/// The pane menu's "Header · didn't fit" group (item 75), at the top of ⋯ and the right-click menu, only while a
+/// The pane menu's "Header · didn't fit" group, at the top of ⋯ and the right-click menu, only while a
 /// part of the header is out of it. An entry the menu already holds elsewhere is not listed twice (Float and Lock
 /// never come here: they are in the Pane group; Review changes is in the chat's own group when it is offered there).
 pub fn header_group(entries: Vec<MenuItem>, rest: &[MenuItem]) -> Vec<MenuItem> {
@@ -292,7 +296,7 @@ pub fn chat_items(e: &SessionEntry, project: Option<&wire::Project>) -> Vec<Menu
     let sid = e.session_id.clone();
     let mut v = vec![
         MenuItem { label: "Rename", key: "F2", icon: "rename", intent: MenuAction::Rename },
-        // The chat's icon (turn 108): under Rename, archived chats too.
+        // The chat's icon: under Rename, archived chats too.
         MenuItem { label: "Icon…", key: "", icon: "smile", intent: MenuAction::Intent(ChatIntent::PickIcon { session_id: sid.clone(), pane: None }) },
     ];
     if e.archived_at.is_some() {
@@ -331,7 +335,7 @@ pub fn chat_items(e: &SessionEntry, project: Option<&wire::Project>) -> Vec<Menu
     v
 }
 
-/// A pane's menu (turn 42), in headed groups. Pane: Split right, Split down, Move pane…, Lock pane (or
+/// A pane's menu, in headed groups. Pane: Split right, Split down, Move pane…, Lock pane (or
 /// Unlock pane), Close pane. View: Change to every registered kind but `now` (its id; "" for an empty
 /// pane), and, when it shows something, Show another… and Clear view; dimmed while the pane is locked
 /// unless they are its explicit choice (`explicit`: the flag `lock-explicit-change`,
@@ -431,6 +435,7 @@ pub fn Glyph(name: &'static str) -> Element {
                 "fork" => rsx! { circle { cx: "4.5", cy: "3.5", r: "1.5" } circle { cx: "11.5", cy: "3.5", r: "1.5" } circle { cx: "8", cy: "12.5", r: "1.5" } path { d: "M4.5 5v1.2c0 1.6 1.2 2.4 3.5 2.4s3.5-.8 3.5-2.4V5M8 8.6V11" } },
                 // The Browser pane.
                 "server" => rsx! { rect { x: "2.5", y: "2.8", width: "11", height: "4.2", rx: "1" } rect { x: "2.5", y: "9", width: "11", height: "4.2", rx: "1" } path { d: "M5 4.9h.01M5 11.1h.01M8 4.9h3M8 11.1h3" } },
+                "users" => rsx! { circle { cx: "6", cy: "5.5", r: "2.2" } path { d: "M2.5 13c0-2 1.6-3.3 3.5-3.3s3.5 1.3 3.5 3.3" } circle { cx: "11.2", cy: "6.2", r: "1.6" } path { d: "M10.4 9.8c1.6.2 2.9 1.3 3.1 3.2" } },
                 "globe" => rsx! { circle { cx: "8", cy: "8", r: "5.5" } path { d: "M2.5 8h11M8 2.5c1.6 1.6 2.4 3.4 2.4 5.5S9.6 11.9 8 13.5M8 2.5C6.4 4.1 5.6 5.9 5.6 8s.8 3.9 2.4 5.5" } },
                 "back" => rsx! { path { d: "M13 8H3.5M7.5 4 3.5 8l4 4" } },
                 "forward" => rsx! { path { d: "M3 8h9.5M8.5 4l4 4-4 4" } },
@@ -482,11 +487,13 @@ pub fn ActionMenu(
     #[props(default)] pane: Option<String>,
     /// A heading above the items (the folder pill's: the folder and its branch).
     #[props(default)] title: Option<(String, String)>,
-    /// A line under the items (turn 48: where the browser's own menu is).
+    /// A line under the items (where the browser's own menu is).
     #[props(default)] footer: Option<String>,
-    /// A header part chosen from the menu (item 75): the pane does what its button does.
+    /// A header part chosen from the menu: the pane does what its button does.
     #[props(default)] on_header: EventHandler<HeaderAct>,
 ) -> Element {
+    let mut items = items;
+    crate::features::roll::inject_chat_menu_items(&mut items);
     let selectable: Vec<usize> = items.iter().enumerate().filter(|(_, m)| {
         m.intent != MenuAction::Heading && !matches!(m.intent, MenuAction::Off(_)) && !matches!(&m.intent, MenuAction::Header(h) if h.act == HeaderAct::Shows)
     }).map(|(i, _)| i).collect();
@@ -520,6 +527,8 @@ pub fn ActionMenu(
                     }
                 }
                 Some(MenuAction::Header(h)) => on_header.call(h.act),
+                Some(MenuAction::Roll(sid)) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_roll_session(sid.0.to_string()); },
+                Some(MenuAction::ConvertToAgent(sid)) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_convert_session(sid.0.to_string(), false); },
                 Some(MenuAction::Heading) | Some(MenuAction::Off(_)) | None => {}
             }
         }
@@ -714,7 +723,7 @@ pub fn ConfirmStop(entry: SessionEntry, archive: bool, on_intent: EventHandler<C
     let sid = entry.session_id.clone();
     rsx! {
         div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-        div { "data-dialog": "confirm-stop", class: "confirm-stop fixed left-1/2 top-[30%] -translate-x-1/2 z-40 w-[300px] rounded-[10px] border border-line2 bg-panel p-3.5 shadow-[0_16px_40px_rgba(0,0,0,.55)] outline-none",
+        div { "data-dialog": "confirm-stop", "data-display-unscaled": "yes", class: "confirm-stop fixed left-1/2 top-[30%] -translate-x-1/2 z-40 w-[300px] rounded-[10px] border border-line2 bg-panel p-3.5 shadow-[0_16px_40px_rgba(0,0,0,.55)] outline-none",
             tabindex: "0",
             onmounted: focus_on_mount,
             onkeydown: move |e: KeyboardEvent| { e.stop_propagation(); if e.key() == Key::Escape { on_close.call(()) } },
@@ -784,7 +793,7 @@ pub fn ConfirmDeleteProject(project: wire::Project, on_intent: EventHandler<Chat
     let mut stop_services = use_signal(|| false);
     rsx! {
         div { class: "fixed inset-0 z-30 bg-bg/40", onclick: move |_| on_close.call(()) }
-        div { "data-dialog": "delete-project", class: "delete-project fixed left-1/2 top-[30%] -translate-x-1/2 z-40 w-[340px] rounded-[10px] border border-line2 bg-panel p-3.5 shadow-[0_16px_40px_rgba(0,0,0,.55)] outline-none",
+        div { "data-dialog": "delete-project", "data-display-unscaled": "yes", class: "delete-project fixed left-1/2 top-[30%] -translate-x-1/2 z-40 w-[340px] rounded-[10px] border border-line2 bg-panel p-3.5 shadow-[0_16px_40px_rgba(0,0,0,.55)] outline-none",
             tabindex: "0",
             onmounted: focus_on_mount,
             onkeydown: move |e: KeyboardEvent| { e.stop_propagation(); if e.key() == Key::Escape { on_close.call(()) } },
@@ -793,7 +802,7 @@ pub fn ConfirmDeleteProject(project: wire::Project, on_intent: EventHandler<Chat
                 CloseX { on_close: move |_| on_close.call(()) }
             }
             div { class: "delete-project-what mt-1 text-fg-dim text-[12px] leading-snug",
-                "Its tabs close in every window. Chats aren't touched: {folders} and their chats stay in Everything, in Open… and in any other project with them, and so do their folder settings."
+                "Its tabs close in every window. Chats aren't touched: {folders} and their chats stay in Open… and in any other project with them, and so do their folder settings."
             }
             if services > 0 {
                 label { class: "delete-project-services mt-2.5 flex items-center gap-2 text-fg text-[12px] cursor-pointer select-none",

@@ -1,4 +1,4 @@
-//! The composer's attachments (turn 47), as plain functions: image tokens in the text, `@` path
+//! The composer's attachments, as plain functions: image tokens in the text, `@` path
 //! completion, and the ACP blocks a message with attachments is sent as.
 //!
 //! - **Images** live in the tray while their token (`[image1]`, `[image2]`, …) is in the text: × on a
@@ -15,7 +15,7 @@ use agent_client_protocol_schema::v1::{
 };
 use wire::PathEntry;
 
-/// How a file chip goes (turn 48).
+/// How a file chip goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FileWay {
     /// As it came: embedded if small text in the folder, else a link (a file manager's path).

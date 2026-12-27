@@ -35,6 +35,15 @@ impl FolderStore {
         Folders { folders: self.folders.clone(), machine_rules: vec![] }
     }
 
+    /// Folder paths explicitly listed on the Folders list (`listed == Some(true)`).
+    pub fn listed_paths(&self) -> Vec<String> {
+        self.folders
+            .iter()
+            .filter(|f| f.listed == Some(true) && !f.path.is_empty())
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
     fn entry(&mut self, folder: &Folder) -> &mut FolderSettings {
         if let Some(i) = self.folders.iter().position(|f| f.path == folder.path) {
             return &mut self.folders[i];
@@ -53,7 +62,7 @@ impl FolderStore {
     }
 
     /// Add a folder to the Folders list, or take it off (its conversations are untouched).
-    /// Added (turn 41), it comes in clean: what was found in it before now counts as archived in
+    /// Added, it comes in clean: what was found in it before now counts as archived in
     /// Everything's view. Taken off, it forgets when it was added.
     pub fn set_listed(&mut self, folder: &Folder, listed: bool) {
         let f = self.entry(folder);

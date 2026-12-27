@@ -1,4 +1,4 @@
-//! The agents' own records, mirrored into the transcript of record (turn 41), read only.
+//! The agents' own records, mirrored into the transcript of record, read only.
 //!
 //! A chat of an agent with a history slot (Claude Code's session file, Codex's rollout) that
 //! has not run here (brought in with "Add to this project", or listed from the agent's own list)

@@ -156,6 +156,7 @@ pub async fn serve(
     let policy = crate::net_guard::NetPolicy {
         allow_loopback_ports: allowed_local_ports,
         allow_any_user_loopback: false,
+        allow_private_network: false,
         blocked_loopback_ports: Vec::new(),
         max_redirects: 3,
     };

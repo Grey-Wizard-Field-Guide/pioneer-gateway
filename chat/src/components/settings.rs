@@ -28,7 +28,7 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Shift Enter", "new line", "typing in the message box"),
     ("Esc", "close what is open · cancel dictation · take back the latest queued message · twice within a second: stop all", "Stop in the message box"),
     ("Ctrl K", "Open…: chats, folders, conversations and actions", "the Open… field in the top bar"),
-    ("Ctrl N", "new chat", "+ New chat in the top bar"),
+    ("Ctrl N", "new chat", "+ New chat in the sidebar"),
     ("Ctrl ,", "Settings", "the Settings gear in the top bar"),
     ("Ctrl + / Ctrl − / Ctrl 0", "text sizes: larger, smaller, the usual", "Settings › Appearance"),
     ("hold Space", "talk into the box (release to finish; a tap is a space)", "the microphone in the message box"),
@@ -44,7 +44,7 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Alt U", "attach images or files (the paperclip; or paste or drop them on the box)", "the paperclip in the message box"),
     ("Alt S", "shut down this chat (its agent stops; the chat stays)", "the pane's ⋯ › Shut down"),
     ("Alt A", "archive this chat (Undo in the bar)", "the pane's ⋯ › Archive"),
-    ("Alt H", "Safe-Share this window (on only; a click on its badge turns it off)", "the eye in the top bar › Safe-Share this window"),
+    ("Alt H", "Privacy mode for this window (on only; a click on its badge turns it off)", "the eye in the top bar › Privacy mode for this window"),
     ("F2", "rename this chat", "double-click its name, or ⋯ › Rename"),
     ("Ctrl Alt 1…9", "go to workspace tab 1…9", "a click on the tab"),
     ("Alt \\", "split the pane to the right", "the pane's ⋯ › Split right"),
@@ -103,7 +103,9 @@ pub fn shortcuts() -> Vec<(String, String, &'static str)> {
     } else {
         None
     };
-    shortcuts_with_dictation(&names, hk.as_ref())
+    let mut out = shortcuts_with_dictation(&names, hk.as_ref());
+    out.extend(crate::features::display_host::DisplayMountHost::active_help_entries_global());
+    out
 }
 
 /// Pure helper tested for `no key twice` across all valid push-to-talk shortcuts.
@@ -144,10 +146,13 @@ pub struct Hit {
 /// Legacy section-name search aliases so renamed sections remain discoverable by prior keywords.
 fn section_search_aliases(s: Section) -> &'static str {
     match s {
+        Section::Harnesses => "harnesses agents providers adapters claude codex antigravity opencode",
+        Section::Agents => "agents roster roll handoff briefing",
         Section::Folders => "folders and projects",
         Section::Folding => "folding message display",
         Section::SafeShare => "safe-share safe share privacy mode",
         Section::Gateway => "gateway remote access allowed hosts",
+        Section::Prototypes => "prototypes preview experimental feature flags",
         Section::About => "about and releases version license",
         _ => "",
     }
@@ -409,12 +414,27 @@ pub fn index_with(
     state: &SettingsState,
     show_messaging: bool,
 ) -> Vec<Hit> {
+    index_with_flags(agents, listed, state, show_messaging, false)
+}
+
+/// What search covers, including prototype-gated sections only when active.
+pub fn index_with_flags(
+    agents: &[AgentEntry],
+    listed: &[ListedFolder],
+    state: &SettingsState,
+    show_messaging: bool,
+    roll_on: bool,
+) -> Vec<Hit> {
     let mut v = Vec::new();
     let hit = |section, label: String, detail: String, scope, folder: Option<String>| Hit { section, label, detail, scope, folder };
     let vis = visible_agents(agents);
     for a in &vis {
-        v.push(hit(Section::Agents, format!("{} · start mode: {}", a.label, app_start_mode(a, &state.settings)), "the mode new chats start in".into(), "app-wide", None));
-        v.push(hit(Section::Agents, format!("{} · {}", a.label, a.source.clone().unwrap_or_default()), status_words(a).0, "app-wide", None));
+        v.push(hit(Section::Harnesses, format!("{} · start mode: {}", a.label, app_start_mode(a, &state.settings)), "the mode new chats start in".into(), "app-wide", None));
+        v.push(hit(Section::Harnesses, format!("{} · {}", a.label, a.source.clone().unwrap_or_default()), status_words(a).0, "app-wide", None));
+    }
+    if roll_on {
+        v.push(hit(Section::Agents, "Agent Roster & Roll".into(), "registered agents, briefing depth, and handoff defaults".into(), "this host", None));
+        v.push(hit(Section::Agents, "Open Agent Roster pane".into(), "open registered agents beside your chats".into(), "this host", None));
     }
     for f in listed {
         v.push(hit(Section::Folders, format!("{} · default mode for new chats", f.name), short_path(&f.path), "this folder", Some(f.path.clone())));
@@ -457,10 +477,19 @@ pub fn index_with(
     }
     for a in &vis {
         if a.learns_options {
-            v.push(hit(Section::Agents, format!("{} · model and effort for new chats", a.label), "agent default unless set".into(), "app-wide", None));
+            v.push(hit(Section::Harnesses, format!("{} · model and effort", a.label), "harness default unless set".into(), "app-wide", None));
         }
-        v.push(hit(Section::Agents, format!("{} · enabled", a.label), "show or hide in New chat".into(), "app-wide", None));
-        v.push(hit(Section::Agents, format!("{} · details and capabilities", a.label), "adapter, protocol, capabilities, and folder".into(), "app-wide", None));
+        v.push(hit(Section::Harnesses, format!("{} · enabled", a.label), "show or hide in New chat".into(), "app-wide", None));
+        v.push(hit(Section::Harnesses, format!("{} · details and capabilities", a.label), "adapter, protocol, capabilities, and folder".into(), "app-wide", None));
+    }
+    if crate::agents::on(wire::devflags::AGENT_BUILD_GOVERNANCE) {
+        v.push(hit(
+            Section::Harnesses,
+            "Agent resource limits".into(),
+            "Quiet, Balanced, and Fast presets, memory caps, and Rust build queue".into(),
+            "this host",
+            None,
+        ));
     }
     v.push(hit(Section::Memory, "Memory".into(), "saves conversations so agents can search past work".into(), "this host", None));
     if show_messaging {
@@ -469,6 +498,16 @@ pub fn index_with(
     v.push(hit(Section::Gateway, "Allowed addresses".into(), "host:port addresses that can open Pioneer".into(), "this host", None));
     for h in &state.about.gateway.saved {
         v.push(hit(Section::Gateway, format!("Allowed address · {h}"), "remote access".into(), "this host", None));
+    }
+    v.push(hit(
+        Section::Prototypes,
+        "Prototypes".into(),
+        "opt-in prototype features built in the open (off by default)".into(),
+        "this host",
+        None,
+    ));
+    for p in wire::devflags::prototype_catalog() {
+        v.push(hit(Section::Prototypes, p.label, p.summary, "this host", None));
     }
     v.push(hit(Section::About, "Pioneer Engine".into(), state.about.release.as_ref().map(|r| r.tag.clone()).unwrap_or_else(|| "version and license".into()), "this host", None));
     v.push(hit(Section::About, "Commit".into(), state.about.release.as_ref().and_then(|r| r.commit.clone()).unwrap_or_default(), "this host", None));
@@ -499,7 +538,7 @@ fn status_words(a: &AgentEntry) -> (String, &'static str) {
 /// The pane's section and folder, from its record.
 fn where_of(p: &WidgetProps) -> (Section, String, Option<String>) {
     let w = p.widget.clone();
-    let section = w.as_ref().and_then(|w| w.open.first()).and_then(|s| Section::from_id(s)).unwrap_or(Section::Agents);
+    let section = w.as_ref().and_then(|w| w.open.first()).and_then(|s| Section::from_id(s)).unwrap_or(Section::Harnesses);
     let sub = w.as_ref().and_then(|w| w.open.get(1)).cloned();
     (section, w.map(|w| w.folder).unwrap_or_default(), sub)
 }
@@ -531,13 +570,15 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
     let show_messaging = mail_ctx
         .map(|mc| messaging_configured(&mc.state.read()))
         .unwrap_or(false);
+    let roll_on = octx.registry.read().dev_flags.on(wire::devflags::ROLL_AGENT_PREVIEW);
     let on_intent = ctx.on_intent;
     let mut query = use_signal(String::new);
     let (raw_section, folder, sub) = where_of(&props);
-    // Legacy `Approvals` redirects to `Permissions`; hidden `Messaging` falls back to `Agents`.
+    // Legacy `Approvals` redirects to `Permissions`; hidden `Messaging` or disabled `Agents` falls back to `Harnesses`.
     let section = match raw_section {
         Section::Approvals => Section::Permissions,
-        Section::Messaging if !show_messaging => Section::Agents,
+        Section::Messaging if !show_messaging => Section::Harnesses,
+        Section::Agents if !roll_on => Section::Harnesses,
         other => other,
     };
     let pane = props.pane.clone();
@@ -548,7 +589,7 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
     let projects = ctx.ws.read().projects.clone();
     // Privacy mode: a private project and its folders are absent from Settings in a window that is on.
     let listed: Vec<ListedFolder> = listed_folders(&ctx.sessions.read(), &folders, &projects).into_iter().filter(|f| !crate::safeshare::absent(None, &[&f.path])).collect();
-    let idx = index_with(&agents, &listed, &state, show_messaging);
+    let idx = index_with_flags(&agents, &listed, &state, show_messaging, roll_on);
     let q = query();
     let hits: Vec<Hit> = search(&idx, &q).into_iter().cloned().collect();
     let go = {
@@ -563,7 +604,7 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
     };
     let count = |s: Section| -> Option<usize> {
         match s {
-            Section::Agents => Some(vis_agents.len()),
+            Section::Harnesses => Some(vis_agents.len()),
             Section::Folders => Some(listed.len()),
             Section::Keyboard => Some(shortcuts().len()),
             _ => None,
@@ -580,8 +621,11 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
         listed.first().map(|f| f.path.clone()).unwrap_or_default()
     };
     let split_main_scroll = layout_on && section == Section::Folders && q.is_empty();
-    let primary_sections = [
-        Section::Agents,
+    let mut primary_sections = vec![Section::Harnesses];
+    if roll_on {
+        primary_sections.push(Section::Agents);
+    }
+    primary_sections.extend([
         Section::Folders,
         Section::Permissions,
         Section::Appearance,
@@ -591,18 +635,19 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
         Section::Dictation,
         Section::Notifications,
         Section::Keyboard,
-    ];
+    ]);
     let mut advanced_sections: Vec<Section> = vec![Section::Memory];
     if show_messaging {
         advanced_sections.push(Section::Messaging);
     }
     advanced_sections.push(Section::Gateway);
+    advanced_sections.push(Section::Prototypes);
     rsx! {
         div { class: "settings-view flex-1 min-w-0 min-h-0 w-full overflow-hidden flex flex-col @[560px]:flex-row",
             "data-section": "{section.id()}",
             "data-folder": "{folder}",
             // The sections, under one search.
-            nav { class: "settings-nav shrink-0 @[560px]:w-[180px] @[960px]:w-[200px] flex flex-row flex-wrap @[560px]:flex-col @[560px]:flex-nowrap gap-1 @[560px]:gap-0.5 p-3 border-b @[560px]:border-b-0 @[560px]:border-r border-line @[560px]:overflow-y-auto",
+            nav { class: "settings-nav shrink-0 @[560px]:w-[200px] flex flex-row flex-wrap @[560px]:flex-col @[560px]:flex-nowrap gap-1 @[560px]:gap-0.5 p-3 border-b @[560px]:border-b-0 @[560px]:border-r border-line @[560px]:overflow-y-auto",
                 div { class: "relative shrink-0 mb-1 @[560px]:mb-2 w-full",
                     span { class: "absolute left-2.5 top-1/2 -translate-y-1/2 text-faint flex", Glyph { name: "search" } }
                     input { class: "settings-search w-full h-8 pl-8 pr-2 rounded-[8px] border border-line2 bg-bg text-fg text-[12.5px] outline-none focus:border-blue/70 placeholder:text-faint",
@@ -735,7 +780,8 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
                     SearchResults { hits: hits.clone(), query: q.clone(), on_pick: move |h: Hit| { query.set(String::new()); go_hit(h.section, h.folder.clone(), None) } }
                 } else {
                     match section {
-                        Section::Agents => rsx! { AgentsSection { agents: agents.clone() } },
+                        Section::Harnesses => rsx! { HarnessesSection { agents: agents.clone() } },
+                        Section::Agents => rsx! { RosterAgentsSection {} },
                         Section::Folders => rsx! { FoldersSection { pane: pane.clone(), folder: folder.clone(), projects_page: sub.as_deref() == Some("projects"), agents: agents.clone(), listed: listed.clone() } },
                         Section::Approvals | Section::Permissions => {
                             rsx! { PermissionsSection { agents: agents.clone(), folder: folder.clone(), listed: listed.clone() } }
@@ -750,6 +796,7 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
                         Section::Memory => rsx! { MemorySection {} },
                         Section::Messaging => rsx! { MessagingSection {} },
                         Section::Gateway => rsx! { GatewaySection {} },
+                        Section::Prototypes => rsx! { PrototypesSection {} },
                         Section::About => rsx! { AboutSection {} },
                     }
                 }
@@ -805,9 +852,9 @@ fn SearchResults(hits: Vec<Hit>, query: String, on_pick: EventHandler<Hit>) -> E
 fn SectionHead(title: String, #[props(default)] note: String) -> Element {
     rsx! {
         div { class: "flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-1 pb-1.5 min-w-0",
-            span { class: "text-faint text-[11px] font-semibold tracking-[.12em]", "{title}" }
+            span { class: "text-faint text-[11px] font-semibold tracking-[.12em] shrink-0", "{title}" }
             if !note.is_empty() {
-                span { class: "ml-auto text-faint text-[11px] min-w-0 break-words", "{note}" }
+                span { class: "ml-auto text-faint text-[11px] min-w-0 flex-1 text-right break-words", "{note}" }
             }
         }
     }
@@ -832,7 +879,7 @@ fn Line(label: String, #[props(default)] marked: bool, #[props(default)] note: S
             }
             div { class: "flex items-center gap-2 flex-wrap min-w-0 max-w-full", {children} }
             if !note.is_empty() {
-                span { class: "settings-note w-full @[680px]:w-auto @[680px]:ml-auto text-faint text-[11.5px] @[680px]:text-right min-w-0 break-words", "{note}" }
+                span { class: "settings-note w-full @[680px]:w-auto @[680px]:ml-auto @[680px]:flex-1 text-faint text-[11.5px] @[680px]:text-right min-w-0 break-words", "{note}" }
             }
         }
     }
@@ -878,23 +925,22 @@ fn change(prefs: PrefsCtx, on_intent: EventHandler<ChatIntent>, f: impl FnOnce(&
     on_intent.call(ChatIntent::SetSettings(s));
 }
 
-// ---- Agents ----
+// ---- Harnesses ----
 
 #[component]
-fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
+fn HarnessesSection(agents: Vec<AgentEntry>) -> Element {
     let prefs = use_context::<PrefsCtx>();
     let on_intent = use_context::<PaneCtx>().on_intent;
     let settings = prefs.state.read().settings.clone();
     let vis = visible_agents(&agents);
-    let outside: Vec<AgentEntry> = vis.iter().filter(|a| a.learns_options).cloned().collect();
-    // The agent whose Details drawer is open.
+    // The harness whose Details drawer is open.
     let mut can_open = use_signal(|| None::<String>);
     let show_protocol_badge = crate::agents::on(wire::devflags::SETTINGS_AGENTS_PROTOCOL_BADGE);
     let perms_ctx = try_consume_context::<crate::perms::PermsCtx>();
     rsx! {
-        div { class: "settings-agents min-w-0",
+        div { class: "settings-harnesses settings-agents min-w-0",
             div { class: "flex flex-wrap items-center gap-2 mb-4 min-w-0",
-                h2 { class: "text-fg-strong font-semibold text-[16px]", "Agents" }
+                h2 { class: "text-fg-strong font-semibold text-[16px]", "Harnesses" }
                 span { class: "ml-auto shrink-0", super::agent_guidance::CheckAgentsButton { on_intent } }
             }
             Card {
@@ -904,7 +950,7 @@ fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
                         let shared = a.sign_in.is_some();
                         let in_pioneers = a.folder.as_ref().is_some_and(|f| f.pioneer && f.signed_in.is_some());
                         let d = settings.agent(&a.id.0);
-                        let (id1, id2, id3) = (a.id.0.clone(), a.id.0.clone(), a.id.0.clone());
+                        let (id1, id2, id3, id4) = (a.id.0.clone(), a.id.0.clone(), a.id.0.clone(), a.id.0.clone());
                         let current = d.start_mode.clone().unwrap_or_default();
                         let own = app_start_mode(a, &AppSettings::default());
                         let own_id = a.modes.first().map(|m| m.id.as_str()).unwrap_or("");
@@ -914,42 +960,56 @@ fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
                         let overridden = !a.modes.is_empty() && sb_active && wire::perms::is_bypass_mode(effective_mode);
                         let status_cls = if d.on { tone } else { "text-faint" };
                         let status_text = if d.on { status.clone() } else { "Disabled".to_owned() };
+                        let opt_rows: Vec<(&str, &str, Vec<wire::ModeInfo>, Option<String>)> = if a.learns_options {
+                            vec![
+                                ("model", "Model", a.models.clone(), d.model.clone()),
+                                ("effort", "Effort", a.efforts.clone(), d.effort.clone()),
+                            ]
+                        } else {
+                            vec![]
+                        };
                         rsx! {
-                            div { key: "{a.id.0}", class: "agent-row flex flex-col gap-2 px-4 py-3 border-b border-raised last:border-b-0 text-[12.5px] min-w-0",
+                            div { key: "{a.id.0}", class: "agent-row flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3.5 py-2 border-b border-raised last:border-b-0 text-[12.5px] min-w-0",
                                 "data-agent": "{a.id.0}", "data-on": if d.on { "yes" } else { "no" },
-                                // Line 1: icon + name + status + login tag + Enabled toggle
-                                div { class: "flex flex-wrap items-center gap-x-2.5 gap-y-1.5 min-w-0",
-                                    AgentIcon { kind: a.kind, size: 18 }
-                                    span { class: if d.on { "shrink-0 text-fg-strong font-semibold text-[13.5px]" } else { "shrink-0 text-muted font-semibold text-[13.5px] line-through decoration-faint" }, "{a.label}" }
-                                    span { class: "agent-status inline-flex items-center gap-1.5 min-w-0 text-[12px] {status_cls}",
+                                button {
+                                    class: if is_open {
+                                        "agent-can-toggle shrink-0 h-6 w-6 grid place-items-center rounded-[6px] border border-blue/60 bg-raised text-fg-strong text-[11px] cursor-pointer"
+                                    } else {
+                                        "agent-can-toggle shrink-0 h-6 w-6 grid place-items-center rounded-[6px] border border-transparent text-muted text-[11px] cursor-pointer hover:bg-raised hover:text-fg"
+                                    },
+                                    "data-agent": "{a.id.0}",
+                                    "aria-expanded": if is_open { "true" } else { "false" },
+                                    title: "Adapter version, protocol, capabilities, and folder settings",
+                                    onclick: move |_| can_open.set(if can_open() == Some(id3.clone()) { None } else { Some(id3.clone()) }),
+                                    span { class: if is_open { "inline-block rotate-90 transition-transform" } else { "inline-block transition-transform" }, "▸" }
+                                }
+                                AgentIcon { kind: a.kind, size: 16 }
+                                div { class: "flex flex-col min-w-0 flex-1 leading-tight",
+                                    span {
+                                        class: if d.on { "text-fg-strong font-semibold text-[13px] truncate cursor-pointer" } else { "text-muted font-semibold text-[13px] line-through decoration-faint truncate cursor-pointer" },
+                                        onclick: move |_| can_open.set(if can_open() == Some(id4.clone()) { None } else { Some(id4.clone()) }),
+                                        "{a.label}"
+                                    }
+                                    span { class: "agent-status inline-flex items-center gap-1.5 min-w-0 text-[11.5px] {status_cls}",
                                         span { class: "size-[7px] shrink-0 rounded-full bg-current" }
-                                        span { class: "min-w-0 break-words", title: "{status}", "{status_text}" }
-                                    }
-                                    if shared && in_pioneers {
-                                        span { class: "shared-mark px-2 py-0.5 rounded-[5px] border border-line2 bg-bg text-fg-dim text-[11px] whitespace-nowrap", "data-where": "pioneer",
-                                            title: "Sign-in and settings are kept in Pioneer's isolated folder for this agent",
-                                            "Pioneer-only login"
-                                        }
-                                    } else if shared {
-                                        span { class: "shared-mark px-2 py-0.5 rounded-[5px] border border-line2 bg-bg text-faint text-[11px] whitespace-nowrap", "data-where": "shared",
-                                            title: "Uses this agent's own login on your computer",
-                                            "Uses system login"
-                                        }
-                                    }
-                                    div { class: "ml-auto shrink-0 inline-flex items-center gap-2",
-                                        span { class: "text-faint text-[12px]", "Enabled" }
-                                        Toggle { name: format!("agent-on-{}", a.id.0), on: d.on,
-                                            on_change: move |v: bool| { let id = id2.clone(); change(prefs, on_intent, move |s| { s.agents.entry(id).or_default().on = v; }) } }
+                                        span { class: "min-w-0 whitespace-nowrap truncate", title: "{status}", "{status_text}" }
                                     }
                                 }
-                                // Line 2: Start mode + Details button
-                                div { class: "flex flex-wrap items-center gap-x-2 gap-y-1.5 pl-[26px] min-w-0",
-                                    span { class: "text-faint text-[12px] shrink-0", "Start mode" }
-                                    if a.modes.is_empty() {
-                                        span { class: "text-faint text-[12px] min-w-0 truncate", title: "Modes appear after this agent runs once", "Default ({own})" }
-                                    } else {
-                                        select { class: "agent-start-mode flex-1 min-w-[96px] max-w-[172px] h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
-                                            "data-agent": "{a.id.0}", title: "Default permission mode for new chats",
+                                if shared && in_pioneers {
+                                    span { class: "shared-mark inline-flex px-2 py-0.5 rounded-[5px] border border-line2 bg-bg text-fg-dim text-[11px] whitespace-nowrap shrink-0", "data-where": "pioneer",
+                                        title: "Sign-in and settings are kept in Pioneer's isolated folder for this harness",
+                                        "Pioneer-only login"
+                                    }
+                                } else if shared {
+                                    span { class: "shared-mark inline-flex px-2 py-0.5 rounded-[5px] border border-line2 bg-bg text-faint text-[11px] whitespace-nowrap shrink-0", "data-where": "shared",
+                                        title: "Uses this harness's own login on your computer",
+                                        "Uses system login"
+                                    }
+                                }
+                                div { class: "ml-auto shrink-0 inline-flex items-center gap-2",
+                                    if !a.modes.is_empty() {
+                                        select { class: "agent-start-mode h-7 max-w-[148px] px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                            "data-agent": "{a.id.0}", title: "Default start mode for new chats",
                                             onchange: move |e| {
                                                 let v = e.value();
                                                 let id = id1.clone();
@@ -970,13 +1030,8 @@ fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
                                             }
                                         }
                                     }
-                                    button { class: if is_open { "agent-can-toggle ml-auto shrink-0 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] border border-blue/60 bg-raised text-fg-strong text-[12px] cursor-pointer" } else { "agent-can-toggle ml-auto shrink-0 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] border border-line2 bg-card text-fg-dim text-[12px] cursor-pointer hover:border-blue hover:text-fg" },
-                                        "data-agent": "{a.id.0}", "aria-expanded": if is_open { "true" } else { "false" },
-                                        title: "Adapter version, protocol, capabilities, and folder settings",
-                                        onclick: move |_| can_open.set(if can_open() == Some(id3.clone()) { None } else { Some(id3.clone()) }),
-                                        span { class: if is_open { "inline-block rotate-90 transition-transform" } else { "inline-block transition-transform" }, "▸" }
-                                        "Details"
-                                    }
+                                    Toggle { name: format!("agent-on-{}", a.id.0), on: d.on,
+                                        on_change: move |v: bool| { let id = id2.clone(); change(prefs, on_intent, move |s| { s.agents.entry(id).or_default().on = v; }) } }
                                 }
                             }
                             super::agent_guidance::AgentGuideRow { agent: a.clone() }
@@ -1011,8 +1066,47 @@ fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
                                                 }
                                             }
                                             if let Some(u) = a.version_unread {
-                                                span { class: "agent-version-unread text-yellow/90 text-[11px]", "data-exit": "{u.exit.map(|c| c.to_string()).unwrap_or_default()}",
+                                                span { class: "agent-version-unread text-yellow/90 text-[11px] min-w-0 break-words", "data-exit": "{u.exit.map(|c| c.to_string()).unwrap_or_default()}",
                                                     "{u.words()}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if a.modes.is_empty() {
+                                        div { class: "grid grid-cols-1 @[420px]:grid-cols-[96px_minmax(0,1fr)] gap-x-3 gap-y-1 pt-2 border-t border-raised min-w-0",
+                                            span { class: "text-faint text-[11.5px]", "Start mode" }
+                                            span { class: "text-faint text-[12px] min-w-0 flex-1 break-words", "Default ({own}) — modes appear after this harness runs once." }
+                                        }
+                                    }
+                                    if !opt_rows.is_empty() {
+                                        div { class: "agent-defaults grid grid-cols-1 @[420px]:grid-cols-[96px_minmax(0,1fr)] gap-x-3 gap-y-2 pt-2 border-t border-raised min-w-0", "data-agent": "{a.id.0}",
+                                            span { class: "text-faint text-[11.5px] pt-1", "Model / Effort" }
+                                            div { class: "grid grid-cols-1 @[460px]:grid-cols-2 gap-x-3 gap-y-2 min-w-0",
+                                                for (key, label, choices, cur) in opt_rows {
+                                                    {
+                                                        let id = a.id.0.clone();
+                                                        let cur = cur.unwrap_or_default();
+                                                        rsx! {
+                                                            div { key: "{key}", class: "flex items-center gap-2 min-w-0",
+                                                                span { class: "w-[44px] shrink-0 text-faint text-[12px]", "{label}" }
+                                                                if choices.is_empty() {
+                                                                    span { class: "text-faint text-[12px] min-w-0 flex-1 break-words", "Harness default" }
+                                                                } else {
+                                                                    select { class: "agent-{key} flex-1 min-w-0 w-full h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                                                        onchange: move |e| {
+                                                                            let v = Some(e.value()).filter(|v| !v.is_empty());
+                                                                            let id = id.clone();
+                                                                            change(prefs, on_intent, move |s| { let x = s.agents.entry(id).or_default(); if key == "model" { x.model = v } else { x.effort = v } })
+                                                                        },
+                                                                        option { value: "", selected: cur.is_empty(), "Harness default" }
+                                                                        for m in choices.iter() {
+                                                                            option { value: "{m.id}", selected: m.id == cur, "{m.name}" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1030,7 +1124,7 @@ fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
                                         }
                                     }
                                     if let Some(l) = a.guide.as_ref().and_then(|g| g.licence.clone()) {
-                                        div { class: "agent-details-terms pt-2 border-t border-raised text-faint text-[11.5px] leading-relaxed break-words",
+                                        div { class: "agent-details-terms pt-2 border-t border-raised text-faint text-[11.5px] leading-relaxed min-w-0 break-words",
                                             "Terms: "
                                             a {
                                                 class: "guide-link text-blue underline decoration-blue/40 underline-offset-2 hover:decoration-blue break-all",
@@ -1051,55 +1145,431 @@ fn AgentsSection(agents: Vec<AgentEntry>) -> Element {
                     }
                 }
             }
-            if !outside.is_empty() {
-                SectionHead { title: "NEW CHAT DEFAULTS".to_owned(), note: "Override per chat anytime.".to_owned() }
-                Card {
-                    for a in outside.iter() {
+            HostSccacheNotice {}
+            if crate::agents::on(wire::devflags::AGENT_BUILD_GOVERNANCE) {
+                AgentResourceLimitsCard {}
+            }
+        }
+    }
+}
+
+/// Always-ON conditional notice in Settings › Harnesses whenever a local `sccache` TCP server
+/// answers on `127.0.0.1:4226` (shown regardless of whether `agent-build-governance` is enabled).
+#[component]
+fn HostSccacheNotice() -> Element {
+    let prefs = use_context::<PrefsCtx>();
+    let detected = prefs.state.read().about.governance.host_sccache_detected;
+    if !detected {
+        return rsx! {};
+    }
+    rsx! {
+        div {
+            class: "governance-sccache-notice mt-4 px-3.5 py-2.5 rounded-[9px] border border-yellow/40 bg-yellow/10 text-yellow text-[12.5px] leading-snug",
+            "An sccache server is running on this computer. Sandboxed agents can reach it."
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_build_queue_json(method: &str, url: &str, json_body: Option<&str>) -> Option<String> {
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    let window = web_sys::window()?;
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    let headers = web_sys::Headers::new().ok()?;
+    let _ = headers.set("Accept", "application/json");
+    if let Some(body) = json_body {
+        let _ = headers.set("Content-Type", "application/json");
+        init.set_body(&JsValue::from_str(body));
+    }
+    init.set_headers(&headers);
+    let req = web_sys::Request::new_with_str_and_init(url, &init).ok()?;
+    let resp_val = JsFuture::from(window.fetch_with_request(&req)).await.ok()?;
+    let resp: web_sys::Response = resp_val.dyn_into().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let text_promise = resp.text().ok()?;
+    JsFuture::from(text_promise).await.ok()?.as_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn fetch_build_queue_json(_method: &str, _url: &str, _json_body: Option<&str>) -> Option<String> {
+    None
+}
+
+#[component]
+fn AgentResourceLimitsCard() -> Element {
+    let prefs = use_context::<PrefsCtx>();
+    let on_intent = use_context::<PaneCtx>().on_intent;
+    let state = prefs.state.read().clone();
+    let gov_cfg = state.settings.governance.clone();
+    let gov_about = state.about.governance.clone();
+    let rust_detected = gov_about.rust_detected;
+    let mut queue_snap = use_signal(|| Option::<wire::BuildQueueSnapshot>::None);
+    let mut releasing = use_signal(|| false);
+
+    use_effect(move || {
+        let is_rust = prefs.state.read().about.governance.rust_detected;
+        if !is_rust {
+            return;
+        }
+        spawn(async move {
+            loop {
+                if let Some(text) = fetch_build_queue_json("POST", "/api/build-queue/status", None).await {
+                    if let Ok(snap) = serde_json::from_str::<wire::BuildQueueSnapshot>(&text) {
+                        queue_snap.set(Some(snap));
+                    }
+                }
+                crate::clock::sleep_ms(2000).await;
+            }
+        });
+    });
+
+    let active_preset = gov_cfg.preset.as_str();
+    let has_custom = gov_cfg.ram_hard_pct.is_some()
+        || gov_cfg.swap_gb.is_some()
+        || gov_cfg.build_slots.is_some()
+        || gov_cfg.jobs_per_build.is_some();
+    let summary_text = if gov_about.slice_active {
+        format!(
+            "Keeps heavy agent builds from slowing down your desktop ({}% soft / {}% hard RAM cap, {} GB swap cap). One heavy build can still slow other agents. Limits manage fairness, not security.",
+            gov_about.effective_ram_soft_pct,
+            gov_about.effective_ram_hard_pct,
+            gov_about.effective_swap_gb
+        )
+    } else {
+        "System memory limits are unavailable on this machine. Agents run at lower CPU and disk priority with capped parallel builds, without a shared memory cap. Limits manage fairness, not security.".to_owned()
+    };
+    let rust_badge = gov_about
+        .rust_version
+        .as_deref()
+        .map(|v| format!("Rust {v}"))
+        .unwrap_or_else(|| "Rust".to_owned());
+
+    let presets: [(&str, &str, &str); 3] = [
+        (
+            "quiet",
+            "Quiet",
+            if rust_detected { "45%/65% RAM · 2 GB swap · 1 build slot" } else { "45%/65% RAM · 2 GB swap" },
+        ),
+        (
+            "balanced",
+            "Balanced",
+            if rust_detected { "60%/80% RAM · 4 GB swap · 2 build slots" } else { "60%/80% RAM · 4 GB swap" },
+        ),
+        (
+            "fast",
+            "Fast",
+            if rust_detected { "75%/85% RAM · 8 GB swap · 3 build slots" } else { "75%/85% RAM · 8 GB swap" },
+        ),
+    ];
+
+    let max_jobs = gov_about.max_jobs_allowed.clamp(1, 16);
+    let cur_ram_hard = gov_cfg.ram_hard_pct.map(|v| v.to_string()).unwrap_or_default();
+    let cur_swap = gov_cfg.swap_gb.map(|v| v.to_string()).unwrap_or_default();
+    let cur_slots = gov_cfg.build_slots.map(|v| v.to_string()).unwrap_or_default();
+    let cur_jobs = gov_cfg.jobs_per_build.map(|v| v.to_string()).unwrap_or_default();
+    let cur_debug = if gov_cfg.rust_debug == "project" { "project" } else { "lean" };
+
+    rsx! {
+        div { class: "governance-card mt-5 rounded-[10px] border border-line bg-panel overflow-hidden text-[12.5px] min-w-0",
+            div { class: "px-4 py-3 border-b border-raised flex flex-wrap items-center gap-2 min-w-0",
+                span { class: "text-fg-strong font-semibold text-[13.5px]", "Agent resource limits" }
+                if gov_about.slice_active {
+                    span {
+                        class: "governance-status-badge inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-green/40 bg-green/10 text-green text-[11px] font-medium",
+                        "data-mode": "active",
+                        span { class: "size-[6px] rounded-full bg-current" }
+                        "Active"
+                    }
+                } else {
+                    span {
+                        class: "governance-status-badge inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-yellow/40 bg-yellow/10 text-yellow text-[11px] font-medium",
+                        "data-mode": "basic",
+                        span { class: "size-[6px] rounded-full bg-current" }
+                        "Basic mode"
+                    }
+                }
+                if rust_detected {
+                    span {
+                        class: "governance-rust-badge ml-auto inline-flex items-center px-2 py-0.5 rounded-[6px] border border-line2 bg-bg text-fg-dim font-mono text-[11px]",
+                        "{rust_badge}"
+                    }
+                }
+            }
+            div { class: "px-4 py-3 flex flex-col gap-3 min-w-0",
+                p { class: "text-fg-dim text-[12px] leading-relaxed", "{summary_text}" }
+                if gov_about.slice_active {
+                    p { class: "text-faint text-[11.5px] leading-snug",
+                        "Ending a chat stops background processes it started outside Project Services within 20 seconds."
+                    }
+                }
+                if let Some(warn) = gov_about.apply_warning.clone() {
+                    div { class: "px-3 py-2 rounded-[7px] border border-yellow/40 bg-yellow/10 text-yellow text-[12px]",
+                        "{warn}"
+                    }
+                }
+                if rust_detected && !gov_about.shim_ready {
+                    div { class: "governance-shim-note px-3 py-2 rounded-[7px] border border-line2 bg-bg text-faint text-[11.5px]",
+                        "Automatic Rust build queueing is unavailable for this build; static per-agent job limits are active."
+                    }
+                }
+                div { class: "governance-presets grid grid-cols-1 @[480px]:grid-cols-3 gap-2 min-w-0",
+                    for (key, title, desc) in presets {
                         {
-                            let d = settings.agent(&a.id.0);
-                            let rows: Vec<(&str, &str, Vec<wire::ModeInfo>, Option<String>)> = vec![
-                                ("model", "Model", a.models.clone(), d.model.clone()),
-                                ("effort", "Effort", a.efforts.clone(), d.effort.clone()),
-                            ];
+                            let selected = active_preset == key && !has_custom;
+                            let preset_key = key.to_owned();
                             rsx! {
-                                div { key: "{a.id.0}", class: "agent-defaults flex flex-col gap-2 px-4 py-3 border-b border-raised last:border-b-0 text-[12.5px] min-w-0", "data-agent": "{a.id.0}",
-                                    div { class: "flex items-center gap-2 min-w-0",
-                                        AgentIcon { kind: a.kind, size: 16 }
-                                        span { class: "text-fg-strong font-semibold text-[13px]", "{a.label}" }
+                                button {
+                                    key: "{key}",
+                                    class: if selected {
+                                        "governance-preset flex flex-col items-start gap-0.5 px-3 py-2 rounded-[8px] border border-blue bg-blue/12 text-left cursor-pointer"
+                                    } else {
+                                        "governance-preset flex flex-col items-start gap-0.5 px-3 py-2 rounded-[8px] border border-line2 bg-bg text-left cursor-pointer hover:border-blue/60"
+                                    },
+                                    "data-preset": "{key}",
+                                    "aria-pressed": if selected { "true" } else { "false" },
+                                    onclick: move |_| {
+                                        let p = preset_key.clone();
+                                        change(prefs, on_intent, move |s| {
+                                            s.governance.preset = p;
+                                            s.governance.ram_hard_pct = None;
+                                            s.governance.swap_gb = None;
+                                            s.governance.build_slots = None;
+                                            s.governance.jobs_per_build = None;
+                                        });
+                                    },
+                                    span { class: "text-fg-strong font-semibold text-[12.5px]", "{title}" }
+                                    span { class: "text-faint text-[11px] leading-snug", "{desc}" }
+                                }
+                            }
+                        }
+                    }
+                }
+                if rust_detected {
+                    {
+                        let snap = queue_snap();
+                        let active_slots = snap.as_ref().map(|s| s.active_slots).unwrap_or(0);
+                        let max_slots = snap
+                            .as_ref()
+                            .map(|s| s.max_slots)
+                            .unwrap_or(gov_about.effective_build_slots as usize);
+                        let waiting = snap.as_ref().map(|s| s.waiting_count).unwrap_or(0);
+                        let active_items = snap.map(|s| s.active).unwrap_or_default();
+                        rsx! {
+                            div { class: "governance-queue-strip px-3 py-2.5 rounded-[8px] border border-raised bg-bg/60 flex flex-col gap-2 text-[12px]",
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    span { class: "text-fg font-medium", "Rust build queue" }
+                                    span { class: "text-faint font-mono text-[11.5px]",
+                                        "{active_slots} / {max_slots} slots active · {waiting} waiting"
                                     }
-                                    div { class: "grid grid-cols-1 @[420px]:grid-cols-2 gap-x-4 gap-y-2 pl-[24px] min-w-0",
-                                        for (key, label, choices, cur) in rows {
-                                            {
-                                                let id = a.id.0.clone();
-                                                let cur = cur.unwrap_or_default();
-                                                rsx! {
-                                                    div { key: "{key}", class: "flex items-center gap-2 min-w-0",
-                                                        span { class: "w-[44px] shrink-0 text-faint text-[12px]", "{label}" }
-                                                        if choices.is_empty() {
-                                                            span { class: "text-faint text-[12px] truncate min-w-0", title: "Options appear after one chat runs on this computer", "Agent default" }
-                                                        } else {
-                                                            select { class: "agent-{key} flex-1 min-w-0 w-full h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
-                                                                onchange: move |e| {
-                                                                    let v = Some(e.value()).filter(|v| !v.is_empty());
-                                                                    let id = id.clone();
-                                                                    change(prefs, on_intent, move |s| { let x = s.agents.entry(id).or_default(); if key == "model" { x.model = v } else { x.effort = v } })
-                                                                },
-                                                                option { value: "", selected: cur.is_empty(), "Agent default" }
-                                                                for m in choices.iter() {
-                                                                    option { value: "{m.id}", selected: m.id == cur, "{m.name}" }
-                                                                }
-                                                            }
+                                    if active_slots > 0 {
+                                        button {
+                                            class: "governance-release-slot ml-auto h-6 px-2.5 rounded-[6px] border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue disabled:opacity-50",
+                                            disabled: releasing(),
+                                            title: "Returns a held slot to the queue without stopping the running build",
+                                            onclick: move |_| {
+                                                releasing.set(true);
+                                                spawn(async move {
+                                                    let _ = fetch_build_queue_json("POST", "/api/build-queue/release", Some("{}")).await;
+                                                    if let Some(text) = fetch_build_queue_json("POST", "/api/build-queue/status", None).await {
+                                                        if let Ok(snap) = serde_json::from_str::<wire::BuildQueueSnapshot>(&text) {
+                                                            queue_snap.set(Some(snap));
                                                         }
                                                     }
-                                                }
+                                                    releasing.set(false);
+                                                });
+                                            },
+                                            if releasing() { "Releasing..." } else { "Release slot" }
+                                        }
+                                    }
+                                }
+                                if !active_items.is_empty() {
+                                    div { class: "flex flex-wrap gap-1.5",
+                                        for item in active_items {
+                                            span {
+                                                key: "{item.lease_id}",
+                                                class: "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[5px] border border-line2 bg-panel text-fg-dim text-[11px]",
+                                                "{item.label} · cargo {item.subcommand} · {item.elapsed_secs}s"
                                             }
                                         }
+                                    }
+                                }
+                                if !gov_about.slice_active {
+                                    div { class: "text-faint text-[11px]",
+                                        "In Basic mode, the build queue is the only active limit and is cooperative."
                                     }
                                 }
                             }
                         }
                     }
                 }
+                details { class: "governance-customize rounded-[8px] border border-raised bg-bg/40 overflow-hidden text-[12px]",
+                    summary { class: "px-3 py-2 text-fg-dim cursor-pointer select-none hover:text-fg",
+                        if has_custom { "Customize limits (custom)" } else { "Customize limits" }
+                    }
+                    div { class: "border-t border-raised px-3 py-3 flex flex-col gap-3 min-w-0",
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            div { class: "flex flex-col",
+                                span { class: "text-fg", "Shared RAM hard cap" }
+                                span { class: "text-faint text-[11px]", "Soft limit tracks 10% to 20% lower so agents slow down before hitting the ceiling." }
+                            }
+                            select {
+                                class: "governance-ram-hard h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                onchange: move |e| {
+                                    let val = e.value().parse::<u32>().ok();
+                                    change(prefs, on_intent, move |s| { s.governance.ram_hard_pct = val; });
+                                },
+                                option { value: "", selected: cur_ram_hard.is_empty(), "Preset default ({gov_about.effective_ram_hard_pct}%)" }
+                                for pct in [50u32, 55, 60, 65, 70, 75, 80, 85] {
+                                    option { value: "{pct}", selected: cur_ram_hard == pct.to_string(), "{pct}%" }
+                                }
+                            }
+                        }
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            div { class: "flex flex-col",
+                                span { class: "text-fg", "Swap spill cap" }
+                                span { class: "text-faint text-[11px]", "Limits how much memory agent builds can push into swap." }
+                            }
+                            select {
+                                class: "governance-swap-gb h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                onchange: move |e| {
+                                    let val = e.value().parse::<u32>().ok();
+                                    change(prefs, on_intent, move |s| { s.governance.swap_gb = val; });
+                                },
+                                option { value: "", selected: cur_swap.is_empty(), "Preset default ({gov_about.effective_swap_gb} GB)" }
+                                for gb in [2u32, 4, 6, 8] {
+                                    option { value: "{gb}", selected: cur_swap == gb.to_string(), "{gb} GB" }
+                                }
+                            }
+                        }
+                        if rust_detected {
+                            div { class: "flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-raised",
+                                div { class: "flex flex-col",
+                                    span { class: "text-fg", "Parallel Rust build slots" }
+                                    span { class: "text-faint text-[11px]", "How many agent cargo builds can compile at once." }
+                                }
+                                select {
+                                    class: "governance-build-slots h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                    onchange: move |e| {
+                                        let val = e.value().parse::<u32>().ok();
+                                        change(prefs, on_intent, move |s| { s.governance.build_slots = val; });
+                                    },
+                                    option { value: "", selected: cur_slots.is_empty(), "Preset default ({gov_about.effective_build_slots})" }
+                                    for n in 1u32..=4 {
+                                        option { value: "{n}", selected: cur_slots == n.to_string(), "{n}" }
+                                    }
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                div { class: "flex flex-col",
+                                    span { class: "text-fg", "Jobs per active Rust build" }
+                                    span { class: "text-faint text-[11px]", "Applies immediately to active chats on their next build (capped at {max_jobs} on this machine)." }
+                                }
+                                select {
+                                    class: "governance-jobs-per-build h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                    onchange: move |e| {
+                                        let val = e.value().parse::<u32>().ok();
+                                        change(prefs, on_intent, move |s| { s.governance.jobs_per_build = val; });
+                                    },
+                                    option { value: "", selected: cur_jobs.is_empty(), "Auto ({gov_about.effective_jobs_per_build})" }
+                                    for j in 1u32..=max_jobs {
+                                        option { value: "{j}", selected: cur_jobs == j.to_string(), "{j}" }
+                                    }
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                div { class: "flex flex-col max-w-[340px]",
+                                    span { class: "text-fg", "Rust dev/test debug info" }
+                                    span { class: "text-faint text-[11px]", "Lean keeps file and line numbers in backtraces while cutting linker memory. Overrides Cargo.toml debug settings while selected." }
+                                }
+                                select {
+                                    class: "governance-rust-debug h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                    onchange: move |e| {
+                                        let v = e.value();
+                                        change(prefs, on_intent, move |s| { s.governance.rust_debug = v; });
+                                    },
+                                    option { value: "lean", selected: cur_debug == "lean", "Lean (line tables)" }
+                                    option { value: "project", selected: cur_debug == "project", "Project default" }
+                                }
+                            }
+                            if gov_about.mold_detected {
+                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                    div { class: "flex flex-col max-w-[340px]",
+                                        span { class: "text-fg", "Use mold linker" }
+                                        span { class: "text-faint text-[11px]", "Uses the installed mold linker via RUSTFLAGS (replaces rustflags in .cargo/config.toml and keeps separate Cargo cache fingerprints)." }
+                                    }
+                                    Toggle {
+                                        name: "governance-use-mold".to_owned(),
+                                        on: gov_cfg.use_mold,
+                                        on_change: move |v: bool| {
+                                            change(prefs, on_intent, move |s| { s.governance.use_mold = v; });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "pt-2 border-t border-raised flex justify-end",
+                            button {
+                                class: "governance-reset h-7 px-2.5 rounded-[6px] border border-line2 bg-card text-fg-dim text-[11.5px] cursor-pointer hover:text-fg hover:border-blue",
+                                onclick: move |_| {
+                                    change(prefs, on_intent, move |s| {
+                                        s.governance.ram_hard_pct = None;
+                                        s.governance.swap_gb = None;
+                                        s.governance.build_slots = None;
+                                        s.governance.jobs_per_build = None;
+                                        s.governance.rust_debug = "lean".to_owned();
+                                        s.governance.use_mold = false;
+                                    });
+                                },
+                                "Reset to preset"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Agents (Registered Agents & Roll preferences, gated on `roll-agent-preview`) ----
+
+#[component]
+fn RosterAgentsSection() -> Element {
+    let on_intent = use_context::<PaneCtx>().on_intent;
+    let privacy = crate::features::privacy_hooks();
+    let privacy_on = crate::safeshare::on();
+    let helper_note = privacy.text("Registered Agents keep a durable role, mission, standing rules, and mailbox across fresh Roll sessions. Open the Agent Roster pane beside any chat to manage your directory.");
+    rsx! {
+        div { class: "settings-roster-agents min-w-0",
+            div { class: "flex flex-wrap items-center gap-2 mb-2 min-w-0",
+                h2 { class: "text-fg-strong font-semibold text-[16px]", "Agents" }
+                button {
+                    r#type: "button",
+                    class: "open-agent-roster-btn ml-auto shrink-0 h-7 px-3 inline-flex items-center gap-1.5 rounded-[7px] bg-blue text-accent-ink font-semibold text-[12px] cursor-pointer hover:brightness-110",
+                    onclick: move |_| on_intent.call(ChatIntent::Act(crate::model::PageAction::OpenAgentRoster)),
+                    span { class: "flex", Glyph { name: "users" } }
+                    "Open Agent Roster pane"
+                }
+            }
+            div { class: "text-faint text-[12px] mb-4 max-w-[680px] min-w-0 break-words leading-relaxed",
+                "{helper_note}"
+            }
+            if privacy_on {
+                div { class: "mb-4 px-3 py-2 rounded-[8px] border border-line2 bg-bg/60 text-muted text-[12px] min-w-0 break-words",
+                    "Privacy Mode is active: private-project agents are hidden and free-text details are masked in the Agent Roster pane."
+                }
+            }
+            SectionHead { title: "ROLL & ROSTER DEFAULTS".to_owned(), note: String::new() }
+            div { class: "rounded-xl border border-line2 bg-card p-3.5 min-w-0",
+                div { class: "text-[12.5px] font-medium text-fg-strong", "Agent Roster & Roll" }
+                div { class: "text-[12px] text-muted mt-0.5 min-w-0 break-words",
+                    "Configure default Memory briefing depth, Token Max ceiling, and archive behavior on Roll."
+                }
+                crate::features::roll::PrototypeInlineSettings { flag: wire::devflags::ROLL_AGENT_PREVIEW.to_owned() }
             }
         }
     }
@@ -1134,7 +1604,7 @@ fn AgentFolderRow(agent: String, name: String, folder: wire::AgentFolder) -> Ele
                     }
                     span { class: "agent-folder-dir font-mono text-faint text-[11px] truncate min-w-0 max-w-full", title: "{dir}", "{tail_short_path(&dir)}" }
                 }
-                div { class: "agent-folder-cost text-faint text-[11.5px] leading-snug",
+                div { class: "agent-folder-cost text-faint text-[11.5px] leading-snug min-w-0 break-words",
                     "Isolated folders keep sign-in and settings separate from your system install."
                     match folder.acp_lists {
                         Some(true) => rsx! { span { class: "agent-folder-recent", "data-lists": "acp", " Recent lists chats reported over ACP and can continue them." } },
@@ -1610,7 +2080,7 @@ fn FolderDetailPage(
             }
             div { class: "text-faint text-[12px] mb-5",
                 if projects.is_empty() {
-                    "In Everything"
+                    "In no project"
                 } else {
                     {format!("In {}", projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "))}
                 }
@@ -1849,7 +2319,7 @@ fn FolderDetailPage(
             SectionHead { title: "PROJECTS".to_owned() }
             Card {
                 if projects.is_empty() {
-                    div { class: "px-4 py-2.5 text-faint text-[12.5px]", "In no project; Everything lists it." }
+                    div { class: "px-4 py-2.5 text-faint text-[12.5px]", "Not in any project yet; add it to a project to work in it." }
                 }
                 for p in projects {
                     {
@@ -2124,7 +2594,7 @@ fn PermissionsSection(agents: Vec<AgentEntry>, #[props(default)] folder: String,
         div { class: "settings-permissions",
             h2 { class: "text-fg-strong font-semibold text-[16px] mb-2", "Permissions" }
             div { class: "v010-security-disclosure mb-3 px-3 py-2 rounded-[8px] border border-line2 bg-panel/70 text-fg-dim text-[12px] leading-relaxed", role: "note",
-                "0.1.0 has no login yet (share only over a private network you trust, like Tailscale); OS file protection guards against stray file writes outside your project, not hostile local processes. Unified login and cross-component auth lands in 0.1.1."
+                "Pioneer has no login (share only over a private network you trust, like Tailscale); OS file protection guards against stray file writes outside your project, not hostile local processes."
             }
             if let Some(t) = p.trouble.clone() {
                 div { class: "perm-trouble mb-3 px-3 py-2 rounded-[8px] border border-red/50 bg-red/10 text-fg text-[12.5px]", role: "alert", "{t}" }
@@ -3624,7 +4094,7 @@ fn MessagingSection() -> Element {
     rsx! {
         div { class: "settings-messaging min-w-0",
             h2 { class: "text-fg-strong font-semibold text-[16px] mb-1", "Messaging" }
-            div { class: "text-faint text-[12px] mb-4 max-w-[640px]",
+            div { class: "text-faint text-[12px] mb-4 max-w-[640px] min-w-0 break-words",
                 "Shared mailboxes for agent-to-agent messages."
             }
             Card {
@@ -3650,17 +4120,17 @@ fn MessagingSection() -> Element {
                         span { class: "text-fg-dim w-[110px] shrink-0", "Mailbox folder" }
                         span { class: "messaging-folder font-mono text-fg break-all", "{m.folder}" }
                     }
-                    div { class: "flex flex-wrap gap-2",
+                    div { class: "flex flex-wrap gap-2 min-w-0",
                         span { class: "text-fg-dim w-[110px] shrink-0", "Source" }
-                        span { "{m.folder_from}" }
+                        span { class: "min-w-0 flex-1 break-words", "{m.folder_from}" }
                     }
                     if let Some(why) = m.why_not.clone() {
-                        div { class: "flex flex-wrap gap-2",
+                        div { class: "flex flex-wrap gap-2 min-w-0",
                             span { class: "text-fg-dim w-[110px] shrink-0", "Delivery note" }
-                            span { "{why}" }
+                            span { class: "min-w-0 flex-1 break-words", "{why}" }
                         }
                     } else {
-                        div { "Every agent can mail every other agent through its assigned mailbox." }
+                        div { class: "min-w-0 break-words", "Every agent can mail every other agent through its assigned mailbox." }
                     }
                 }
             }
@@ -3711,7 +4181,7 @@ fn GatewaySection() -> Element {
                 "Choose which addresses can open Pioneer. Only needed for another device or a reverse proxy."
             }
             div { class: "v010-security-disclosure mb-4 px-3 py-2 rounded-[8px] border border-yellow/40 bg-yellow/10 text-fg text-[12px] leading-relaxed max-w-[640px]", role: "note",
-                "0.1.0 has no login: anyone on a network that can reach this port can run agents and commands as your user. Turn this on only on a private network you trust, such as your personal Tailscale tailnet."
+                "Pioneer has no login: anyone on a network that can reach this port can run agents and commands as your user. Turn this on only on a private network you trust, such as your personal Tailscale tailnet."
             }
             SectionHead { title: "ALLOWED ADDRESSES".to_owned() }
             Card {
@@ -3873,12 +4343,7 @@ fn memory_store_summary(m: &wire::MemoryInfo) -> String {
 }
 
 fn short_clock_hhmm(ts: &str) -> String {
-    if let Some((_, t)) = ts.split_once('T') {
-        if t.len() >= 5 {
-            return t[..5].to_owned();
-        }
-    }
-    ts.to_owned()
+    crate::clock::local_hhmm(ts)
 }
 
 #[component]
@@ -3996,7 +4461,9 @@ fn MemorySection() -> Element {
     });
     let call_for_pass = action_call.clone();
     let call_for_cleanup = action_call.clone();
+    let call_for_health_cleanup = action_call.clone();
     let looks = use_context::<crate::agents::AgentsCtx>();
+    let backup_ui_on = looks.on(wire::devflags::MEMORY_BACKUP_UI);
     let all_agents = looks.0.read().agents.clone();
     let vis_agents = visible_agents(&all_agents);
     let visible_routes: Vec<&wire::MemoryRouteLine> = m
@@ -4055,6 +4522,41 @@ fn MemorySection() -> Element {
                     span { class: "text-fg", "{synced_word}" }
                 }
             }
+            if backup_ui_on {
+                super::memory_backup::MemoryBackupPanel {
+                    store_configured: m.address.is_some(),
+                    cleanup_running,
+                    cleanup_ready: actions_ready && !any_running,
+                    on_run_cleanup: move |_| {
+                        let Some(call) = call_for_health_cleanup.clone() else { return };
+                        cleanup_busy.set(true);
+                        cleanup_feedback.set(Some((true, "Starting cleanup...".to_owned())));
+                        spawn(async move {
+                            let rx = (call.0)(wire::MemoryAction::RunCleanup);
+                            let outcome = match rx.await {
+                                Ok(raw) => parse_memory_action_outcome(raw),
+                                Err(_) => wire::MemoryActionResult {
+                                    ok: false,
+                                    message: "Request cancelled.".to_owned(),
+                                    code: None,
+                                    retry_after_s: None,
+                                    pass: None,
+                                },
+                            };
+                            cleanup_busy.set(false);
+                            cleanup_feedback.set(Some((outcome.ok, outcome.message.clone())));
+                            if let Some(p) = outcome.pass {
+                                let running = p.running;
+                                live_pass.set(Some(p));
+                                if running {
+                                    let next = poll_gen.peek().wrapping_add(1);
+                                    poll_gen.set(next);
+                                }
+                            }
+                        });
+                    },
+                }
+            }
             if !visible_routes.is_empty() {
                 SectionHead { title: "ACTIVE AGENTS".to_owned() }
                 Card {
@@ -4075,10 +4577,10 @@ fn MemorySection() -> Element {
             SectionHead { title: "ACTIONS".to_owned() }
             div { class: "memory-actions-card settings-card rounded-[10px] border border-line bg-panel overflow-hidden mb-5 min-w-0 max-w-full",
                 div { class: "memory-action-row flex flex-col gap-1 px-4 py-3 border-b border-raised", "data-action": "run-pass",
-                    div { class: "flex items-center justify-between gap-3 flex-wrap",
-                        div { class: "flex flex-col min-w-0",
+                    div { class: "flex items-center justify-between gap-3 flex-wrap min-w-0",
+                        div { class: "flex flex-col min-w-0 flex-1",
                             span { class: "text-[12.5px] font-medium text-fg-strong", "Run memory now" }
-                            span { class: "text-[11.5px] text-faint", "Syncs recent chats and runs a memory pass immediately." }
+                            span { class: "text-[11.5px] text-faint min-w-0 break-words", "Syncs recent chats and runs a memory pass immediately." }
                         }
                         button {
                             r#type: "button",
@@ -4124,10 +4626,10 @@ fn MemorySection() -> Element {
                     }
                 }
                 div { class: "memory-action-row flex flex-col gap-1 px-4 py-3", "data-action": "run-cleanup",
-                    div { class: "flex items-center justify-between gap-3 flex-wrap",
-                        div { class: "flex flex-col min-w-0",
+                    div { class: "flex items-center justify-between gap-3 flex-wrap min-w-0",
+                        div { class: "flex flex-col min-w-0 flex-1",
                             span { class: "text-[12.5px] font-medium text-fg-strong", "Run cleanup now" }
-                            span { class: "text-[11.5px] text-faint", "Runs the memory cleanup and retention check now." }
+                            span { class: "text-[11.5px] text-faint min-w-0 break-words", "Runs the memory cleanup and retention check now." }
                         }
                         button {
                             r#type: "button",
@@ -4335,6 +4837,110 @@ fn product_version(a: &wire::HostAbout) -> String {
 }
 
 #[component]
+fn PrototypesSection() -> Element {
+    let prefs = use_context::<PrefsCtx>();
+    let on_intent = use_context::<PaneCtx>().on_intent;
+    let octx = use_context::<super::open_box::OpenCtx>();
+    let reg = octx.registry.read();
+    let catalog = reg.prototype_catalog.clone();
+    let active_flags = reg.dev_flags.clone();
+    drop(reg);
+
+    rsx! {
+        div { class: "settings-prototypes min-w-0",
+            h2 { class: "text-fg-strong font-semibold text-[16px] mb-2", "Prototypes" }
+            div { class: "prototypes-notice mb-4 px-3.5 py-2.5 rounded-[10px] border border-yellow/35 bg-yellow/10 text-fg text-[12.5px] leading-relaxed",
+                div { class: "font-medium text-yellow", "Prototype: built in the open, expect rough edges" }
+                div { class: "text-fg-dim text-[12px] mt-0.5",
+                    "Every prototype starts off by default, does not change permissions or OS file protection, and takes effect right away when toggled."
+                }
+            }
+            if catalog.is_empty() {
+                Card {
+                    div { class: "px-4 py-4 text-muted text-[12.5px]",
+                        "No prototypes are registered in this build."
+                    }
+                }
+            } else {
+                div { class: "prototypes-list flex flex-col gap-3 min-w-0 mb-5",
+                    for entry in catalog.iter() {
+                        {
+                            let flag_name = entry.name.clone();
+                            let is_on = active_flags.on(&entry.name);
+                            let conflicts_labels = crate::features::conflicting_labels(&catalog, &entry.name);
+                            let conflicts_flags = crate::features::conflicting_flags(&catalog, &entry.name);
+                            let is_roll_proto = entry.name == wire::devflags::ROLL_AGENT_PREVIEW;
+                            let adapter_off_note = try_consume_context::<crate::features::display_host::DisplayMountHost>()
+                                .and_then(|h| h.flag_off_note(&entry.name))
+                                .or_else(|| crate::features::feature_pane_off_note(&entry.name));
+                            rsx! {
+                                div {
+                                    key: "{entry.name}",
+                                    class: "prototype-row rounded-xl border border-line2 bg-card p-3.5 flex flex-col text-[12.5px] min-w-0",
+                                    "data-prototype": "{entry.name}",
+                                    "data-on": if is_on { "yes" } else { "no" },
+                                    div { class: "flex items-start gap-3 min-w-0",
+                                        div { class: "min-w-0 flex-1",
+                                            div { class: "flex flex-wrap items-center gap-2",
+                                                span { class: "font-medium text-fg-strong", "{entry.label}" }
+                                                span { class: "px-1.5 py-0.5 rounded bg-yellow/15 text-yellow text-[10.5px] font-medium", "Prototype" }
+                                                if is_on {
+                                                    span { class: "px-1.5 py-0.5 rounded bg-blue/15 text-blue text-[10.5px] font-medium", "On" }
+                                                }
+                                            }
+                                            div { class: "text-muted text-[12px] mt-1 leading-relaxed min-w-0 break-words", "{entry.summary}" }
+                                            if let Some(note) = adapter_off_note {
+                                                div { class: "text-faint text-[11.5px] mt-1 leading-relaxed min-w-0 break-words",
+                                                    "{note}"
+                                                }
+                                            } else if is_roll_proto {
+                                                div { class: "text-faint text-[11.5px] mt-1 leading-relaxed min-w-0 break-words",
+                                                    "Note: Turning this prototype off resumes normal mail delivery for any paused retired agent's last chat."
+                                                }
+                                            }
+                                            if !conflicts_labels.is_empty() {
+                                                div { class: "text-yellow text-[11.5px] mt-1.5 min-w-0 break-words",
+                                                    "Mutually exclusive with: {conflicts_labels.join(\", \")} (turning this on turns conflicting prototypes off)."
+                                                }
+                                            }
+                                        }
+                                        div { class: "shrink-0 pt-0.5",
+                                            Toggle {
+                                                on: is_on,
+                                                name: format!("prototype.{}", entry.name),
+                                                on_change: move |next| {
+                                                    let name = flag_name.clone();
+                                                    let disable = conflicts_flags.clone();
+                                                    change(prefs, on_intent, move |s| {
+                                                        if next {
+                                                            for other in disable {
+                                                                s.prototype.insert(other, false);
+                                                            }
+                                                        }
+                                                        s.prototype.insert(name, next);
+                                                    });
+                                                },
+                                            }
+                                        }
+                                    }
+                                    if is_on
+                                        && entry.name != wire::devflags::MEMORY_BACKUP_UI
+                                        && entry.name != wire::devflags::PROJECT_FIRST_WORKSPACES
+                                        && entry.name != wire::devflags::AGENT_BUILD_GOVERNANCE
+                                    {
+                                        crate::features::roll::PrototypeInlineSettings { flag: entry.name.clone() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn AboutSection() -> Element {
     let prefs = use_context::<PrefsCtx>();
     let a = prefs.state.read().about.clone();
@@ -4420,6 +5026,25 @@ fn AboutSection() -> Element {
                     }
                     Line { label: "Data folder".to_owned(), id: "about-state".to_owned(),
                         span { class: "font-mono text-fg-dim text-[12px] break-all", "{a.state_dir}" }
+                    }
+                    if crate::agents::on(wire::devflags::AGENT_BUILD_GOVERNANCE) {
+                        Line {
+                            label: "Agent slice".to_owned(),
+                            id: "about-agent-slice".to_owned(),
+                            note: format!("CPUWeight={} · nice +{} · {}", a.governance.cpu_weight, a.governance.nice_increment, a.governance.ionice_summary),
+                            span { class: "about-agent-slice font-mono text-fg-strong break-all", "{a.governance.slice_name}" }
+                        }
+                        if !a.governance.slice_active {
+                            Line { label: "Resource limits".to_owned(), id: "about-governance-fallback".to_owned(),
+                                span { class: "text-yellow",
+                                    if let Some(reason) = a.governance.fallback_reason.clone() {
+                                        "Basic mode ({reason})"
+                                    } else {
+                                        "Basic mode"
+                                    }
+                                }
+                            }
+                        }
                     }
                     if !a.env.is_empty() && !a.envs.is_empty() {
                         for (env, r) in a.envs.iter() {
@@ -4562,7 +5187,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_finds_the_start_modes_in_agents_and_folders_and_shift_tab_in_keyboard() {
+    fn mode_finds_the_start_modes_in_harnesses_and_folders_and_shift_tab_in_keyboard() {
         let agents = vec![
             agent("harness/builder", AgentKind::of("harness"), &[("ask_first", "Ask first"), ("accept_edits", "Accept edits")]),
             agent("codex", AgentKind::of("codex"), &[("ask_first", "Ask first")]),
@@ -4571,19 +5196,35 @@ mod tests {
         let idx = index(&agents, &listed, &SettingsState::default());
         let hits = search(&idx, "mode");
         let sections: std::collections::HashSet<Section> = hits.iter().map(|h| h.section).collect();
-        assert!(sections.contains(&Section::Agents) && sections.contains(&Section::Folders) && sections.contains(&Section::Keyboard), "{hits:?}");
+        assert!(sections.contains(&Section::Harnesses) && sections.contains(&Section::Folders) && sections.contains(&Section::Keyboard), "{hits:?}");
         assert!(hits.iter().any(|h| h.section == Section::Keyboard && h.label.starts_with("Shift Tab")));
         assert!(hits.iter().any(|h| h.section == Section::Folders && h.scope == "this folder" && h.folder.as_deref() == Some("/p/try-here")));
-        assert!(hits.iter().any(|h| h.section == Section::Agents && h.label.contains("codex · start mode: Ask first")));
-        // Internal dev harness stubs are excluded when external agents exist.
+        assert!(hits.iter().any(|h| h.section == Section::Harnesses && h.label.contains("codex · start mode: Ask first")));
+        // Internal dev harness stubs are excluded when external harnesses exist.
         assert!(!hits.iter().any(|h| h.label.contains("builder")));
         // Scratch-host fallback: when ONLY internal harnesses exist, they remain visible.
         let scratch_only = vec![agent("harness/builder", AgentKind::of("harness"), &[("ask_first", "Ask first")])];
         let scratch_idx = index(&scratch_only, &listed, &SettingsState::default());
         let scratch_hits = search(&scratch_idx, "mode");
-        assert!(scratch_hits.iter().any(|h| h.section == Section::Agents && h.label.contains("builder · start mode: Ask first")));
+        assert!(scratch_hits.iter().any(|h| h.section == Section::Harnesses && h.label.contains("builder · start mode: Ask first")));
         assert!(search(&idx, "").is_empty());
         assert!(search(&idx, "zzz-nothing").is_empty());
+    }
+
+    #[test]
+    fn harnesses_and_prototype_gated_agents_search_work() {
+        let agents = vec![agent("codex", AgentKind::of("codex"), &[("ask_first", "Ask first")])];
+        let listed = vec![ListedFolder { path: "/p/app".into(), name: "app".into(), why: "it has chats".into() }];
+        let st = SettingsState::default();
+        let off_idx = index_with_flags(&agents, &listed, &st, true, false);
+        assert!(search(&off_idx, "harnesses").iter().any(|h| h.section == Section::Harnesses));
+        assert!(search(&off_idx, "agents").iter().any(|h| h.section == Section::Harnesses));
+        assert!(!search(&off_idx, "roster").iter().any(|h| h.section == Section::Agents));
+
+        let on_idx = index_with_flags(&agents, &listed, &st, true, true);
+        assert!(search(&on_idx, "roster").iter().any(|h| h.section == Section::Agents));
+        assert_eq!(Section::from_id("harnesses"), Some(Section::Harnesses));
+        assert_eq!(Section::from_id("agents"), Some(Section::Agents));
     }
 
     #[test]

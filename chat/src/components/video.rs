@@ -22,7 +22,7 @@ use crate::model::{ChatIntent, Row, SessionLog, ToolInfo};
 
 /// The video files the overlay and Code play (the Gateway Service serves them with partial fetches).
 pub const VIDEO_EXTS: [&str; 5] = ["mp4", "webm", "mov", "mkv", "m4v"];
-/// The sound files they play (turn 105; the Gateway Service gives them their audio types).
+/// The sound files they play (the Gateway Service gives them their audio types).
 pub const SOUND_EXTS: [&str; 9] = ["mp3", "wav", "ogg", "oga", "opus", "flac", "m4a", "aac", "weba"];
 
 fn ext_of(rel: &str) -> String {
@@ -382,7 +382,7 @@ pub fn VideoView(path: String, url: String, rel: String, abs: String, on_intent:
     }
 }
 
-/// The address the Browser pane's player plays a media address from (turn 105): our own file routes as
+/// The address the Browser pane's player plays a media address from: our own file routes as
 /// they are; a web address through the Gateway Service's `/web-media`, which answers ranges even when the
 /// address's server doesn't (the docs site's `http.server` answers 200 and the whole file, and the browser
 /// can't seek it). `None` for an address that isn't a sound or a video.
@@ -398,7 +398,7 @@ pub fn browser_media_src(url: &str) -> Option<String> {
     (lower.starts_with("http://") || lower.starts_with("https://")).then(|| format!("/web-media?url={}", String::from(js_sys::encode_uri_component(url))))
 }
 
-/// A sound or a video at an address, in the Browser pane (turn 105): the Editor's player in place of the
+/// A sound or a video at an address, in the Browser pane: the Editor's player in place of the
 /// browser's own page for it, with the player's keys.
 #[component]
 pub fn BrowserMedia(src: String, name: String) -> Element {

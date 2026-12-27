@@ -34,7 +34,7 @@ pub struct AgentSpec {
     /// The program and its arguments. The host runs it with the session's folder as its
     /// working directory and speaks ACP on its stdin/stdout.
     pub argv: Vec<String>,
-    /// More of its environment: where the person's own agent is (turn 100), and the adapter's switches.
+    /// More of its environment: where the person's own agent is, and the adapter's switches.
     pub env: Vec<(String, String)>,
 }
 

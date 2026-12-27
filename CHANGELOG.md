@@ -1,0 +1,64 @@
+# Changelog
+
+This repository holds the Editor and the Gateway Service that runs your agents. The installer's changes are in
+[pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the memory's in
+[pioneer-memory](https://github.com/Grey-Wizard-Field-Guide/pioneer-memory/blob/main/CHANGELOG.md).
+
+## 0.1.1
+
+### Added
+
+- Agent Roster: give an agent a name, a role, a mission, standing rules
+  and a mailbox, or turn a chat you already have into an agent.
+- Roll: start an agent in a fresh chat, on the same or another coding
+  agent, with notes from the old chat. Its mailbox moves with it. You can
+  also roll from a Claude Code, Codex, Antigravity or OpenCode
+  conversation started outside Pioneer.
+- Settings > Memory can back up your memory with one click or once a day.
+  It also shows the health of your memory's storage.
+- Settings > Prototypes lists early features, all off until you turn them
+  on:
+  - Workspace Zoom keeps many split chats readable on one screen.
+  - Agent build resource limits keep heavy agent builds from slowing down
+    your desktop. The Rust build queue does not cover `cargo` from a
+    standard rustup install.
+  - 2D Map Debugger & Round Table draws maps of your code. It needs a
+    separate map service that is not included.
+- The manual has a Getting started chapter on building your own agents.
+
+### Changed
+
+- Every chat belongs to a project. The first start makes a project called
+  Default for your unassigned chats. It replaces the Everything tab, and
+  nothing is deleted.
+- The coding agents you install are now under Settings > Harnesses.
+  Settings > Agents holds the defaults for Roll.
+- "+ New chat" moved from the top bar to the left sidebar.
+- A message you send to a working agent appears in the chat as soon as the
+  agent takes it.
+- Agents run at a lower priority, so the rest of your computer stays
+  responsive.
+- Typing and long replies take less work in the browser, and hidden tabs
+  pause theirs.
+- An agent that has its own scratch folder can use it without asking.
+
+### Fixed
+
+- Local dictation lost words when the computer was busy.
+- Dictating over selected text now replaces it.
+- "Hold Space to talk" still recorded after you turned it off.
+- The countdown on waiting approvals stood still.
+- Stopping an agent with Escape could show an error, or lose a message you
+  had just sent it.
+- When an approved computer command is stopped or runs out of time, the
+  programs it started are stopped too, and you keep the output so far.
+
+## 0.1.0
+
+First public release.
+
+- Run Claude Code, Codex, Antigravity, OpenCode or your own agents side by
+  side in the browser, with your own accounts.
+- See your code, Git history, web pages and services beside each chat.
+- Agents can hand work to each other by mail.
+- Optional voice dictation, and optional folder protection for agents.

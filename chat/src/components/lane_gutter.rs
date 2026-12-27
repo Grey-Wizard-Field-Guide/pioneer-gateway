@@ -1,4 +1,4 @@
-//! The lane graph's row (turn 36): the one drawing for who-did-what and the Git widget's history.
+//! The lane graph's row: the one drawing for who-did-what and the Git widget's history.
 //! Lines 2 px at 55% opacity, lanes 11 px apart from 7 px, forks and merges as curves over one
 //! `node_y`, a 7 px dot filled or hollow. Drawing only: it never takes the pointer or keys.
 

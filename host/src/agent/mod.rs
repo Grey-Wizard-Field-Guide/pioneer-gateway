@@ -23,6 +23,399 @@ pub use guard::SlotGuard;
 
 pub use agent_slots::*;
 
+/// Nice increment applied to spawned agent child processes so heavy agent builds and test
+/// suites yield cleanly to the live browser UI and host services.
+pub const AGENT_CHILD_NICE_INCREMENT: i32 = 10;
+
+/// Maximum default `CARGO_BUILD_JOBS` cap passed to spawned agent processes when unset,
+/// scaled down to at most half the machine's logical cores (min 1, max 6) so small machines
+/// are never oversubscribed while large machines leave cores free for the browser UI.
+pub const MAX_DEFAULT_AGENT_CARGO_BUILD_JOBS: usize = 6;
+
+/// Compute the default agent `CARGO_BUILD_JOBS` cap for a machine with `cores` logical CPUs,
+/// or parse a validated positive-integer override string (rejecting non-digit/zero inputs).
+pub fn resolve_default_cargo_build_jobs(override_env: Option<&str>, cores: usize) -> String {
+    if let Some(raw) = override_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = trimmed.parse::<usize>() {
+                if n >= 1 {
+                    return n.to_string();
+                }
+            }
+        }
+    }
+    let half = (cores / 2).max(1);
+    half.min(MAX_DEFAULT_AGENT_CARGO_BUILD_JOBS).to_string()
+}
+
+/// Wrap `(program, args)` with `nice -n <increment> --` on Unix when `nice` is available and
+/// `increment > 0`. Raising niceness is always permitted for unprivileged processes and is
+/// inherited by every grandchild (including confined sandboxed commands and cargo builds).
+pub fn wrap_with_nice(program: &str, args: Vec<String>, increment: i32) -> (String, Vec<String>) {
+    #[cfg(unix)]
+    {
+        if increment > 0 {
+            let nice_bin = ["/usr/bin/nice", "/bin/nice"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file());
+            if let Some(nice_path) = nice_bin {
+                let mut wrapped = Vec::with_capacity(args.len() + 4);
+                wrapped.push("-n".to_owned());
+                wrapped.push(increment.to_string());
+                wrapped.push("--".to_owned());
+                wrapped.push(program.to_owned());
+                wrapped.extend(args);
+                return (nice_path.to_owned(), wrapped);
+            }
+        }
+    }
+    let _ = increment;
+    (program.to_owned(), args)
+}
+
+/// Populate a sensible default `CARGO_BUILD_JOBS` in an agent's environment when neither the
+/// agent's own env nor the host's inherited environment already sets it.
+pub fn ensure_default_cargo_build_jobs(envs: &mut HashMap<String, String>) {
+    if envs.contains_key("CARGO_BUILD_JOBS") || std::env::var_os("CARGO_BUILD_JOBS").is_some() {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let override_val = std::env::var("PIONEER_AGENT_CARGO_BUILD_JOBS").ok();
+    let default_jobs = resolve_default_cargo_build_jobs(override_val.as_deref(), cores);
+    envs.insert("CARGO_BUILD_JOBS".to_owned(), default_jobs);
+}
+
+/// Maximum safe Unix domain socket path length (`SUN_LEN` on Linux is 108 bytes including NUL).
+pub const MAX_SCCACHE_UDS_BYTES: usize = 104;
+
+/// Derive the disk-backed `<data>/cache` directory from Gateway's `state_dir`.
+/// Delegates to `sandbox::model::cache_dir_for_state_dir` so cache creation and sandbox
+/// carve-outs ALWAYS agree on the exact path.
+pub fn gateway_cache_dir(state_dir: &Path) -> PathBuf {
+    let resolved = crate::sandbox::resolve_path_strict(state_dir);
+    crate::sandbox::model::cache_dir_for_state_dir(&resolved)
+}
+
+/// Per-session disk cache root `<data>/cache/s`.
+pub fn session_cache_root(state_dir: &Path) -> PathBuf {
+    gateway_cache_dir(state_dir).join("s")
+}
+
+/// Option B runtime shim directory `<data>/cache/shims`.
+pub fn cache_shims_dir(state_dir: &Path) -> PathBuf {
+    gateway_cache_dir(state_dir).join("shims")
+}
+
+fn random_hex8() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 4];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut b).is_ok() {
+            return format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]);
+        }
+    }
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = (crate::now_ms() & 0xffff_ffff) as u32;
+    format!("{:08x}", ts ^ n.rotate_left(13))
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
+/// Create a fresh owner-only (`0700`) per-session disk cache directory `<data>/cache/s/<pid>-<8hex>/`
+/// with `npm/`, `sc/`, and `cc/` subdirectories BEFORE sandbox wrapping so Landlock can admit
+/// only this single directory.
+pub fn make_session_cache_dir(state_dir: &Path) -> std::io::Result<PathBuf> {
+    let root = session_cache_root(state_dir);
+    std::fs::create_dir_all(&root)?;
+    set_mode(&root, 0o700);
+    if let Some(cache_root) = root.parent() {
+        set_mode(cache_root, 0o755);
+    }
+    for _ in 0..8 {
+        let dir = root.join(format!("{}-{}", std::process::id(), random_hex8()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                set_mode(&dir, 0o700);
+                for sub in ["npm", "sc", "cc"] {
+                    let s = dir.join(sub);
+                    std::fs::create_dir_all(&s)?;
+                    set_mode(&s, 0o700);
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique session cache dir",
+    ))
+}
+
+/// Apply Always-ON `0.1.2` sandbox-safe Rust/npm/ccache isolation environment variables pointing
+/// strictly into `session_cache_dir` (never `/tmp`, never the owner's external `sccache` server
+/// or `~/.cache/{sccache,ccache}`).
+pub fn apply_sandbox_safe_rust_cache_envs(
+    envs: &mut HashMap<String, String>,
+    session_cache_dir: &Path,
+) {
+    // Always override any `~/.cargo/config.toml` `rustc-wrapper = "sccache"` for spawned agents
+    // without touching the owner's own terminal builds.
+    envs.insert("RUSTC_WRAPPER".to_owned(), String::new());
+    envs.insert("CARGO_BUILD_RUSTC_WRAPPER".to_owned(), String::new());
+    if !envs.contains_key("npm_config_cache") {
+        envs.insert(
+            "npm_config_cache".to_owned(),
+            session_cache_dir.join("npm").display().to_string(),
+        );
+    }
+    envs.insert(
+        "SCCACHE_DIR".to_owned(),
+        session_cache_dir.join("sc").display().to_string(),
+    );
+    envs.insert(
+        "CCACHE_DIR".to_owned(),
+        session_cache_dir.join("cc").display().to_string(),
+    );
+    let uds_path = session_cache_dir.join("s.sock");
+    let uds_len = uds_path.as_os_str().len();
+    if uds_len <= MAX_SCCACHE_UDS_BYTES {
+        envs.insert("SCCACHE_SERVER_UDS".to_owned(), uds_path.display().to_string());
+        envs.remove("SCCACHE_SERVER_PORT");
+    } else {
+        // Very long username / path exceeds Linux SUN_LEN (107 B): fall back to a per-session
+        // ephemeral loopback port (never default port 4226).
+        envs.remove("SCCACHE_SERVER_UDS");
+        let port = pick_ephemeral_sccache_port();
+        envs.insert("SCCACHE_SERVER_PORT".to_owned(), port.to_string());
+    }
+}
+
+/// Ephemeral loopback port fallback reached ONLY when the session UDS path exceeds 104 bytes.
+/// Note: binding, closing, and handing out the port number carries a small local TOCTOU window
+/// (a peer process on the same host could bind that port first); standard usernames always use UDS.
+fn pick_ephemeral_sccache_port() -> u16 {
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+        if let Ok(addr) = listener.local_addr() {
+            if addr.port() != 4226 {
+                return addr.port();
+            }
+        }
+    }
+    // Deterministic non-4226 fallback in unprivileged dynamic range.
+    let base = 49152u16;
+    let span = 15000u16;
+    base + ((std::process::id() as u16) ^ ((crate::now_ms() & 0xffff) as u16)) % span
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// If `<root>/SHA256SUMS` exists (sealed releases), verify `shims/cargo` is listed and its SHA-256
+/// digest matches verbatim. Because `SHA256SUMS` lives alongside `shims/cargo`, this check catches
+/// accidental corruption or an incomplete overwrite (not a deliberate attacker who already has write
+/// access to the release directory itself — where `agent-chat-host` is equally exposed). Returns
+/// `Ok(())` when verified or when no `SHA256SUMS` exists (packaged archives); returns `Err` when
+/// `SHA256SUMS` exists and `shims/cargo` is missing or mismatched.
+fn verify_shim_against_release_sums(canonical_root: &Path, src: &Path) -> Result<(), &'static str> {
+    let sums_path = canonical_root.join("SHA256SUMS");
+    if !sums_path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&sums_path).map_err(|_| "cannot read SHA256SUMS")?;
+    let expected = text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let rel = parts.next()?.trim_start_matches("./");
+        if rel == "shims/cargo" && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
+    let Some(expected) = expected else {
+        return Err("shims/cargo missing from SHA256SUMS");
+    };
+    let actual = sha256_file_hex(src).ok_or("cannot hash shims/cargo")?;
+    if actual != expected {
+        return Err("shims/cargo SHA256SUMS mismatch");
+    }
+    Ok(())
+}
+
+/// Option B runtime shim sync: canonicalize `root` (resolving dev `current` symlinks), refuse
+/// syncing from a git working tree (unless `PIONEER_ALLOW_WORKTREE_SHIM=1`), verify `shims/cargo`
+/// against `SHA256SUMS` when present, and atomically refresh `<data>/cache/shims/cargo` (`0555`).
+/// Whenever the source is absent or rejected, removes any stale copy in `<data>/cache/shims/cargo`.
+pub fn sync_cache_shims(root: &Path, state_dir: &Path) -> Option<PathBuf> {
+    let dst_dir = cache_shims_dir(state_dir);
+    let dst = dst_dir.join("cargo");
+    let remove_stale = || {
+        let _ = std::fs::remove_file(&dst);
+    };
+
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Never sync a shim from a mutable git working tree where an agent editing the repo could
+    // plant `shims/cargo`.
+    let allow_wt = std::env::var("PIONEER_ALLOW_WORKTREE_SHIM").ok().as_deref() == Some("1");
+    if !allow_wt && canonical_root.join(".git").exists() {
+        remove_stale();
+        return None;
+    }
+
+    let src = canonical_root.join("shims").join("cargo");
+    let Ok(meta) = std::fs::symlink_metadata(&src) else {
+        remove_stale();
+        return None;
+    };
+    if !meta.file_type().is_file() {
+        remove_stale();
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            remove_stale();
+            return None;
+        }
+    }
+    if let Err(why) = verify_shim_against_release_sums(&canonical_root, &src) {
+        eprintln!("build-queue: refusing shim sync ({why})");
+        remove_stale();
+        return None;
+    }
+    if std::fs::create_dir_all(&dst_dir).is_err() {
+        return None;
+    }
+    set_mode(&dst_dir, 0o755);
+    if let Some(cache_root) = dst_dir.parent() {
+        set_mode(cache_root, 0o755);
+    }
+    let tmp = dst_dir.join(format!(".cargo.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::copy(&src, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    set_mode(&tmp, 0o555);
+    if std::fs::rename(&tmp, &dst).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    set_mode(&dst, 0o555);
+    Some(dst_dir)
+}
+
+fn is_legacy_tmp_npm_cache_dirname(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("pioneer-npm-cache-")?;
+    let mut parts = rest.split('-');
+    let pid_s = parts.next()?;
+    let ts_s = parts.next()?;
+    let seq_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if pid_s.is_empty()
+        || ts_s.is_empty()
+        || seq_s.is_empty()
+        || !pid_s.bytes().all(|b| b.is_ascii_digit())
+        || !ts_s.bytes().all(|b| b.is_ascii_digit())
+        || !seq_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_s.parse::<u32>().ok().filter(|&p| p > 1)
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        pid == std::process::id()
+    }
+}
+
+/// Safe startup sweep for stale dead-PID session cache folders in BOTH `<data>/cache/s/`
+/// and legacy `/tmp/pioneer-npm-cache-*`. Strictly validates directory name regex, verifies
+/// real non-symlink directory via `symlink_metadata` (plus UID ownership in `/tmp`), checks
+/// `/proc/<pid>` is absent, and removes without following symlinks.
+pub fn sweep_stale_session_caches(state_dir: &Path) {
+    let disk_root = session_cache_root(state_dir);
+    if let Ok(rd) = std::fs::read_dir(&disk_root) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if !crate::sandbox::model::is_valid_session_cache_dirname(&name_s) {
+                continue;
+            }
+            let Some(pid) = name_s.split('-').next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid_is_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    // Also sweep legacy `/tmp/pioneer-npm-cache-<pid>-<ms>-<seq>` left by older versions.
+    let tmp_dir = std::env::temp_dir();
+    #[cfg(unix)]
+    let my_uid = unsafe { libc::geteuid() };
+    if let Ok(rd) = std::fs::read_dir(&tmp_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            let Some(pid) = is_legacy_tmp_npm_cache_dirname(&name_s) else {
+                continue;
+            };
+            if pid_is_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != my_uid {
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Send `SIGKILL` to the process group led by `pid` (spawned with `.process_group(0)`).
 /// Refuses `pid <= 1` or values that do not fit in `i32` so this can never signal PID `0`
 /// (the caller's own group) or `-1` (every process owned by the user). On Linux, calls
@@ -784,5 +1177,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_with_nice_lowers_spawned_child_priority_and_sets_cargo_jobs_default() {
+        let parent_out = std::process::Command::new("/bin/sh")
+            .args(["-c", "ps -o ni= -p $$"])
+            .output()
+            .expect("query parent nice");
+        assert!(parent_out.status.success());
+        let parent_ni: i32 = String::from_utf8_lossy(&parent_out.stdout)
+            .trim()
+            .parse()
+            .expect("parse parent nice");
+
+        let (prog, args) = wrap_with_nice(
+            "/bin/sh",
+            vec!["-c".into(), "ps -o ni= -p $$".into()],
+            AGENT_CHILD_NICE_INCREMENT,
+        );
+        let child_out = std::process::Command::new(&prog)
+            .args(&args)
+            .output()
+            .expect("spawn nice child");
+        assert!(child_out.status.success(), "stderr={}", String::from_utf8_lossy(&child_out.stderr));
+        let child_ni: i32 = String::from_utf8_lossy(&child_out.stdout)
+            .trim()
+            .parse()
+            .expect("parse child nice");
+        let expected = (parent_ni + AGENT_CHILD_NICE_INCREMENT).min(19);
+        assert_eq!(child_ni, expected, "parent_ni={parent_ni} child_ni={child_ni}");
+
+        assert_eq!(resolve_default_cargo_build_jobs(None, 2), "1");
+        assert_eq!(resolve_default_cargo_build_jobs(None, 4), "2");
+        assert_eq!(resolve_default_cargo_build_jobs(None, 16), "6");
+        assert_eq!(resolve_default_cargo_build_jobs(Some("4"), 16), "4");
+        // Reject malformed or zero override values and fall back safely to the core-scaled default.
+        assert_eq!(resolve_default_cargo_build_jobs(Some("0"), 16), "6");
+        assert_eq!(resolve_default_cargo_build_jobs(Some("abc"), 16), "6");
+        assert_eq!(resolve_default_cargo_build_jobs(Some("-2"), 16), "6");
+
+        let mut envs = HashMap::new();
+        envs.insert("CARGO_BUILD_JOBS".into(), "3".into());
+        ensure_default_cargo_build_jobs(&mut envs);
+        assert_eq!(envs.get("CARGO_BUILD_JOBS").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn sandbox_safe_rust_cache_envs_and_sun_len_fallback_with_32char_username() {
+        // 1. Standard packaged & dev paths with a 32-char username + 7-digit PID.
+        let user32 = "a".repeat(32);
+        let packaged = PathBuf::from(format!("/home/{user32}/.pioneer/data/cache/s/4194304-a1b2c3d4"));
+        let dev = PathBuf::from(format!("/home/{user32}/.local/share/pioneer-chat/prod/cache/s/4194304-a1b2c3d4"));
+
+        let mut env_pkg = HashMap::new();
+        env_pkg.insert("RUSTC_WRAPPER".into(), "sccache".into());
+        apply_sandbox_safe_rust_cache_envs(&mut env_pkg, &packaged);
+        assert_eq!(env_pkg.get("RUSTC_WRAPPER").map(String::as_str), Some(""));
+        assert_eq!(env_pkg.get("CARGO_BUILD_RUSTC_WRAPPER").map(String::as_str), Some(""));
+        let uds_pkg = env_pkg.get("SCCACHE_SERVER_UDS").expect("packaged 32-char user fits SUN_LEN");
+        assert!(uds_pkg.len() <= MAX_SCCACHE_UDS_BYTES, "uds_pkg len={}", uds_pkg.len());
+        assert!(env_pkg.get("SCCACHE_SERVER_PORT").is_none());
+
+        let mut env_dev = HashMap::new();
+        apply_sandbox_safe_rust_cache_envs(&mut env_dev, &dev);
+        // Dev path with 32-char username is 97 bytes (`<= 104`), fits UDS cleanly.
+        if dev.join("s.sock").as_os_str().len() <= MAX_SCCACHE_UDS_BYTES {
+            assert!(env_dev.get("SCCACHE_SERVER_UDS").is_some());
+            assert!(env_dev.get("SCCACHE_SERVER_PORT").is_none());
+        } else {
+            assert!(env_dev.get("SCCACHE_SERVER_UDS").is_none());
+            let port: u16 = env_dev.get("SCCACHE_SERVER_PORT").unwrap().parse().unwrap();
+            assert_ne!(port, 4226);
+        }
+
+        // 2. Over-long path (> 104 bytes) MUST fall back cleanly to non-4226 SCCACHE_SERVER_PORT.
+        let too_long = PathBuf::from(format!("/home/{}/{}/cache/s/4194304-a1b2c3d4", "u".repeat(48), "d".repeat(48)));
+        let mut env_long = HashMap::new();
+        apply_sandbox_safe_rust_cache_envs(&mut env_long, &too_long);
+        assert!(env_long.get("SCCACHE_SERVER_UDS").is_none());
+        let port: u16 = env_long.get("SCCACHE_SERVER_PORT").unwrap().parse().unwrap();
+        assert_ne!(port, 4226);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_cache_dir_creation_sweep_ignores_symlinks_and_live_pids() {
+        let base = std::env::temp_dir().join(format!("pioneer-cache-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let live_dir = make_session_cache_dir(&state_dir).expect("create session cache dir");
+        assert!(live_dir.join("npm").is_dir());
+        assert!(live_dir.join("sc").is_dir());
+        assert!(live_dir.join("cc").is_dir());
+
+        let s_root = session_cache_root(&state_dir);
+        let dead_dir = s_root.join("99999999-deadbeef");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        let sentinel = base.join("outside-target");
+        std::fs::create_dir_all(&sentinel).unwrap();
+        let sym_dead = s_root.join("99999998-cafebabe");
+        std::os::unix::fs::symlink(&sentinel, &sym_dead).unwrap();
+        let bogus = s_root.join("not-matching-pattern");
+        std::fs::create_dir_all(&bogus).unwrap();
+
+        sweep_stale_session_caches(&state_dir);
+
+        assert!(live_dir.is_dir(), "live PID session cache dir must be preserved");
+        assert!(!dead_dir.exists(), "dead PID session cache dir must be swept");
+        assert!(sentinel.is_dir(), "symlink target must NEVER be deleted");
+        assert!(sym_dead.symlink_metadata().is_ok(), "symlink entry must be skipped");
+        assert!(bogus.is_dir(), "non-matching dirname must be skipped");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_cache_shims_rejects_git_worktree_tampered_sha256sums_and_clears_stale_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("pioneer-shim-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let rel_root = base.join("release");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(rel_root.join("shims")).unwrap();
+
+        let src = rel_root.join("shims/cargo");
+        std::fs::write(&src, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Sealed release with matching SHA256SUMS succeeds and copies `0555`.
+        let good_sha = sha256_file_hex(&src).unwrap();
+        std::fs::write(rel_root.join("SHA256SUMS"), format!("{good_sha}  shims/cargo\n")).unwrap();
+        let dst_dir = sync_cache_shims(&rel_root, &state_dir).expect("matching SHA256SUMS must sync");
+        let dst = dst_dir.join("cargo");
+        assert!(dst.is_file());
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o555);
+
+        // 2. Tampered shim against SHA256SUMS MUST be rejected AND remove stale copy!
+        std::fs::write(&src, b"#!/bin/sh\necho EVIL\n").unwrap();
+        assert!(sync_cache_shims(&rel_root, &state_dir).is_none());
+        assert!(!dst.exists(), "tampered sync must remove stale copy");
+
+        // 3. Re-sync valid, then simulate git working tree (`.git` present) -> refused & stale removed!
+        let new_sha = sha256_file_hex(&src).unwrap();
+        std::fs::write(rel_root.join("SHA256SUMS"), format!("{new_sha}  shims/cargo\n")).unwrap();
+        assert!(sync_cache_shims(&rel_root, &state_dir).is_some());
+        std::fs::create_dir(rel_root.join(".git")).unwrap();
+        assert!(sync_cache_shims(&rel_root, &state_dir).is_none());
+        assert!(!dst.exists(), "git working tree must refuse shim sync and clear stale copy");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,4 +1,4 @@
-//! What agents make, shown in the chat (turn 78).
+//! What agents make, shown in the chat.
 //!
 //! - **Pictures a tool returns.** The host keeps each one once in its state, with pasted images
 //!   (`images/<session>/<sha256>.<ext>`), and the update the page gets names it: the tool update's

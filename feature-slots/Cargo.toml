@@ -1,0 +1,10 @@
+[package]
+name = "feature-slots"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Narrow data-driven contract crate isolating prototype feature crates from host internals"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -28,7 +28,7 @@
 //! | page → host | `host/review_decide` | host request | accept a file, or reject it (put back as before); result `Review` |
 //! | page → host | `host/open_in_editor` | host notification | open a file in the person's editor, at a line |
 //! | page → host | `host/dismiss_subagents` | host notification | take finished sub-agents off the rail (history stays) |
-//! | page → host | `host/showing_chats` | host notification | the chats this window shows in its panes now (none while the window is hidden); a chat shown in any window has no agents finished unseen, and its agents that finish then never count (turn 77) |
+//! | page → host | `host/showing_chats` | host notification | the chats this window shows in its panes now (none while the window is hidden); a chat shown in any window has no agents finished unseen, and its agents that finish then never count |
 //! | page → host | `host/history` | host request | a page of a session's recorded events (result `HistoryPage`) |
 //! | page → host | `host/shutdown` · `host/archive` · `host/rename` · `host/resume` · `host/keep_running` | host requests | stop a chat's agent (the chat stays); archive or restore (`archived`); the person's name (`name`, empty for the automatic one); start a shut-down chat again; Keep running on or off (`on`: never shut down for being idle) |
 //! | page → host | `host/recent` · `host/import` · `host/read_only` | host requests | Recent across the machine (Claude Code, Codex, terminal harness runs, Zed threads), paged; bring a Claude Code or Codex conversation in and start it; read a terminal run or Zed thread |
@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use agent_client_protocol_schema as acp;
-pub use devflags::DevFlags;
+pub use devflags::{DevFlags, FEATURE_DISABLED_CODE, FlagSpec, FlagTier, PrototypeInfo, UiSurface};
 
 /// The WebSocket's path on the host.
 pub const WS_PATH: &str = "/ws";
@@ -183,6 +183,8 @@ pub mod method {
     pub const HOST_PENDING: &str = "host/pending";
     pub const HOST_ANSWER_CHANGE: &str = "host/answer_change";
     pub const HOST_DISMISS_CHANGE: &str = "host/dismiss_change";
+    /// Isolated prototype feature RPC router (fail-closed with `-32004` when the flag is OFF).
+    pub const HOST_FEATURE_RPC: &str = "host/feature_rpc";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -422,6 +424,10 @@ pub struct Registry {
     /// sent when none is on, so the message is as it was before flags.
     #[serde(default, skip_serializing_if = "DevFlags::is_empty")]
     pub dev_flags: DevFlags,
+    /// Registered `FlagTier::Prototype` catalog sent on every build so Settings -> Prototypes renders
+    /// directly from `wire::devflags::KNOWN` without per-prototype edits to Settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prototype_catalog: Vec<PrototypeInfo>,
     /// How many times "Check agent harness" has found the agents again (behind `agent-guidance`): the page's button
     /// says it is checking until this moves. Not sent while 0, so the message is as before.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -524,7 +530,7 @@ pub struct HistoryPage {
     pub subagent: Option<SubagentAbout>,
 }
 
-/// `host/git` `List` result (turn 47): one entry of a folder in a session's folder, for `@` path
+/// `host/git` `List` result: one entry of a folder in a session's folder, for `@` path
 /// completion. Folders end the walk segment by segment.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PathEntry {
@@ -536,7 +542,7 @@ pub struct PathEntry {
     pub ignored: bool,
 }
 
-/// `host/git` `Attach` result (turn 47): a file pasted or dropped by its path (a file manager's
+/// `host/git` `Attach` result: a file pasted or dropped by its path (a file manager's
 /// `text/uri-list`), as the composer needs it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AttachFile {
@@ -585,12 +591,12 @@ pub struct Copied {
     pub suggestion: Option<String>,
 }
 
-/// The largest file uploaded from the browser (turn 48; bytes, before base64): base64 makes it
+/// The largest file uploaded from the browser (bytes, before base64): base64 makes it
 /// about 13.4 MB, under the socket's 16 MB frame.
 pub const MAX_UPLOAD: u64 = 10 * 1024 * 1024;
 /// The largest file copied into a folder from elsewhere on the machine.
 pub const MAX_COPY: u64 = 100 * 1024 * 1024;
-/// A Code view's folder that stands for every folder of the tab's project (turn 48).
+/// A Code view's folder that stands for every folder of the tab's project.
 pub const PROJECT_FOLDERS: &str = "@project";
 
 /// The largest image the composer takes (bytes, before base64).
@@ -776,11 +782,11 @@ pub struct Projects {
 pub struct Queued {
     pub id: String,
     pub text: String,
-    /// Its attachments (turn 47): images, files and `@` references, sent after the text. A message
+    /// Its attachments: images, files and `@` references, sent after the text. A message
     /// with attachments waits for the turn's end rather than being told mid-turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<agent_client_protocol_schema::v1::ContentBlock>,
-    /// Told to the running turn as new information (turn 46): shown "sent mid-turn", and never sent
+    /// Told to the running turn as new information: shown "sent mid-turn", and never sent
     /// again at the turn's end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mid_turn: bool,
@@ -795,7 +801,7 @@ pub struct Queued {
 pub struct QueueState {
     pub session_id: String,
     pub items: Vec<Queued>,
-    /// Why the queued messages could not be told to the running turn (turn 46), when they couldn't.
+    /// Why the queued messages could not be told to the running turn, when they couldn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -813,7 +819,7 @@ pub enum QueueOp {
     Drop { id: String },
     /// This message goes first, and the running turn is stopped (it is sent when the turn has ended).
     SendNow { id: String },
-    /// Tell the running turn now (turn 46): every queued message not yet told goes to the supervisor
+    /// Tell the running turn now: every queued message not yet told goes to the supervisor
     /// as new information at its next step (ACP `_session/steering`); running sub-agents go on.
     TellNow,
 }
@@ -1172,7 +1178,7 @@ pub enum Layout {
     Pane {
         id: String,
         session: Option<String>,
-        /// A Git or Code widget instead of a chat (turn 35); `None` is a chat pane.
+        /// A Git or Code widget instead of a chat; `None` is a chat pane.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         widget: Option<PaneWidget>,
         /// Pane lock: the list, Open… and links never replace what it shows. Kept with the
@@ -1258,7 +1264,7 @@ pub fn seq_of(n: &SessionNotification) -> Option<u64> {
     n.meta.as_ref()?.get("agentChat")?.get("seq")?.as_u64()
 }
 
-/// The host marked an update as told to a running turn (`_meta.agentChat.midTurn`, turn 46).
+/// The host marked an update as told to a running turn (`_meta.agentChat.midTurn`).
 /// The mail a recorded user chunk carries: the Gateway Service marks the chunk of a delivered
 /// message with `_meta.agentChatMail`, so the page draws it as mail, never as the owner's message.
 pub fn mail_of(c: &agent_client_protocol_schema::v1::ContentChunk) -> Option<mail::MailMeta> {
@@ -1358,7 +1364,7 @@ pub struct SessionEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering: Option<bool>,
     /// What its agent takes in a prompt besides text (`InitializeResponse.agentCapabilities.
-    /// promptCapabilities`: images, embedded files, turn 47); `None` until it has run.
+    /// promptCapabilities`: images, embedded files); `None` until it has run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_caps: Option<agent_client_protocol_schema::v1::PromptCapabilities>,
     /// A fork's parent: the chat it was forked from. `None` for every other chat.
@@ -1505,8 +1511,8 @@ pub struct SubagentEntry {
     /// form, until turn 111; kept for the records from then).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
-    /// It finished while no window showed its chat, and none has shown it since (turn 77): counted in
-    /// the chat's row as "n finished". (Turn 73's `new` is not read: agents recorded before count as seen.)
+    /// It finished while no window showed its chat, and none has shown it since: counted in
+    /// the chat's row as "n finished". (Earlier `new` is not read: agents recorded before count as seen.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unseen: bool,
     /// The agent lets the client cancel its current work (the subagents RFD: `capabilities.cancel` in its
@@ -1557,7 +1563,7 @@ impl SessionEntry {
         self.agents_working() + self.commands_working() > 0
     }
 
-    /// Its agents and commands that finished while no window showed it (turn 77): the chat row's "n finished".
+    /// Its agents and commands that finished while no window showed it: the chat row's "n finished".
     pub fn finished_unseen(&self) -> usize {
         self.subagents.iter().filter(|c| c.unseen && !c.dismissed && c.state != "running").count()
             + self.tasks.iter().filter(|t| t.unseen && !t.dismissed && !t.running()).count()
@@ -1602,7 +1608,7 @@ pub struct TaskEntry {
     /// said it ended: shown stopped, and back to running if the agent lists it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfollowed: bool,
-    /// It ended while no window showed its chat (turn 77's "n finished").
+    /// It ended while no window showed its chat ("n finished").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unseen: bool,
     /// Taken off the left list by the person ("clear"); its card stays in the thread.
@@ -1627,7 +1633,7 @@ impl TaskEntry {
 }
 
 /// The key under a card's `tool_call_update._meta` where the host puts a background command's state:
-/// the host lists a command its card's terminal leaves running past its turn (turn 111) and carries its state as an
+/// the host lists a command its card's terminal leaves running past its turn and carries its state as an
 /// update of the card (the record and every page get it, and a reload rebuilds the card from the record).
 pub const TASK_META: &str = "asyncTask";
 
@@ -1696,11 +1702,11 @@ pub struct FolderSettings {
     pub checkin_amber_min: Option<u32>,
     #[serde(default)]
     pub checkin_red_min: Option<u32>,
-    /// On the Folders list by the person (turn 37): `Some(true)` added (shown even with no chat
+    /// On the Folders list by the person: `Some(true)` added (shown even with no chat
     /// here), `Some(false)` taken off (hidden even with chats), `None` shown when it has chats.
     #[serde(default)]
     pub listed: Option<bool>,
-    /// When it was added to the list (RFC 3339; turn 41): the conversations found in it from before
+    /// When it was added to the list (RFC 3339): the conversations found in it from before
     /// then count as archived in Everything's view. `None` for a folder added before, which
     /// keeps showing them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1743,6 +1749,12 @@ pub struct AppSettings {
     pub dictation_instant_unfocused_space: bool,
     /// Settings › Safe-Share: the words and the copy choice every window shares.
     pub safe_share: safeshare::SafeShareSettings,
+    /// Settings › Harnesses: agent CPU/RAM/swap and Rust build-queue throttle preferences (`agent-build-governance`).
+    #[serde(default)]
+    pub governance: GovernanceSettings,
+    /// Persisted `prototype.<flag>` toggles from Settings -> Prototypes (always OFF unless enabled).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub prototype: std::collections::BTreeMap<String, bool>,
 }
 
 impl Default for AppSettings {
@@ -1757,8 +1769,108 @@ impl Default for AppSettings {
             dictation_hotkey: DictationHotkey::default(),
             dictation_instant_unfocused_space: true,
             safe_share: safeshare::SafeShareSettings::default(),
+            governance: GovernanceSettings::default(),
+            prototype: std::collections::BTreeMap::new(),
         }
     }
+}
+
+/// Agent resource governance & Rust build throttle preferences persisted in `settings.json`
+/// (`governance.*`, active when `agent-build-governance` is enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GovernanceSettings {
+    /// Preset: `"quiet"`, `"balanced"` (default), or `"fast"`.
+    pub preset: String,
+    /// Optional custom shared RAM hard cap percentage (`50..=85`; `None` uses preset default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_hard_pct: Option<u32>,
+    /// Optional custom swap spill cap in GB (`2..=8`; `None` uses preset default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_gb: Option<u32>,
+    /// Optional custom concurrent Rust build slots (`1..=4`; `None` uses preset default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_slots: Option<u32>,
+    /// Optional custom jobs per active Rust build (`1..=16`, server-clamped; `None` = Auto/preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_per_build: Option<u32>,
+    /// Agent Rust dev/test debug info mode: `"lean"` (line-tables-only, default) or `"project"`.
+    pub rust_debug: String,
+    /// Optional `mold` linker opt-in (only shown and applied when `mold` is detected on `PATH`).
+    pub use_mold: bool,
+}
+
+impl Default for GovernanceSettings {
+    fn default() -> Self {
+        Self {
+            preset: "balanced".to_owned(),
+            ram_hard_pct: None,
+            swap_gb: None,
+            build_slots: None,
+            jobs_per_build: None,
+            rust_debug: "lean".to_owned(),
+            use_mold: false,
+        }
+    }
+}
+
+/// Host-observed resource governance status and toolchain detection for Settings › Harnesses & About.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GovernanceAbout {
+    /// True when Linux systemd slice + per-agent scopes are active; false in Basic mode.
+    pub slice_active: bool,
+    /// Exact dash-free slice name (e.g. `pioneeragents.slice`, `pioneeragentstest.slice`).
+    pub slice_name: String,
+    /// Calm plain-English reason when running in Basic mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// Calm notice if the last live `systemctl set-property` call failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_warning: Option<String>,
+    /// Effective server-clamped limits currently applied.
+    pub effective_ram_soft_pct: u32,
+    pub effective_ram_hard_pct: u32,
+    pub effective_swap_gb: u32,
+    pub effective_build_slots: u32,
+    pub effective_jobs_per_build: u32,
+    pub max_jobs_allowed: u32,
+    /// Whether `cargo` was detected on this machine (`PATH` or `~/.cargo/bin/cargo`).
+    pub rust_detected: bool,
+    /// Compact detected Rust version (e.g. `"1.95.0"`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_version: Option<String>,
+    /// Whether `mold` was detected on `PATH`.
+    pub mold_detected: bool,
+    /// Whether the Gateway's read-only `cargo` shim is active and ready.
+    pub shim_ready: bool,
+    /// Always-ON probe: whether a local `sccache` server answered on `127.0.0.1:4226`.
+    pub host_sccache_detected: bool,
+    /// Effective slice CPUWeight (default 20).
+    pub cpu_weight: u32,
+    /// Nice increment applied to spawned agents (default 10).
+    pub nice_increment: i32,
+    /// Disk I/O priority label for Technical details (`"ionice -c 2 -n 7"` or `"not available"`).
+    pub ionice_summary: String,
+}
+
+/// Live local Rust build queue snapshot returned by `GET /api/build-queue/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildQueueSnapshot {
+    pub active_slots: usize,
+    pub max_slots: usize,
+    pub waiting_count: usize,
+    pub jobs_per_slot: usize,
+    pub active: Vec<ActiveSlotInfo>,
+}
+
+/// One active build slot shown in Settings › Harnesses (server-side Privacy Mode masked).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSlotInfo {
+    pub lease_id: u64,
+    pub label: String,
+    pub subcommand: String,
+    pub elapsed_secs: u64,
 }
 
 /// Push-to-talk hotkey for voice dictation (
@@ -2357,23 +2469,23 @@ pub struct MemoryInfo {
     pub launch_on: bool,
     /// Where captured chats go, in words.
     pub store: String,
-    /// This instance's store address, from its env file; `None`: it captures nothing (turn 55).
+    /// This instance's store address, from its env file; `None`: it captures nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// Why nothing is captured right now, in words, if so (turn 103): the env file turns it off,
+    /// Why nothing is captured right now, in words, if so: the env file turns it off,
     /// `~/.pioneer/config` names no Datalake Service, or the memory client is not installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why_not: Option<String>,
-    /// Each agent's capture route (turn 55).
+    /// Each agent's capture route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<MemoryRouteLine>,
-    /// The after-switch check, the last time it ran (turn 60): what isn't in the store up to its end.
+    /// The after-switch check, the last time it ran: what isn't in the store up to its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caught_up: Option<MemoryCaughtUp>,
-    /// Sends of our harness's chats waiting to be tried again (turn 56).
+    /// Sends of our harness's chats waiting to be tried again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<MemoryPending>,
-    /// The last sweep's answer, its warning whole (turn 56).
+    /// The last sweep's answer, its warning whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<MemorySweep>,
     /// With `memory-sweep-every-agent` on: whether the sweep asks every agent, or why it can't yet (memory's client
@@ -2386,7 +2498,7 @@ pub struct MemoryInfo {
     pub public_id_name: Option<String>,
 }
 
-/// A send that has not got in yet (turn 56).
+/// A send that has not got in yet.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemoryPending {
     pub id: String,
@@ -2397,7 +2509,7 @@ pub struct MemoryPending {
     pub next: String,
 }
 
-/// What the last sweep said (turn 56).
+/// What the last sweep said.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemorySweep {
     pub at: String,
@@ -2407,12 +2519,12 @@ pub struct MemorySweep {
     pub warning: String,
     /// Its report (JSON, as the client wrote it).
     pub report: String,
-    /// What the chat then sent of what it found, by outcome (turn 60: the chat sends it itself).
+    /// What the chat then sent of what it found, by outcome (the chat sends it itself).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sent: String,
 }
 
-/// The after-switch check (turn 60), read only: every Claude and Codex conversation on this machine
+/// The after-switch check, read only: every Claude and Codex conversation on this machine
 /// and every harness chat, against the store; anything not in it up to its end is listed.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemoryCaughtUp {
@@ -2478,7 +2590,7 @@ impl MemoryBehind {
     }
 }
 
-/// One agent's capture route, as Settings, Memory shows it (turn 55).
+/// One agent's capture route, as Settings, Memory shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemoryRouteLine {
     pub agent: String,
@@ -2544,6 +2656,275 @@ pub struct MemoryActionResult {
     pub pass: Option<MemoryPassStatus>,
 }
 
+/// One warning entry inside `storage_health.warnings`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StorageHealthWarning {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Extracted `storage_health` object from Datalake `GET /health`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StorageHealth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub checked_at_unix: Option<i64>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub live_bytes: u64,
+    #[serde(default)]
+    pub bloat_ratio: f64,
+    #[serde(default)]
+    pub table_count: u32,
+    #[serde(default)]
+    pub stale_tags: Vec<String>,
+    #[serde(default)]
+    pub has_fresh_tag: bool,
+    #[serde(default)]
+    pub missing_from_catalog: Vec<String>,
+    #[serde(default)]
+    pub local_free_gib: Option<f64>,
+    #[serde(default)]
+    pub seaweedfs_garbage_bytes: Option<u64>,
+    #[serde(default)]
+    pub seaweedfs_max_volume_garbage_pct: Option<f64>,
+    #[serde(default)]
+    pub warnings: Vec<StorageHealthWarning>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Gateway response for `GET /api/memory/storage-health`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StorageHealthResponse {
+    pub available: bool,
+    #[serde(default)]
+    pub storage_health: Option<StorageHealth>,
+}
+
+/// Snapshot retention counts (`daily` and `weekly`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRetention {
+    #[serde(default = "default_retention_daily")]
+    pub daily: u32,
+    #[serde(default = "default_retention_weekly")]
+    pub weekly: u32,
+}
+
+fn default_retention_daily() -> u32 {
+    7
+}
+
+fn default_retention_weekly() -> u32 {
+    4
+}
+
+impl Default for BackupRetention {
+    fn default() -> Self {
+        Self {
+            daily: default_retention_daily(),
+            weekly: default_retention_weekly(),
+        }
+    }
+}
+
+/// Live progress reported while a Memory backup is running.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BackupProgress {
+    #[serde(default, alias = "stage")]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub tables_done: Option<u32>,
+    #[serde(default)]
+    pub tables_total: Option<u32>,
+    #[serde(default, alias = "percent")]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub bytes_written: Option<u64>,
+    #[serde(default)]
+    pub elapsed_s: Option<u64>,
+}
+
+/// Receipt of the most recent completed or failed Memory backup.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BackupLast {
+    #[serde(default)]
+    pub started: Option<String>,
+    #[serde(default)]
+    pub finished: Option<String>,
+    #[serde(default)]
+    pub seconds: Option<u64>,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub tables: Option<u32>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One verified or recorded snapshot entry inside `backup/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BackupSnapshot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Cached backup status returned by Datalake `GET /backup/status` and proxied by Gateway.
+/// Accepts both nested (`retention`, `progress`, `last`) and flat fields for forward compatibility.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MemoryBackupStatus {
+    #[serde(default)]
+    pub store_id: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub started: Option<String>,
+    #[serde(default)]
+    pub destination: Option<String>,
+    #[serde(default)]
+    pub destination_reachable: Option<bool>,
+    #[serde(default)]
+    pub destination_free_gib: Option<f64>,
+    #[serde(default)]
+    pub permissions_enforced: Option<bool>,
+    #[serde(default)]
+    pub schedule: Option<String>,
+    #[serde(default)]
+    pub next_scheduled: Option<String>,
+    #[serde(default)]
+    pub retention: Option<BackupRetention>,
+    #[serde(default)]
+    pub retention_daily: Option<u32>,
+    #[serde(default)]
+    pub retention_weekly: Option<u32>,
+    #[serde(default)]
+    pub progress: Option<BackupProgress>,
+    #[serde(default, alias = "stage")]
+    pub phase: Option<String>,
+    #[serde(default, alias = "percent")]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub tables_done: Option<u32>,
+    #[serde(default)]
+    pub tables_total: Option<u32>,
+    #[serde(default)]
+    pub bytes_written: Option<u64>,
+    #[serde(default)]
+    pub elapsed_s: Option<u64>,
+    #[serde(default)]
+    pub last: Option<BackupLast>,
+    #[serde(default)]
+    pub last_backup: Option<BackupLast>,
+    #[serde(default)]
+    pub snapshots: Vec<BackupSnapshot>,
+}
+
+impl MemoryBackupStatus {
+    pub fn effective_schedule(&self) -> &str {
+        match self.schedule.as_deref() {
+            Some("daily") => "daily",
+            _ => "off",
+        }
+    }
+
+    pub fn effective_retention(&self) -> BackupRetention {
+        let base = self.retention.clone().unwrap_or_default();
+        BackupRetention {
+            daily: self.retention_daily.unwrap_or(base.daily),
+            weekly: self.retention_weekly.unwrap_or(base.weekly),
+        }
+    }
+
+    pub fn effective_phase(&self) -> Option<&str> {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.phase.as_deref())
+            .or(self.phase.as_deref())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn effective_detail(&self) -> Option<&str> {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.detail.as_deref())
+            .or(self.detail.as_deref())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn effective_tables_done(&self) -> Option<u32> {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.tables_done)
+            .or(self.tables_done)
+    }
+
+    pub fn effective_tables_total(&self) -> Option<u32> {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.tables_total)
+            .or(self.tables_total)
+    }
+
+    pub fn effective_bytes_written(&self) -> Option<u64> {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.bytes_written)
+            .or(self.bytes_written)
+    }
+
+    pub fn effective_elapsed_s(&self) -> Option<u64> {
+        self.progress
+            .as_ref()
+            .and_then(|p| p.elapsed_s)
+            .or(self.elapsed_s)
+    }
+
+    pub fn effective_progress_pct(&self) -> u8 {
+        if let Some(pct) = self
+            .progress
+            .as_ref()
+            .and_then(|p| p.progress_pct)
+            .or(self.progress_pct)
+        {
+            return pct.min(100);
+        }
+        if let (Some(done), Some(total)) = (self.effective_tables_done(), self.effective_tables_total()) {
+            if total > 0 {
+                return ((u64::from(done) * 100) / u64::from(total)).min(100) as u8;
+            }
+        }
+        0
+    }
+
+    pub fn effective_last(&self) -> Option<&BackupLast> {
+        self.last.as_ref().or(self.last_backup.as_ref())
+    }
+}
+
 /// The host's own facts, for About and releases, Dictation and Memory.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostAbout {
@@ -2568,6 +2949,9 @@ pub struct HostAbout {
     /// The allowed hosts (Settings › Gateway): saved, running, and what is always allowed.
     #[serde(default)]
     pub gateway: GatewayHosts,
+    /// Agent resource governance, Rust/mold detection, and host sccache notice (Settings › Harnesses & About).
+    #[serde(default)]
+    pub governance: GovernanceAbout,
 }
 
 /// The Gateway's allowed hosts: `gateway.allowed_hosts` in `~/.pioneer/config`, read at
@@ -2768,8 +3152,11 @@ pub fn app_setting_path(key: &str) -> Option<Vec<String>> {
         let (id, field) = rest.rsplit_once('.')?;
         return (!id.is_empty() && ["on", "start_mode", "model", "effort", "folder", "terms_seen"].contains(&field)).then(|| vec!["agents".into(), id.into(), field.into()]);
     }
+    if let Some(flag) = key.strip_prefix("prototype.") {
+        return (!flag.is_empty() && !flag.contains('.')).then(|| vec!["prototype".into(), flag.into()]);
+    }
     let (sec, field) = key.split_once('.')?;
-    (["appearance", "folding", "chat", "switches", "safe_share"].contains(&sec) && !field.contains('.')).then(|| vec![sec.into(), field.into()])
+    (["appearance", "folding", "chat", "switches", "safe_share", "governance"].contains(&sec) && !field.contains('.')).then(|| vec![sec.into(), field.into()])
 }
 
 /// The per-key changes from `before` to `after` (the Editor's whole-settings change, made per key).
@@ -2795,7 +3182,7 @@ pub struct PaneWidget {
     pub at: Option<u32>,
 }
 
-/// A widget's kind: its id in the page's widget registry ("git", "code", …; turn 39). A string, so a
+/// A widget's kind: its id in the page's widget registry ("git", "code", …). A string, so a
 /// new widget needs no change here or to what is saved.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2912,11 +3299,11 @@ pub enum GitRequest {
     Write { folder: String, path: String, text: String },
     SetCheckin { folder: String, amber_min: u32, red_min: u32 },
     /// One folder's entries in `folder` (`dir` relative, "" for the folder itself), for `@` path
-    /// completion (turn 47). Result: `Vec<PathEntry>`.
+    /// completion. Result: `Vec<PathEntry>`.
     List { folder: String, dir: String },
-    /// Files pasted or dropped by their absolute paths (turn 47). Result: `Vec<AttachFile>`.
+    /// Files pasted or dropped by their absolute paths. Result: `Vec<AttachFile>`.
     Attach { folder: String, paths: Vec<String> },
-    /// A file the browser gave without a path (turn 48), its bytes in base64, kept with the chat in
+    /// A file the browser gave without a path, its bytes in base64, kept with the chat in
     /// the host's state. Result: `Uploaded`.
     Upload { folder: String, session: String, name: String, mime: String, data: String },
     /// An image for the tray, its bytes in base64, kept with the chat in the host's state
@@ -3573,7 +3960,7 @@ pub enum HostToPage {
     AutoAnswered(AutoAnswered),
     /// `host/settings`: the app-wide settings and the host's facts.
     Settings(SettingsState),
-    /// `host/pending`: the changes waiting on a person's Allow (turn 99).
+    /// `host/pending`: the changes waiting on a person's Allow.
     Pending(PendingList),
     /// `host/memory_changed`: a session's blocks in the memory may have changed.
     MemoryChanged(MemoryChanged),
@@ -3632,7 +4019,7 @@ pub enum PageToHost {
     /// `host/permissions_op` (`pioneer-permission-overrides`): one change to Pioneer's overrides; the answer says
     /// whether it was held for the person's Allow (`{"held": [id]}`), or why it was refused.
     Permissions { id: RequestId, op: perms::PermissionsOp },
-    /// `host/showing_chats` (notification, turn 77): the chats this window shows now, every pane of its
+    /// `host/showing_chats` (notification): the chats this window shows now, every pane of its
     /// open tab (empty while the window is hidden). Sent whenever that changes and on connect.
     ShowingChats { sessions: Vec<String> },
     /// `host/history`.
@@ -3650,7 +4037,7 @@ pub enum PageToHost {
     Archive { id: RequestId, session_id: String, archived: bool },
     /// `host/rename`: the person's name for a chat; `None` or empty brings back the automatic one.
     Rename { id: RequestId, session_id: String, name: Option<String> },
-    /// `host/icon` (turn 108): the chat's icon set to an emoji or a picture; `None` removes it. A value
+    /// `host/icon`: the chat's icon set to an emoji or a picture; `None` removes it. A value
     /// that is not one emoji, or bytes that are not a picture, are refused.
     SetIcon { id: RequestId, session_id: String, icon: Option<icon::IconInput> },
     /// `host/resume`: start a shut-down chat's agent again (`session/load`), ready to carry on.
@@ -3668,7 +4055,7 @@ pub enum PageToHost {
     Rewind { id: RequestId, session_id: String, seq: u64 },
     /// `host/project` (notification): one change to the shared projects.
     Project(ProjectOp),
-    /// `host/folder_listed` (notification, turn 37): a folder added to the Folders list (`true`) or
+    /// `host/folder_listed` (notification): a folder added to the Folders list (`true`) or
     /// taken off it (`false`); no conversation is touched.
     FolderListed { path: String, listed: bool },
     /// `host/save_layout` (notification): this window's tabs and layouts as they are now.
@@ -3682,11 +4069,11 @@ pub enum PageToHost {
     /// `host/import`: bring a Claude Code or Codex conversation into this manager and start it
     /// (`session/load` in its own folder). Result: its `SessionEntry`.
     Import { id: RequestId, source: String, session_id: String },
-    /// `host/steer` (turn 46): the host's own command to a chat's agent, never sent by a page: tell the
+    /// `host/steer`: the host's own command to a chat's agent, never sent by a page: tell the
     /// running turn `text` now (ACP `_session/steering`). A page asks with `QueueOp::TellNow`.
     /// `prompt`: the words and what they carry, images with their bytes, as a prompt's are.
     Steer { session_id: String, text: String, prompt: Vec<agent_client_protocol_schema::v1::ContentBlock> },
-    /// `host/bring_in` (turn 41): bring a Claude Code or Codex conversation in as a shut-down chat,
+    /// `host/bring_in`: bring a Claude Code or Codex conversation in as a shut-down chat,
     /// starting nothing; its folder joins the folders. Result: its `SessionEntry`.
     BringIn { id: RequestId, source: String, session_id: String },
     /// `host/read_only`: a terminal run's or a Zed thread's messages, to read. Result: `HistoryPage`.
@@ -3700,7 +4087,7 @@ pub enum PageToHost {
     SetSettings { id: RequestId, request: SetSettings },
     /// `host/set_folder_prefs` (notification): a folder's own folding (`None`: app-wide).
     SetFolderPrefs { folder: String, subagents: Option<WhenDone>, tools: Option<WhenDone> },
-    /// `host/answer_change` (turn 99): Allow or Refuse a pending change, with its one-time token.
+    /// `host/answer_change`: Allow or Refuse a pending change, with its one-time token.
     AnswerChange { id: RequestId, request: AnswerChange },
     /// `host/dismiss_change` (notification): put away an expired pending change.
     DismissChange { pending: String },
@@ -3709,6 +4096,17 @@ pub enum PageToHost {
     /// `host/check_agents` (notification, behind `agent-guidance`): find the agents and their sign-in again; the
     /// registry follows, its `agents_checked` one more.
     CheckAgents,
+    /// `host/feature_rpc`: dispatch one RPC call to an isolated prototype feature handler.
+    FeatureRpc { id: RequestId, request: FeatureRpcCall },
+}
+
+/// `host/feature_rpc` params: route one call to a registered feature slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeatureRpcCall {
+    pub flag: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
 }
 
 /// A frame that is not one of this socket's messages.
@@ -3907,6 +4305,7 @@ impl PageToHost {
             Self::DismissChange { pending } => notification(method::HOST_DISMISS_CHANGE, json!({ "pending": pending })),
             Self::Mail { id, op } => request(id, method::HOST_MAIL, op),
             Self::CheckAgents => notification(method::HOST_CHECK_AGENTS, json!({})),
+            Self::FeatureRpc { id, request: r } => request(id, method::HOST_FEATURE_RPC, r),
             Self::DismissSubagents { session_id, children } => notification(
                 method::HOST_DISMISS_SUBAGENTS,
                 json!({ "sessionId": session_id, "children": children }),
@@ -4019,6 +4418,7 @@ impl PageToHost {
             (Some(method::HOST_DISMISS_CHANGE), None) => Ok(Self::DismissChange { pending: str_param(&f, "pending")? }),
             (Some(method::HOST_MAIL), Some(id)) => Ok(Self::Mail { id: id.clone(), op: params(&f)? }),
             (Some(method::HOST_CHECK_AGENTS), None) => Ok(Self::CheckAgents),
+            (Some(method::HOST_FEATURE_RPC), Some(id)) => Ok(Self::FeatureRpc { id: id.clone(), request: params(&f)? }),
             (Some(method::HOST_SET_FOLDER_PREFS), None) => Ok(Self::SetFolderPrefs {
                 folder: str_param(&f, "folder")?,
                 subagents: f.params.get("subagents").cloned().map(serde_json::from_value).transpose().map_err(bad)?.flatten(),
@@ -4338,6 +4738,7 @@ mod tests {
             machine_folders: vec![],
             homes: vec![],
             dev_flags: DevFlags::none(),
+            prototype_catalog: vec![],
             agents_checked: 0,
             sources: vec![],
             read_only_sources: vec![],
@@ -4506,7 +4907,7 @@ mod tests {
         e.aliases.push(SessionId::new("a1:generation:2"));
         e.aliases.push(SessionId::new("a1:generation:3"));
         assert_eq!((e.runs(), e.latest().0.to_string()), (3, "a1:generation:3".to_owned()));
-        // Old records read as before: not background, not unseen; turn 73's "new" counts as seen.
+        // Old records read as before: not background, not unseen; earlier "new" counts as seen.
         let old: SubagentEntry = serde_json::from_value(json!({"session_id": "a", "title": "t", "state": "idle", "started_at": ""})).unwrap();
         assert!(!old.background && !old.unseen);
         assert!(serde_json::to_value(&old).unwrap().get("unseen").is_none());
@@ -4555,6 +4956,28 @@ mod tests {
         // App setting paths & diffs.
         assert_eq!(app_setting_path("dictation.hotkey"), Some(vec!["dictation_hotkey".into()]));
         assert_eq!(app_setting_path("dictation.instant_unfocused_space"), Some(vec!["dictation_instant_unfocused_space".into()]));
+        assert_eq!(app_setting_path("prototype.roll-agent-preview"), Some(vec!["prototype".into(), "roll-agent-preview".into()]));
+        assert_eq!(app_setting_path("prototype."), None);
+        assert_eq!(app_setting_path("prototype.a.b"), None);
+
+        let before = AppSettings::default();
+        let mut after = before.clone();
+        after.prototype.insert(devflags::ROLL_AGENT_PREVIEW.into(), true);
+        let diff = settings_changes(&before, &after);
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].key, format!("prototype.{}", devflags::ROLL_AGENT_PREVIEW));
+        assert_eq!(diff[0].value, Some(json!(true)));
+
+        let rpc = PageToHost::FeatureRpc {
+            id: RequestId::Number(9),
+            request: FeatureRpcCall {
+                flag: devflags::ROLL_AGENT_PREVIEW.into(),
+                method: "settings".into(),
+                params: json!({}),
+            },
+        };
+        let frame = rpc.to_frame();
+        assert_eq!(PageToHost::from_frame(&frame).unwrap(), rpc);
         let mut next = old.clone();
         next.dictation_hotkey = DictationHotkey::right_alt();
         next.dictation_instant_unfocused_space = false;

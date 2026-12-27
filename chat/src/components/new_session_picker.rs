@@ -23,9 +23,9 @@ pub fn NewSessionPicker(
     on_close: EventHandler<()>,
     /// The open tab's project: its name and folders, offered first.
     #[props(default)] project: Option<(String, Vec<String>)>,
-    /// The folder to start in ("New session here", turn 38): straight to the agent.
+    /// The folder to start in ("New session here"): straight to the agent.
     #[props(default)] start_folder: Option<String>,
-    /// "change" goes back to the one folder chooser (turn 40) rather than this picker's own step.
+    /// "change" goes back to the one folder chooser rather than this picker's own step.
     #[props(default)] on_change: Option<EventHandler<()>>,
 ) -> Element {
     let mut folder = use_signal(move || start_folder.clone());
@@ -214,7 +214,7 @@ pub fn NewSessionPicker(
                                             AgentIcon { kind: a.kind }
                                             "{a.label}"
                                             if let Some(words) = a.availability.install_words() {
-                                                // The person's own agent missing or too old (turn 100): installing it is the install's.
+                                                // The person's own agent missing or too old: installing it is the install's.
                                                 span { class: "agent-state ml-auto text-yellow text-[11.5px]", "{words}" }
                                             } else if let Some(si) = &a.sign_in {
                                                 if si.signed_in {

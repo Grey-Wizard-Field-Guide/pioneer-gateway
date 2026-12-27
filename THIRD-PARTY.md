@@ -125,6 +125,7 @@ Each part's own licence files are in `licences/<name>-<version>/` where it ships
 | dioxus-devtools | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
 | dioxus-devtools-types | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
 | dioxus-document | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
+| dioxus-flow | Rust crate | 0.1.3 | MIT OR Apache-2.0 | https://github.com/XiangpengHao/dioxus-flow | yes |
 | dioxus-fullstack | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
 | dioxus-fullstack-core | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
 | dioxus-fullstack-macro | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
@@ -172,6 +173,7 @@ Each part's own licence files are in `licences/<name>-<version>/` where it ships
 | futures-macro | Rust crate | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs | yes |
 | futures-sink | Rust crate | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs | yes |
 | futures-task | Rust crate | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs | yes |
+| futures-timer | Rust crate | 3.0.4 | MIT/Apache-2.0 | https://github.com/async-rs/futures-timer | yes |
 | futures-util | Rust crate | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs | yes |
 | generational-box | Rust crate | 0.7.10 | MIT OR Apache-2.0 | https://github.com/DioxusLabs/dioxus/ | yes |
 | generic-array | Rust crate | 0.14.7 | MIT | https://github.com/fizyk20/generic-array.git | yes |

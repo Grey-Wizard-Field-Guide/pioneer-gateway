@@ -227,7 +227,8 @@ fn by_clean_core(
                 &state.projects,
                 &home,
                 effective_devices,
-            );
+            )
+            .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(def.footprint));
             &owned_model
         }
     };
@@ -319,7 +320,7 @@ fn by_clean_core(
             }
         }
         TriageDecision::Prompt { card, break_glass: Some(bg), .. } if bg.hard_block => {
-            if host.dev_flags.on(wire::devflags::PERM_AUTO_DENY_SECRET_ROOTS) {
+            if host.flag_on(wire::devflags::PERM_AUTO_DENY_SECRET_ROOTS) {
                 // Lock-In #2: fail-closed RejectOnce (or Cancelled if RejectOnce is absent from req.options).
                 let reject = option_of(&req, PermissionOptionKind::RejectOnce)
                     .unwrap_or_else(|| RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
@@ -740,7 +741,7 @@ impl AgentConnection {
         alias: Option<Alias>,
     ) -> Result<(Self, SessionEntry), AgentError> {
         // The person's own agent missing or too old: it is never started (its adapter would start its
-        // bundled copy instead; turn 100).
+        // bundled copy instead).
         if let Some(why) = spec.entry.availability.install_words() {
             return Err(AgentError(format!("{} can't start: {why}", spec.def().look.name), None));
         }
@@ -901,6 +902,14 @@ impl AgentConnection {
                     Ok(exe) => match crate::sandbox::install_pre_tool_hook(hook, isolated_dir.as_deref(), &home, &exe) {
                         Ok(_) => {
                             launch_envs.insert(hook.env_var.to_owned(), "1".to_owned());
+                            if let Open::Load(ref sid) = open
+                                && crate::sandbox::is_valid_session_scratch_id(sid.0.as_ref())
+                            {
+                                launch_envs.insert(
+                                    crate::sandbox::VERIFIED_SESSION_ENV_VAR.to_owned(),
+                                    sid.0.to_string(),
+                                );
+                            }
                         }
                         Err(e) => {
                             eprintln!("sandbox: failed to install pre-tool security hook for {}: {e}", def.id);
@@ -979,10 +988,131 @@ impl AgentConnection {
                 fp.ro_paths.push(resolved_checkout);
             }
         }
-        let footprint_rw = fp.rw_paths.clone();
-        let footprint_ro = fp.ro_paths.clone();
         let mut sandbox_active_in_process = false;
         let mut frozen_access_model: Option<Arc<crate::sandbox::SessionAccessModel>> = None;
+        // Allocate owner-only disk-backed per-session cache (`<data>/cache/s/<pid>-<8hex>/`) BEFORE
+        // sandbox wrapping so Landlock admits only this single session folder (never `/tmp` RAM)
+        // and `TempDirGuard` cleans it up even if wrapping or spawn fails.
+        let npm_cache_guard = match crate::agent::make_session_cache_dir(&host.state_dir) {
+            Ok(session_cache) => {
+                crate::agent::apply_sandbox_safe_rust_cache_envs(&mut launch_envs, &session_cache);
+                if !fp.rw_paths.contains(&session_cache) {
+                    fp.rw_paths.push(session_cache.clone());
+                }
+                TempDirGuard(Some(session_cache))
+            }
+            Err(e) => {
+                eprintln!("cache: failed to create disk session cache dir ({e}); disabling external RUSTC_WRAPPER only");
+                launch_envs.insert("RUSTC_WRAPPER".to_owned(), String::new());
+                launch_envs.insert("CARGO_BUILD_RUSTC_WRAPPER".to_owned(), String::new());
+                TempDirGuard(None)
+            }
+        };
+
+        // `agent-build-governance` (0.1.2, ON in Test, OFF in Prod):
+        // Mount `<data>/cache/shims` READ_EXEC, prepend it to PATH, mint a narrow per-session
+        // build-slot token, apply lean dev/test debug info & optional mold linker, and compute
+        // dynamic active-agent fallback jobs. Flag OFF preserves 100% legacy spawn parity.
+        let gov_on = host.flag_on(wire::devflags::AGENT_BUILD_GOVERNANCE);
+        let gov_settings = app_settings.governance.clone();
+        static SPAWN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let provisional_key = format!(
+            "spawn-{}-{}",
+            crate::now_ms(),
+            SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut build_token_guard: Option<Arc<BuildSessionGuard>> = None;
+        if gov_on {
+            {
+                let gov_mgr = Arc::clone(&host.governance);
+                let gov_cfg = gov_settings.clone();
+                let _ = tokio::task::spawn_blocking(move || gov_mgr.ensure_probed(&gov_cfg)).await;
+            }
+            let active_agents = host.connections.read().await.len().saturating_add(1);
+            let limits = host.governance.effective_limits(&gov_settings);
+            let fallback_jobs = limits.fallback_jobs_for_active_agents(active_agents);
+            crate::governance::apply_lean_rust_debug_envs(&mut launch_envs, &gov_settings);
+            if gov_settings.use_mold {
+                if let Some(mold_abs) = host.governance.mold_path() {
+                    crate::governance::apply_mold_rustflags(&mut launch_envs, mold_abs);
+                }
+            }
+            let shim_active = host.governance.rust_detected
+                && host.cache_shims_dir.as_ref().is_some_and(|d| d.join("cargo").is_file());
+            if shim_active {
+                let shims_dir = host.cache_shims_dir.clone().expect("checked above");
+                if !fp.ro_paths.contains(&shims_dir) {
+                    fp.ro_paths.push(shims_dir.clone());
+                }
+                let shims_str = shims_dir.display().to_string();
+                let current_path = launch_envs
+                    .get("PATH")
+                    .cloned()
+                    .or_else(|| std::env::var("PATH").ok())
+                    .unwrap_or_default();
+                let new_path = if current_path.split(':').next() == Some(shims_str.as_str()) {
+                    current_path
+                } else if current_path.is_empty() {
+                    shims_str
+                } else {
+                    format!("{shims_str}:{current_path}")
+                };
+                launch_envs.insert("PATH".to_owned(), new_path);
+                let token = host.build_queue.mint_token(&provisional_key, &spec.entry.label);
+                launch_envs.insert(crate::build_queue::BUILD_SLOT_TOKEN_ENV.to_owned(), token.clone());
+                launch_envs.insert(
+                    crate::build_queue::BUILD_SLOT_URL_ENV.to_owned(),
+                    format!("http://127.0.0.1:{}/build-slot/acquire", host.about.port),
+                );
+                launch_envs.insert(
+                    crate::build_queue::DEFAULT_CARGO_BUILD_JOBS_ENV.to_owned(),
+                    fallback_jobs.to_string(),
+                );
+                // Leave `CARGO_BUILD_JOBS` unset unless user/host explicitly set `PIONEER_AGENT_CARGO_BUILD_JOBS`
+                // so live build-slot `jobs` take effect immediately on Preset switches without restart.
+                if let Ok(explicit_override) = std::env::var("PIONEER_AGENT_CARGO_BUILD_JOBS") {
+                    if !launch_envs.contains_key("CARGO_BUILD_JOBS")
+                        && std::env::var_os("CARGO_BUILD_JOBS").is_none()
+                    {
+                        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+                        let resolved = crate::agent::resolve_default_cargo_build_jobs(
+                            Some(explicit_override.as_str()),
+                            cores,
+                        );
+                        launch_envs.insert("CARGO_BUILD_JOBS".to_owned(), resolved);
+                    }
+                }
+                build_token_guard = Some(Arc::new(BuildSessionGuard::new(
+                    Arc::clone(&host.build_queue),
+                    Some(token),
+                    Arc::clone(&host.governance),
+                    provisional_key.clone(),
+                )));
+            } else {
+                // Shim unavailable or Rust not detected: leave PATH untouched and apply dynamic fallback jobs.
+                if !launch_envs.contains_key("CARGO_BUILD_JOBS")
+                    && std::env::var_os("CARGO_BUILD_JOBS").is_none()
+                {
+                    let explicit_override = std::env::var("PIONEER_AGENT_CARGO_BUILD_JOBS").ok();
+                    let chosen = match explicit_override.as_deref() {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+                            crate::agent::resolve_default_cargo_build_jobs(Some(raw), cores)
+                        }
+                        _ => fallback_jobs.to_string(),
+                    };
+                    launch_envs.insert("CARGO_BUILD_JOBS".to_owned(), chosen);
+                }
+                build_token_guard = Some(Arc::new(BuildSessionGuard::new(
+                    Arc::clone(&host.build_queue),
+                    None,
+                    Arc::clone(&host.governance),
+                    provisional_key.clone(),
+                )));
+            }
+        }
+        let footprint_rw = fp.rw_paths.clone();
+        let footprint_ro = fp.ro_paths.clone();
         let (final_program, final_args) = if sandbox_on {
             let worktrees = crate::risk::worktrees_cached(folder_path);
             // Ensure declared top-level JSON state files directly inside `$HOME` (e.g. a fresh install's
@@ -1007,7 +1137,8 @@ impl AgentConnection {
                 &projects,
                 &home,
                 effective_devices,
-            );
+            )
+            .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(def.footprint));
             let mut profile = access_model.to_sandbox_profile();
             // Ensure the agent program itself (including symlink targets like `node_modules/.bin/*`,
             // `mise` shims, or uv-managed CPython prefixes `.../cpython-3.13-.../{bin,lib}`) is
@@ -1048,16 +1179,6 @@ impl AgentConnection {
                     if host.sandbox.info.kind != wire::perms::SandboxKind::None {
                         sandbox_active_in_process = true;
                         frozen_access_model = Some(Arc::new(access_model));
-                        // Give confined chats a per-session temp npm cache so `~/.npm/_npx` stays read-only.
-                        if !launch_envs.contains_key("npm_config_cache") {
-                            let npm_tmp = std::env::temp_dir().join(format!(
-                                "pioneer-npm-cache-{}-{}",
-                                std::process::id(),
-                                crate::now_ms()
-                            ));
-                            let _ = std::fs::create_dir_all(&npm_tmp);
-                            launch_envs.insert("npm_config_cache".into(), npm_tmp.display().to_string());
-                        }
                         (wrapped_prog.display().to_string(), wrapped_args)
                     } else {
                         let (cp, ca) = crate::sandbox::wrap_clean_env(std::path::Path::new(program), &launch_args);
@@ -1074,9 +1195,40 @@ impl AgentConnection {
             let (cp, ca) = crate::sandbox::wrap_clean_env(std::path::Path::new(program), &launch_args);
             (cp.display().to_string(), ca)
         };
+        if !gov_on {
+            crate::agent::ensure_default_cargo_build_jobs(&mut launch_envs);
+        }
+        let (final_program, final_args) = if gov_on {
+            let (io_prog, io_args) = crate::governance::wrap_with_ionice(&final_program, final_args);
+            crate::agent::wrap_with_nice(&io_prog, io_args, crate::agent::AGENT_CHILD_NICE_INCREMENT)
+        } else {
+            crate::agent::wrap_with_nice(
+                &final_program,
+                final_args,
+                crate::agent::AGENT_CHILD_NICE_INCREMENT,
+            )
+        };
         let label = spec.entry.label.clone();
-        let make_process = move || {
-            let config = AcpAgentConfig::new(&final_program).args(final_args.clone()).envs(launch_envs.clone());
+        let gov_for_proc = Arc::clone(&host.governance);
+        let gov_settings_proc = gov_settings.clone();
+        let scope_key_proc = provisional_key.clone();
+        let make_process = move |use_scope: bool| {
+            let (spawn_prog, spawn_args) = if gov_on && use_scope {
+                match gov_for_proc.wrap_for_spawn(
+                    &gov_settings_proc,
+                    &scope_key_proc,
+                    &final_program,
+                    &final_args,
+                ) {
+                    Some((p, a, _unit)) => (p, a),
+                    None => (final_program.clone(), final_args.clone()),
+                }
+            } else {
+                (final_program.clone(), final_args.clone())
+            };
+            let config = AcpAgentConfig::new(&spawn_prog)
+                .args(spawn_args)
+                .envs(launch_envs.clone());
             let label = label.clone();
             AcpAgent::new(config).with_debug(move |line, dir| {
                 if matches!(dir, LineDirection::Stderr) {
@@ -1094,6 +1246,7 @@ impl AgentConnection {
         let held: Arc<Mutex<Option<SessionId>>> = Arc::default();
         let (held_r, held_end, host_end) = (held.clone(), held.clone(), host.clone());
         let held_p = held.clone();
+        let held_n = held.clone();
         // The fork's copied history ends at this number, for a fork.
         type Ready = (SessionId, Option<SessionModeState>, Option<Vec<SessionConfigOption>>, bool, agent_client_protocol_schema::v1::PromptCapabilities, Option<u64>);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<Ready, AgentError>>();
@@ -1127,9 +1280,16 @@ impl AgentConnection {
             Open::Load(sid) if chat_id.is_some() => Some(sid.0.to_string()),
             _ => None,
         }));
+        // Host-verified wire session identity for per-session scratch carve-outs: recorded ONLY from
+        // this connection's own session-creation/load paths (never from agent-announced IDs).
+        let verified_wire_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(match &open {
+            Open::Load(sid) => Some(sid.0.to_string()),
+            _ => None,
+        }));
         let (wire_n, chat_n) = (wire_sid.clone(), chat_id.clone());
         let (wire_p, chat_p) = (wire_sid.clone(), chat_id.clone());
         let (wire_r, chat_r) = (wire_sid.clone(), chat_id.clone());
+        let (verified_wire_p, verified_wire_r) = (verified_wire_sid.clone(), verified_wire_sid.clone());
         let host_n = host.clone();
         // Whose pages its replies name (B14): this chat's agent's.
         let shows_n = crate::vis::Shows::of(Some(def));
@@ -1176,6 +1336,7 @@ impl AgentConnection {
             stated,
             host_settled: host_settled_n,
             subagent_bridge: subagent_bridge_n,
+            held: held_n,
         });
         let perm_ctx = Arc::new(PermCtx {
             host: host_p,
@@ -1184,6 +1345,7 @@ impl AgentConnection {
             agent: agent_p,
             def,
             wire: wire_p,
+            verified_wire_sid: verified_wire_p,
             chat: chat_p,
             held: held_p,
             mcp_names: mcp_names_p,
@@ -1193,7 +1355,10 @@ impl AgentConnection {
             footprint_ro,
             isolated_dir,
         });
+        let build_guard_for_ctx = build_token_guard.clone();
         tokio::spawn(async move {
+            let _npm_cache_guard = npm_cache_guard;
+            let _build_token_guard = build_token_guard;
             let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
             let ready_err = ready_tx.clone();
             let start_ctx = Arc::new(Mutex::new(Some(SessionStartCtx {
@@ -1216,6 +1381,7 @@ impl AgentConnection {
                 rewinding,
                 forking,
                 wire: wire_r,
+                verified_wire_sid: verified_wire_r,
                 chat: chat_r,
                 held: held_r,
                 refused: refused_r,
@@ -1225,81 +1391,227 @@ impl AgentConnection {
                 host_settled: host_settled_r,
                 ready_tx: ready_tx.clone(),
                 v2_turn: v2_turn.clone(),
+                build_guard: build_guard_for_ctx,
             })));
 
             let mut downgraded_to_v1 = false;
             let mut outcome: Result<(), agent_client_protocol::Error> = Ok(());
 
             if use_v2 {
-                let nctx_v2 = notif_ctx.clone();
-                let pctx_v2 = perm_ctx.clone();
-                let forking_v2 = forking_n.clone();
-                let wire_v2 = wire_n.clone();
-                let chat_v2 = chat_n.clone();
-                let v2_turn_n = v2_turn.clone();
-                let held_v2 = held.clone();
-                let start_v2 = start_ctx.clone();
-                let v2_terminals = Arc::new(Mutex::new(crate::acp_core::v2::V2TerminalBridge::default()));
-                let downgraded_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let downgraded_flag_c = downgraded_flag.clone();
+                let mut use_scope_attempt = true;
+                for attempt in 0..2 {
+                    let nctx_v2 = notif_ctx.clone();
+                    let pctx_v2 = perm_ctx.clone();
+                    let forking_v2 = forking_n.clone();
+                    let wire_v2 = wire_n.clone();
+                    let chat_v2 = chat_n.clone();
+                    let v2_turn_n = v2_turn.clone();
+                    let held_v2 = held.clone();
+                    let start_v2 = start_ctx.clone();
+                    let v2_terminals = Arc::new(Mutex::new(crate::acp_core::v2::V2TerminalBridge::default()));
+                    let downgraded_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let downgraded_flag_c = downgraded_flag.clone();
+                    let tried_scope = gov_on && use_scope_attempt && host_end.governance.slice_active();
 
-                let v2_res = Client
-                    .v2()
-                    .name("agent-chat-host")
-                    .on_receive_notification(
-                        async move |raw: UntypedMessage, _cx| {
-                            if raw.method() != "session/update" || forking_v2.load(std::sync::atomic::Ordering::SeqCst) {
-                                return Ok(());
+                    let v2_res = Client
+                        .v2()
+                        .name("agent-chat-host")
+                        .on_receive_notification(
+                            async move |raw: UntypedMessage, _cx| {
+                                if raw.method() != "session/update" || forking_v2.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return Ok(());
+                                }
+                                let mut params = raw.params().clone();
+                                to_chat(&mut params, &wire_v2.lock().unwrap().clone(), &chat_v2, is_new_open);
+                                let v2_n: agent_client_protocol::v2::schema::UpdateSessionNotification =
+                                    match serde_json::from_value(params.clone()) {
+                                        Ok(n) => n,
+                                        Err(e) => {
+                                            let kind = params.pointer("/update/sessionUpdate").cloned().unwrap_or_default();
+                                            eprintln!("v2 session/update not read ({kind}): {e}");
+                                            return Ok(());
+                                        }
+                                    };
+                                let (translated, lifecycle) = v2_terminals.lock().unwrap().translate_update(&v2_n);
+                                for notif in translated {
+                                    handle_canonical_notification(&nctx_v2, notif).await;
+                                }
+                                if let Some(crate::acp_core::v2::V2LifecycleEvent::Idle { stop_reason }) = lifecycle {
+                                    let active = v2_turn_n.lock().unwrap().take();
+                                    if let Some(turn) = active {
+                                        let sid = held_v2
+                                            .lock()
+                                            .unwrap()
+                                            .clone()
+                                            .unwrap_or_else(|| SessionId::new(v2_n.session_id.0.clone()));
+                                        let resp = agent_client_protocol_schema::v1::PromptResponse::new(stop_reason);
+                                        if !nctx_v2.host.superseded(&sid, turn.prompt_no) {
+                                            let outcome = Ok(serde_json::to_value(&resp).unwrap_or_default());
+                                            let _ = nctx_v2.host.to_page.send(HostToPage::Response { id: turn.id, outcome });
+                                            end_turn(&nctx_v2.host, &sid, Ok(resp)).await;
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                            on_receive_notification!(),
+                        )
+                        .on_receive_request(
+                            async move |raw: UntypedMessage,
+                                        responder: agent_client_protocol::v2::Responder<serde_json::Value>,
+                                        _cx| {
+                                if raw.method() != "session/request_permission" {
+                                    let _ = responder.respond_with_error(agent_client_protocol::Error::method_not_found());
+                                    return Ok(());
+                                }
+                                // Guard `#1979` BEFORE typed deserialization so malformed non-object `rawInput`
+                                // is preserved and flagged before `DefaultOnError` can ever drop it.
+                                let mut params = raw.params().clone();
+                                crate::acp_core::guard_permission_params_json(&mut params);
+                                let v2_req: agent_client_protocol::v2::schema::RequestPermissionRequest =
+                                    match serde_json::from_value(params) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            let _ = responder.respond_with_error(
+                                                agent_client_protocol::Error::invalid_params().data(e.to_string()),
+                                            );
+                                            return Ok(());
+                                        }
+                                    };
+                                let req = crate::acp_core::v2::translate_permission_request(&v2_req);
+                                let reply = crate::acp_core::PermissionResponder::new(move |resp| {
+                                    let v2_resp = crate::acp_core::v2::translate_permission_response(&resp);
+                                    let _ = responder.respond(serde_json::to_value(&v2_resp).unwrap_or_default());
+                                });
+                                handle_canonical_permission(&pctx_v2, req, reply).await;
+                                Ok(())
+                            },
+                            on_receive_request!(),
+                        )
+                        .connect_with(make_process(use_scope_attempt), async move |cx: agent_client_protocol::v2::ConnectionTo<Agent>| {
+                            let mut meta = serde_json::Map::new();
+                            meta.insert("terminal_output".into(), serde_json::Value::Bool(true));
+                            meta.insert("terminal_output_delta".into(), serde_json::Value::Bool(true));
+                            let mut caps = agent_client_protocol::v2::schema::ClientCapabilities::new();
+                            caps.meta = Some(meta);
+                            let mut init_req = agent_client_protocol::v2::schema::InitializeRequest::new(
+                                ProtocolVersion::V2,
+                                agent_client_protocol::v2::schema::Implementation::new("agent-chat-host", env!("CARGO_PKG_VERSION")),
+                            );
+                            init_req.capabilities = caps;
+                            match cx.send_initialize(init_req).block_task().await? {
+                                agent_client_protocol::v2::InitializeOutcome::Initialized(init) => {
+                                    let obs_caps = crate::acp_core::v2::observed_capabilities(
+                                        &init,
+                                        steer_by_prompt,
+                                        has_subagent_bridge,
+                                    );
+                                    let v1_caps = crate::acp_core::v2::v1_caps_from_v2(&init);
+                                    let steering = steer_by_prompt
+                                        || init
+                                            .meta
+                                            .as_ref()
+                                            .and_then(|m| m.get("steering"))
+                                            .and_then(|s| s.get("supported"))
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                    let info = SessionInitInfo {
+                                        auth_methods: init.auth_methods.iter().map(|m| m.name().to_owned()).collect(),
+                                        reported: crate::agent::report::Reported::of(&v1_caps),
+                                        obs_caps,
+                                        steering,
+                                        v1_caps,
+                                    };
+                                    let ctx = start_v2.lock().unwrap().take().expect("SessionStartCtx taken once");
+                                    run_initialized_session(crate::acp_core::AcpClient::V2(cx), info, ctx).await
+                                }
+                                agent_client_protocol::v2::InitializeOutcome::LowerVersion(_) => {
+                                    eprintln!("agents: {} negotiated lower ACP version; falling back cleanly to ACP v1", def.id);
+                                    downgraded_flag_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    Ok(())
+                                }
+                                _ => Err(agent_client_protocol::Error::internal_error().data("unexpected ACP v2 initialize outcome")),
                             }
-                            let mut params = raw.params().clone();
-                            to_chat(&mut params, &wire_v2.lock().unwrap().clone(), &chat_v2, is_new_open);
-                            let v2_n: agent_client_protocol::v2::schema::UpdateSessionNotification =
-                                match serde_json::from_value(params.clone()) {
+                        })
+                        .await;
+                    if downgraded_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        downgraded_to_v1 = true;
+                        break;
+                    }
+                    // Per-start fail-open fallback on ACP v2: re-probe systemd first so a broken
+                    // agent binary or sign-in error never disables slice limits for other chats.
+                    if attempt == 0
+                        && v2_res.is_err()
+                        && tried_scope
+                        && start_ctx.lock().unwrap().is_some()
+                    {
+                        let gov_mgr = Arc::clone(&host_end.governance);
+                        let gov_cfg = gov_settings.clone();
+                        let systemd_failed = tokio::task::spawn_blocking(move || {
+                            gov_mgr.reprobe_on_scoped_failure(&gov_cfg)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if systemd_failed {
+                            use_scope_attempt = false;
+                            continue;
+                        }
+                    }
+                    outcome = v2_res;
+                    break;
+                }
+            }
+
+            if !use_v2 || downgraded_to_v1 {
+                let mut use_scope_attempt = true;
+                for attempt in 0..2 {
+                    let nctx_v1 = notif_ctx.clone();
+                    let pctx_v1 = perm_ctx.clone();
+                    let start_v1 = start_ctx.clone();
+                    let forking_v1 = forking_n.clone();
+                    let wire_v1 = wire_n.clone();
+                    let chat_v1 = chat_n.clone();
+                    let tried_scope = gov_on && use_scope_attempt && host_end.governance.slice_active();
+                    outcome = Client
+                        .v1()
+                        .name("agent-chat-host")
+                        .on_receive_notification(
+                            async move |raw: UntypedMessage, _cx| {
+                                if raw.method() != "session/update" || forking_v1.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return Ok(());
+                                }
+                                // A rewound or Pioneer-aliased chat's agent speaks under its own session: the chat's.
+                                let mut params = raw.params().clone();
+                                to_chat(&mut params, &wire_v1.lock().unwrap().clone(), &chat_v1, is_new_open);
+                                if let Some(kind) = params.pointer("/update/sessionUpdate").and_then(|k| k.as_str()).filter(|k| k.starts_with("subagent") || k.starts_with("session_message")) {
+                                    eprintln!("sub-agent update from the agent: {kind} {}", params.pointer("/update/sessionId").or(params.pointer("/sessionId")).cloned().unwrap_or_default());
+                                }
+                                let n: SessionNotification = match serde_json::from_value(params.clone()) {
                                     Ok(n) => n,
                                     Err(e) => {
                                         let kind = params.pointer("/update/sessionUpdate").cloned().unwrap_or_default();
-                                        eprintln!("v2 session/update not read ({kind}): {e}");
+                                        eprintln!("session/update not read ({kind}): {e}");
                                         return Ok(());
                                     }
                                 };
-                            let (translated, lifecycle) = v2_terminals.lock().unwrap().translate_update(&v2_n);
-                            for notif in translated {
-                                handle_canonical_notification(&nctx_v2, notif).await;
-                            }
-                            if let Some(crate::acp_core::v2::V2LifecycleEvent::Idle { stop_reason }) = lifecycle {
-                                let active = v2_turn_n.lock().unwrap().take();
-                                if let Some(turn) = active {
-                                    let sid = held_v2
-                                        .lock()
-                                        .unwrap()
-                                        .clone()
-                                        .unwrap_or_else(|| SessionId::new(v2_n.session_id.0.clone()));
-                                    let resp = agent_client_protocol_schema::v1::PromptResponse::new(stop_reason);
-                                    if !nctx_v2.host.superseded(&sid, turn.prompt_no) {
-                                        let outcome = Ok(serde_json::to_value(&resp).unwrap_or_default());
-                                        let _ = nctx_v2.host.to_page.send(HostToPage::Response { id: turn.id, outcome });
-                                        end_turn(&nctx_v2.host, &sid, Ok(resp)).await;
-                                    }
+                                handle_canonical_notification(&nctx_v1, n).await;
+                                Ok(())
+                            },
+                            on_receive_notification!(),
+                        )
+                        .on_receive_request(
+                            async move |raw: UntypedMessage,
+                                        responder: Responder<serde_json::Value>,
+                                        _cx| {
+                                if raw.method() != "session/request_permission" {
+                                    let _ = responder.respond_with_error(agent_client_protocol::Error::method_not_found());
+                                    return Ok(());
                                 }
-                            }
-                            Ok(())
-                        },
-                        on_receive_notification!(),
-                    )
-                    .on_receive_request(
-                        async move |raw: UntypedMessage,
-                                    responder: agent_client_protocol::v2::Responder<serde_json::Value>,
-                                    _cx| {
-                            if raw.method() != "session/request_permission" {
-                                let _ = responder.respond_with_error(agent_client_protocol::Error::method_not_found());
-                                return Ok(());
-                            }
-                            // Guard `#1979` BEFORE typed deserialization so malformed non-object `rawInput`
-                            // is preserved and flagged before `DefaultOnError` can ever drop it.
-                            let mut params = raw.params().clone();
-                            crate::acp_core::guard_permission_params_json(&mut params);
-                            let v2_req: agent_client_protocol::v2::schema::RequestPermissionRequest =
-                                match serde_json::from_value(params) {
+                                // Guard `#1979` BEFORE typed deserialization so malformed non-object `rawInput`
+                                // is preserved and flagged before `DefaultOnError` can ever drop it.
+                                let mut params = raw.params().clone();
+                                crate::acp_core::guard_permission_params_json(&mut params);
+                                let req: RequestPermissionRequest = match serde_json::from_value(params) {
                                     Ok(r) => r,
                                     Err(e) => {
                                         let _ = responder.respond_with_error(
@@ -1308,171 +1620,77 @@ impl AgentConnection {
                                         return Ok(());
                                     }
                                 };
-                            let req = crate::acp_core::v2::translate_permission_request(&v2_req);
-                            let reply = crate::acp_core::PermissionResponder::new(move |resp| {
-                                let v2_resp = crate::acp_core::v2::translate_permission_response(&resp);
-                                let _ = responder.respond(serde_json::to_value(&v2_resp).unwrap_or_default());
-                            });
-                            handle_canonical_permission(&pctx_v2, req, reply).await;
-                            Ok(())
-                        },
-                        on_receive_request!(),
-                    )
-                    .connect_with(make_process(), async move |cx: agent_client_protocol::v2::ConnectionTo<Agent>| {
-                        let mut meta = serde_json::Map::new();
-                        meta.insert("terminal_output".into(), serde_json::Value::Bool(true));
-                        meta.insert("terminal_output_delta".into(), serde_json::Value::Bool(true));
-                        let mut caps = agent_client_protocol::v2::schema::ClientCapabilities::new();
-                        caps.meta = Some(meta);
-                        let mut init_req = agent_client_protocol::v2::schema::InitializeRequest::new(
-                            ProtocolVersion::V2,
-                            agent_client_protocol::v2::schema::Implementation::new("agent-chat-host", env!("CARGO_PKG_VERSION")),
-                        );
-                        init_req.capabilities = caps;
-                        match cx.send_initialize(init_req).block_task().await? {
-                            agent_client_protocol::v2::InitializeOutcome::Initialized(init) => {
-                                let obs_caps = crate::acp_core::v2::observed_capabilities(
-                                    &init,
-                                    steer_by_prompt,
-                                    has_subagent_bridge,
-                                );
-                                let v1_caps = crate::acp_core::v2::v1_caps_from_v2(&init);
-                                let steering = steer_by_prompt
-                                    || init
-                                        .meta
-                                        .as_ref()
-                                        .and_then(|m| m.get("steering"))
-                                        .and_then(|s| s.get("supported"))
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
-                                let info = SessionInitInfo {
-                                    auth_methods: init.auth_methods.iter().map(|m| m.name().to_owned()).collect(),
-                                    reported: crate::agent::report::Reported::of(&v1_caps),
-                                    obs_caps,
-                                    steering,
-                                    v1_caps,
-                                };
-                                let ctx = start_v2.lock().unwrap().take().expect("SessionStartCtx taken once");
-                                run_initialized_session(crate::acp_core::AcpClient::V2(cx), info, ctx).await
-                            }
-                            agent_client_protocol::v2::InitializeOutcome::LowerVersion(_) => {
-                                eprintln!("agents: {} negotiated lower ACP version; falling back cleanly to ACP v1", def.id);
-                                downgraded_flag_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let req = crate::acp_core::v1::guard_permission_request(req);
+                                let reply = crate::acp_core::PermissionResponder::new(move |resp| {
+                                    let _ = responder.respond(serde_json::to_value(&resp).unwrap_or_default());
+                                });
+                                handle_canonical_permission(&pctx_v1, req, reply).await;
                                 Ok(())
-                            }
-                            _ => Err(agent_client_protocol::Error::internal_error().data("unexpected ACP v2 initialize outcome")),
+                            },
+                            on_receive_request!(),
+                        )
+                        .connect_with(make_process(use_scope_attempt), async move |cx: ConnectionTo<Agent>| {
+                            // What this client shows, and nothing more (a plain ACP client, claiming no
+                            // other app): sub-agents as their own sessions (the protocol's draft capability,
+                            // `subagents: {}`), and a command's terminal as it runs and ends (Zed's `_meta` convention).
+                            let mut meta = serde_json::Map::new();
+                            meta.insert("terminal_output".into(), serde_json::Value::Bool(true));
+                            meta.insert("terminal_output_delta".into(), serde_json::Value::Bool(true));
+                            let caps = ClientCapabilities::new().subagents(SubagentCapabilities::new()).meta(meta);
+                            let init = InitializeRequest::new(ProtocolVersion::V1)
+                                .client_capabilities(caps)
+                                .client_info(Implementation::new("agent-chat-host", env!("CARGO_PKG_VERSION")));
+                            let init = cx.send_request(init).block_task().await?;
+                            let sys_meta_key = match instruction_route {
+                                crate::agent::InstructionRoute::Meta(k) => Some(k),
+                                _ => None,
+                            };
+                            let obs_caps = crate::acp_core::v1::observed_capabilities(
+                                &init,
+                                steer_by_prompt,
+                                has_subagent_bridge,
+                                sys_meta_key,
+                            );
+                            let steering = steer_by_prompt
+                                || init
+                                    .meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("steering"))
+                                    .and_then(|s| s.get("supported"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            let info = SessionInitInfo {
+                                auth_methods: init.auth_methods.iter().map(|m| m.name().to_owned()).collect(),
+                                reported: crate::agent::report::Reported::of(&init.agent_capabilities),
+                                obs_caps,
+                                steering,
+                                v1_caps: init.agent_capabilities,
+                            };
+                            let ctx = start_v1.lock().unwrap().take().expect("SessionStartCtx taken once");
+                            run_initialized_session(crate::acp_core::AcpClient::V1(cx), info, ctx).await
+                        })
+                        .await;
+                    // Per-start fail-open fallback: re-probe systemd first so a broken agent binary
+                    // or sign-in error never turns off slice limits for other chats.
+                    if attempt == 0
+                        && outcome.is_err()
+                        && tried_scope
+                        && start_ctx.lock().unwrap().is_some()
+                    {
+                        let gov_mgr = Arc::clone(&host_end.governance);
+                        let gov_cfg = gov_settings.clone();
+                        let systemd_failed = tokio::task::spawn_blocking(move || {
+                            gov_mgr.reprobe_on_scoped_failure(&gov_cfg)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if systemd_failed {
+                            use_scope_attempt = false;
+                            continue;
                         }
-                    })
-                    .await;
-                if downgraded_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    downgraded_to_v1 = true;
-                } else {
-                    outcome = v2_res;
+                    }
+                    break;
                 }
-            }
-
-            if !use_v2 || downgraded_to_v1 {
-                let nctx_v1 = notif_ctx;
-                let pctx_v1 = perm_ctx;
-                let start_v1 = start_ctx;
-                outcome = Client
-                    .v1()
-                    .name("agent-chat-host")
-                    .on_receive_notification(
-                        async move |raw: UntypedMessage, _cx| {
-                            if raw.method() != "session/update" || forking_n.load(std::sync::atomic::Ordering::SeqCst) {
-                                return Ok(());
-                            }
-                            // A rewound or Pioneer-aliased chat's agent speaks under its own session: the chat's.
-                            let mut params = raw.params().clone();
-                            to_chat(&mut params, &wire_n.lock().unwrap().clone(), &chat_n, is_new_open);
-                            if let Some(kind) = params.pointer("/update/sessionUpdate").and_then(|k| k.as_str()).filter(|k| k.starts_with("subagent") || k.starts_with("session_message")) {
-                                eprintln!("sub-agent update from the agent: {kind} {}", params.pointer("/update/sessionId").or(params.pointer("/sessionId")).cloned().unwrap_or_default());
-                            }
-                            let n: SessionNotification = match serde_json::from_value(params.clone()) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    let kind = params.pointer("/update/sessionUpdate").cloned().unwrap_or_default();
-                                    eprintln!("session/update not read ({kind}): {e}");
-                                    return Ok(());
-                                }
-                            };
-                            handle_canonical_notification(&nctx_v1, n).await;
-                            Ok(())
-                        },
-                        on_receive_notification!(),
-                    )
-                    .on_receive_request(
-                        async move |raw: UntypedMessage,
-                                    responder: Responder<serde_json::Value>,
-                                    _cx| {
-                            if raw.method() != "session/request_permission" {
-                                let _ = responder.respond_with_error(agent_client_protocol::Error::method_not_found());
-                                return Ok(());
-                            }
-                            // Guard `#1979` BEFORE typed deserialization so malformed non-object `rawInput`
-                            // is preserved and flagged before `DefaultOnError` can ever drop it.
-                            let mut params = raw.params().clone();
-                            crate::acp_core::guard_permission_params_json(&mut params);
-                            let req: RequestPermissionRequest = match serde_json::from_value(params) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    let _ = responder.respond_with_error(
-                                        agent_client_protocol::Error::invalid_params().data(e.to_string()),
-                                    );
-                                    return Ok(());
-                                }
-                            };
-                            let req = crate::acp_core::v1::guard_permission_request(req);
-                            let reply = crate::acp_core::PermissionResponder::new(move |resp| {
-                                let _ = responder.respond(serde_json::to_value(&resp).unwrap_or_default());
-                            });
-                            handle_canonical_permission(&pctx_v1, req, reply).await;
-                            Ok(())
-                        },
-                        on_receive_request!(),
-                    )
-                    .connect_with(make_process(), async move |cx: ConnectionTo<Agent>| {
-                        // What this client shows, and nothing more (turn 111: a plain ACP client, claiming no
-                        // other app): sub-agents as their own sessions (the protocol's draft capability,
-                        // `subagents: {}`), and a command's terminal as it runs and ends (Zed's `_meta` convention).
-                        let mut meta = serde_json::Map::new();
-                        meta.insert("terminal_output".into(), serde_json::Value::Bool(true));
-                        meta.insert("terminal_output_delta".into(), serde_json::Value::Bool(true));
-                        let caps = ClientCapabilities::new().subagents(SubagentCapabilities::new()).meta(meta);
-                        let init = InitializeRequest::new(ProtocolVersion::V1)
-                            .client_capabilities(caps)
-                            .client_info(Implementation::new("agent-chat-host", env!("CARGO_PKG_VERSION")));
-                        let init = cx.send_request(init).block_task().await?;
-                        let sys_meta_key = match instruction_route {
-                            crate::agent::InstructionRoute::Meta(k) => Some(k),
-                            _ => None,
-                        };
-                        let obs_caps = crate::acp_core::v1::observed_capabilities(
-                            &init,
-                            steer_by_prompt,
-                            has_subagent_bridge,
-                            sys_meta_key,
-                        );
-                        let steering = steer_by_prompt
-                            || init
-                                .meta
-                                .as_ref()
-                                .and_then(|m| m.get("steering"))
-                                .and_then(|s| s.get("supported"))
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                        let info = SessionInitInfo {
-                            auth_methods: init.auth_methods.iter().map(|m| m.name().to_owned()).collect(),
-                            reported: crate::agent::report::Reported::of(&init.agent_capabilities),
-                            obs_caps,
-                            steering,
-                            v1_caps: init.agent_capabilities,
-                        };
-                        let ctx = start_v1.lock().unwrap().take().expect("SessionStartCtx taken once");
-                        run_initialized_session(crate::acp_core::AcpClient::V1(cx), info, ctx).await
-                    })
-                    .await;
             }
             if let Err(e) = &outcome {
                 eprintln!("agent connection ended: {e}");
@@ -1567,6 +1785,7 @@ struct NotifCtx {
     stated: Arc<Mutex<std::collections::HashSet<&'static str>>>,
     host_settled: Arc<Mutex<std::collections::HashSet<String>>>,
     subagent_bridge: Arc<Mutex<crate::acp_core::subagent_bridge::SubagentBridge>>,
+    held: Arc<Mutex<Option<SessionId>>>,
 }
 
 struct PermCtx {
@@ -1576,6 +1795,8 @@ struct PermCtx {
     agent: AgentId,
     def: &'static crate::agent::AgentDef,
     wire: Arc<Mutex<Option<String>>>,
+    /// Host-recorded primary wire session ID from `new_session` / `load_session` / `resume_session` / `fork_session`.
+    verified_wire_sid: Arc<Mutex<Option<String>>>,
     chat: Option<SessionId>,
     held: Arc<Mutex<Option<SessionId>>>,
     mcp_names: Arc<Mutex<Vec<String>>>,
@@ -1614,6 +1835,7 @@ struct SessionStartCtx {
     rewinding: Option<(String, u64)>,
     forking: Arc<std::sync::atomic::AtomicBool>,
     wire: Arc<Mutex<Option<String>>>,
+    verified_wire_sid: Arc<Mutex<Option<String>>>,
     chat: Option<SessionId>,
     held: Arc<Mutex<Option<SessionId>>>,
     refused: Arc<Mutex<Option<i32>>>,
@@ -1623,14 +1845,82 @@ struct SessionStartCtx {
     host_settled: Arc<Mutex<std::collections::HashSet<String>>>,
     ready_tx: Arc<Mutex<Option<oneshot::Sender<Result<ReadyTuple, AgentError>>>>>,
     v2_turn: crate::acp_core::V2TurnState,
+    build_guard: Option<Arc<BuildSessionGuard>>,
+}
+
+/// RAII guard tying a spawned agent's narrow `PIONEER_BUILD_SLOT_TOKEN` and tracked systemd scope
+/// to the agent task's lifetime so spawn failures AND session ends always revoke and stop cleanly.
+struct BuildSessionGuard {
+    pool: Arc<crate::build_queue::LocalBuildPool>,
+    token: Option<String>,
+    governance: Arc<crate::governance::GovernanceManager>,
+    provisional_key: String,
+    bound_session: Mutex<Option<String>>,
+}
+
+impl BuildSessionGuard {
+    fn new(
+        pool: Arc<crate::build_queue::LocalBuildPool>,
+        token: Option<String>,
+        governance: Arc<crate::governance::GovernanceManager>,
+        provisional_key: String,
+    ) -> Self {
+        Self {
+            pool,
+            token,
+            governance,
+            provisional_key,
+            bound_session: Mutex::new(None),
+        }
+    }
+
+    fn bind(&self, session_id: &str, label: &str) {
+        if let Some(ref tok) = self.token {
+            self.pool.bind_token(tok, session_id, label);
+        }
+        self.governance
+            .bind_scope_session(&self.provisional_key, session_id);
+        *self.bound_session.lock().unwrap() = Some(session_id.to_owned());
+    }
+}
+
+impl Drop for BuildSessionGuard {
+    fn drop(&mut self) {
+        if let Some(ref tok) = self.token {
+            self.pool.revoke_token(tok);
+        }
+        let key = self
+            .bound_session
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.provisional_key.clone());
+        let gov = Arc::clone(&self.governance);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || gov.stop_scopes_for_session(&key));
+        } else {
+            gov.stop_scopes_for_session(&key);
+        }
+    }
 }
 
 /// Whether `session_id` should stamp additive RFC 3339 UTC `Line.at` timestamps on live transcript
 /// writes (always on when `uniform-memory-capture` is enabled OR for any existing `pio_*` session
 /// even after a flag-off rollback).
 fn stamp_live_at(host: &HostState, session_id: &str) -> bool {
-    host.dev_flags.on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
+    host.flag_on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
         || crate::memory_capture::is_pio_session(session_id)
+}
+
+/// RAII cleanup guard for per-session disk cache directories (`<data>/cache/s/<pid>-<8hex>/`).
+struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 /// Extract an explicit timestamp supplied by an agent on a replayed `session/load` notification,
@@ -1707,8 +1997,19 @@ async fn handle_canonical_notification(ctx: &NotifCtx, mut n: SessionNotificatio
     if ctx.host.is_replaying(&n.session_id) {
         return;
     }
-    crate::toolimages::lift_in(&mut n, &ctx.host.state_dir.join("images"), Some(&ctx.cwd));
     let history = ctx.host.in_load(n.session_id.0.as_ref()).await;
+    // Suppress live adapter echoes of user messages for this connection's primary chat session:
+    // the host already records and broadcasts every user prompt, system prompt, mail, and accepted
+    // mid-turn steer directly. Preserve `session/load` history replay (`history == true` or before
+    // `held` is bound) and sub-agent notifications untouched.
+    if !history
+        && matches!(n.update, SessionUpdate::UserMessageChunk(_))
+        && ctx.held.lock().unwrap().as_ref().is_some_and(|h| h == &n.session_id)
+    {
+        eprintln!("agents: suppressed live UserMessageChunk echo for {}", n.session_id.0);
+        return;
+    }
+    crate::toolimages::lift_in(&mut n, &ctx.host.state_dir.join("images"), Some(&ctx.cwd));
     if let Some(kind) = state_kind(&n.update) {
         let first = ctx.reopen && ctx.stated.lock().unwrap().insert(kind);
         if first || history {
@@ -1807,15 +2108,35 @@ async fn handle_canonical_notification(ctx: &NotifCtx, mut n: SessionNotificatio
     }
 }
 
+/// Resolve a permission request's wire session ID for per-session scratch carve-outs ONLY when
+/// strictly verified against this connection's host-recorded primary wire session ID (never
+/// trusting unchecked caller-supplied `req.session_id` or agent-announced IDs). Fails closed
+/// (`None`) on any foreign or spoofed ID.
+pub(crate) fn verify_scratch_wire_sid<'a>(
+    req_sid: &'a str,
+    host_wire_sid: Option<&str>,
+) -> Option<&'a str> {
+    if !crate::sandbox::is_valid_session_scratch_id(req_sid) {
+        return None;
+    }
+    if host_wire_sid.is_some_and(|w| w == req_sid) {
+        Some(req_sid)
+    } else {
+        None
+    }
+}
+
 /// Shared canonical `session/request_permission` handler for both ACP v1 and ACP v2 connections.
 async fn handle_canonical_permission(
     ctx: &PermCtx,
     mut req: RequestPermissionRequest,
     responder: crate::acp_core::PermissionResponder,
 ) {
-    // Capture the agent's raw wire session ID BEFORE Pioneer rewrites `req.session_id` to
-    // Pioneer's chat / `pio_*` ID so per-session scratch templates match both parent chats and subagents.
-    let raw_wire_sid = req.session_id.0.to_string();
+    // Strictly bind scratch-dir resolution to host-verified session identity on this connection.
+    // Unverified or spoofed sibling `req.session_id` values fail closed (`raw_wire_sid = None`).
+    let req_wire_sid = req.session_id.0.to_string();
+    let host_wire_sid = ctx.verified_wire_sid.lock().unwrap().clone();
+    let verified_raw_sid = verify_scratch_wire_sid(&req_wire_sid, host_wire_sid.as_deref()).map(str::to_owned);
     // A rewound chat's gate is the chat's.
     if let (Some(w), Some(c)) = (ctx.wire.lock().unwrap().clone(), ctx.chat.as_ref()) {
         if req.session_id.0.as_ref() == w {
@@ -1830,7 +2151,7 @@ async fn handle_canonical_permission(
         footprint_rw: &ctx.footprint_rw,
         footprint_ro: &ctx.footprint_ro,
         isolated_dir: ctx.isolated_dir.as_deref(),
-        raw_wire_sid: Some(&raw_wire_sid),
+        raw_wire_sid: verified_raw_sid.as_deref(),
     };
     let mut req = match pioneer_overrides(&ctx.host, &ctx.agent, ctx.def, chat.as_deref(), &ctx.folder.path, &known_mcp, &sb_ctx, req) {
         Overrides::Answered(answer) => {
@@ -1912,9 +2233,10 @@ async fn run_initialized_session(
     let trusted = ctx.host.settings.lock().unwrap().trusted_mcp_servers();
     mcp.extend(workspace_mcp_servers(&ctx.cwd, &init.v1_caps, &mcp, &trusted));
     *ctx.mcp_names.lock().unwrap() = mcp.iter().map(mcp_server_name).filter(|s| !s.is_empty()).collect();
+    let flags_now = ctx.host.dev_flags_snapshot();
     let worded = crate::standing::guided(
         crate::standing::text(),
-        &ctx.host.dev_flags,
+        &flags_now,
         &ctx.host.mail_cfg,
         &ctx.host.stack_cfg,
     );
@@ -2004,6 +2326,7 @@ async fn run_initialized_session(
             (f.session_id, modes, options)
         }
     };
+    *ctx.verified_wire_sid.lock().unwrap() = Some(session_id.0.to_string());
     ctx.host.learn_modes(&ctx.agent, modes.as_ref(), options.as_deref());
     let chosen_key = ctx
         .prior_entry
@@ -2281,13 +2604,17 @@ async fn run_initialized_session(
             }
         }
     }
+    let here = ctx.chat.clone().unwrap_or_else(|| session_id.clone());
+    if let Some(ref guard) = ctx.build_guard {
+        let display_label = format!("{} ({})", ctx.def.look.name, ctx.folder.name);
+        guard.bind(here.0.as_ref(), &display_label);
+    }
+    *ctx.held.lock().unwrap() = Some(here.clone());
     if let Some(tx) = ctx.ready_tx.lock().unwrap().take() {
         let _ = tx.send(Ok((session_id.clone(), modes, options, steering, caps, copied)));
     }
     let named = ctx.methods.lock().unwrap().clone();
     ctx.host.signed_in_at_start(&ctx.agent, false, named, false).await;
-    let here = ctx.chat.clone().unwrap_or_else(|| session_id.clone());
-    *ctx.held.lock().unwrap() = Some(here.clone());
     run_commands(
         client,
         ctx.cmd_rx,
@@ -2302,6 +2629,29 @@ async fn run_initialized_session(
         ctx.v2_turn,
     )
     .await
+}
+
+/// JSON-RPC standard RequestCancelled code (-32800).
+fn is_cancel_rpc_error(e: &agent_client_protocol::Error) -> bool {
+    e.code.value() == -32800
+}
+
+/// Normalize adapter JSON-RPC cancellation errors into a clean `StopReason::Cancelled` response so
+/// pressing Escape mid-turn never flashes a red error banner. Unrequested network/stream failures
+/// (e.g. "connection aborted") are never swallowed unless the code is `-32800` or the user
+/// explicitly cancelled, and auth errors (`AUTH_REQUIRED`) are never swallowed.
+fn normalize_cancelled_prompt_result(
+    user_cancelled: bool,
+    result: Result<agent_client_protocol_schema::v1::PromptResponse, agent_client_protocol::Error>,
+) -> Result<agent_client_protocol_schema::v1::PromptResponse, agent_client_protocol::Error> {
+    match result {
+        Err(e) if e.code.value() != AUTH_REQUIRED && (user_cancelled || is_cancel_rpc_error(&e)) => {
+            Ok(agent_client_protocol_schema::v1::PromptResponse::new(
+                agent_client_protocol_schema::v1::StopReason::Cancelled,
+            ))
+        }
+        other => other,
+    }
 }
 
 /// A turn's end, from its prompt's answer: idle, the record's turn end, its usage, the memory, then every page.
@@ -2354,6 +2704,7 @@ async fn run_commands(
                 match &client {
                     crate::acp_core::AcpClient::V1(cx) => {
                         cx.send_request(request).on_receiving_result(async move |result| {
+                            let result = normalize_cancelled_prompt_result(host.is_cancel_requested(sid.0.as_ref()), result);
                             match &result {
                                 Err(e) if e.code.value() == AUTH_REQUIRED => host.signed_in_at_start(&who, true, Vec::new(), true).await,
                                 Ok(_) => host.signed_in_at_start(&who, false, Vec::new(), true).await,
@@ -2411,9 +2762,13 @@ async fn run_commands(
                                         host.signed_in_at_start(&who, true, Vec::new(), true).await;
                                     }
                                     v2_turn_c.lock().unwrap().take();
-                                    let outcome = Err(e.clone().into());
+                                    let result = normalize_cancelled_prompt_result(host.is_cancel_requested(sid.0.as_ref()), Err(e));
+                                    let outcome = result
+                                        .as_ref()
+                                        .map(|r| serde_json::to_value(r).unwrap_or_default())
+                                        .map_err(|e| e.clone().into());
                                     let _ = host.to_page.send(HostToPage::Response { id, outcome });
-                                    end_turn(&host, &sid, Err(e)).await;
+                                    end_turn(&host, &sid, result).await;
                                 }
                             }
                             Ok(())
@@ -2478,6 +2833,7 @@ async fn run_commands(
                         let steers = steers.clone();
                         let request = agent_client_protocol_schema::v1::PromptRequest::new(wire_sid.clone(), prompt.clone());
                         cx.send_request(request).on_receiving_result(async move |result| {
+                            let result = normalize_cancelled_prompt_result(h.is_cancel_requested(sid.0.as_ref()), result);
                             let last = {
                                 let mut st = steers.lock().unwrap();
                                 st.0 = st.0.saturating_sub(1);
@@ -2502,7 +2858,9 @@ async fn run_commands(
                             let outcome = match result {
                                 Ok(_) => Ok("injected".into()),
                                 Err(e) => {
-                                    eprintln!("agents: v2 steer session/prompt error: {e}");
+                                    if !h.is_cancel_requested(sid.0.as_ref()) && !is_cancel_rpc_error(&e) {
+                                        eprintln!("agents: v2 steer session/prompt error: {e}");
+                                    }
                                     Err(e.message.clone())
                                 }
                             };
@@ -2538,20 +2896,16 @@ async fn run_commands(
                 client.send_cancel(n.session_id)?;
             }
             PageToHost::Cancel(_) => {
-                // Cancel any pending Gateway-native `pioneer/host_exec` approval gates for this chat immediately.
-                host.cancel_host_exec_gates(&session_id);
-                // ACP: on cancel the client answers every pending permission request "cancelled".
-                host.open_gates.lock().unwrap().retain(|(_, r)| r.session_id != session_id);
-                host.flush_restart_recovery_sync();
-                for (_, w) in pending.lock().unwrap().drain() {
-                    w.responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
-                }
+                cancel_session_gates(&host, &session_id, &pending);
                 client.send_cancel(wire_sid.clone())?;
             }
             PageToHost::PermissionAnswer { id, mut response } => {
-                // Immediately move (never clone) any one-time host elevation password out of `_meta` so it is
+                // Immediately move (never clone) any one-time host elevation password into an RAII
+                // zeroizing wrapper so every early-continue or error branch scrubs it cleanly and it is
                 // NEVER logged, persisted, broadcast, or forwarded to the agent.
-                let mut host_password: Option<String> = crate::policy::take_host_auth_secret(&mut response.meta);
+                let mut host_password = crate::policy::ZeroizingSecret::new(
+                    crate::policy::take_host_auth_secret(&mut response.meta),
+                );
                 let grant_scope_picked: Option<wire::perms::GrantScope> = response
                     .meta
                     .as_mut()
@@ -2610,11 +2964,15 @@ async fn run_commands(
                         if let Some((bg, cmd)) = &w.break_glass {
                             if bg.host_exec && !cmd.is_empty() {
                                 let tcid_str = w.request.tool_call.tool_call_id.0.to_string();
+                                let pw = host_password.take();
+                                if pw.is_some() {
+                                    host.note_sudo_break_glass_used();
+                                }
                                 let (result_text, ok_status) = match crate::policy::run_host_break_glass(
                                     cmd,
                                     std::path::Path::new(&folder.path),
                                     std::time::Duration::from_secs(120),
-                                    host_password.take(),
+                                    pw,
                                 ).await {
                                     Ok(out) => {
                                         eprintln!("host_exec: shell fallback command exited {} ({cmd})", out.exit_code);
@@ -2955,6 +3313,11 @@ pub async fn list_sessions(spec: &AgentSpec, folder: &Folder) -> Result<Vec<agen
     }
     let (program, args) = spec.argv.split_first().ok_or_else(|| AgentError("empty command".into(), None))?;
     let (clean_prog, clean_args) = crate::sandbox::wrap_clean_env(std::path::Path::new(program), args);
+    let (clean_prog, clean_args) = crate::agent::wrap_with_nice(
+        &clean_prog.display().to_string(),
+        clean_args,
+        crate::agent::AGENT_CHILD_NICE_INCREMENT,
+    );
     let process = AcpAgent::new(AcpAgentConfig::new(&clean_prog).args(clean_args).envs(spec.env.iter().cloned()));
     let cwd = PathBuf::from(&folder.path);
     Client
@@ -2977,6 +3340,47 @@ pub async fn list_sessions(spec: &AgentSpec, folder: &Folder) -> Result<Vec<agen
         })
         .await
         .map_err(|e| AgentError(e.to_string(), None))
+}
+
+/// Cancel all pending `host_exec` and ACP approval gates for `session_id` on `PageToHost::Cancel`,
+/// responding `Cancelled` to each ACP responder and broadcasting `HostToPage::Answered` for every
+/// cleared gate so every open page dismisses stale inline and tray cards immediately.
+fn cancel_session_gates(
+    host: &HostState,
+    session_id: &SessionId,
+    pending: &std::sync::Mutex<HashMap<String, Waiting>>,
+) {
+    host.cancel_host_exec_gates(session_id);
+    let mut cleared_tcids: Vec<String> = Vec::new();
+    {
+        let mut gates = host.open_gates.lock().unwrap();
+        gates.retain(|(_, r)| {
+            if &r.session_id == session_id {
+                let tcid = r.tool_call.tool_call_id.0.to_string();
+                if !cleared_tcids.contains(&tcid) {
+                    cleared_tcids.push(tcid);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    host.flush_restart_recovery_sync();
+    for (_, w) in pending.lock().unwrap().drain() {
+        let tcid = w.request.tool_call.tool_call_id.0.to_string();
+        if !cleared_tcids.contains(&tcid) {
+            cleared_tcids.push(tcid);
+        }
+        w.responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+    }
+    for tool_call_id in cleared_tcids {
+        let _ = host.to_page.send(HostToPage::Answered(wire::Answered {
+            session_id: session_id.0.to_string(),
+            tool_call_id,
+            option_id: "reject_once".into(),
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -3847,6 +4251,450 @@ mod phase1_mcp_tests {
             other => panic!("expected PageToHost::Prompt, got {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn npm_cache_temp_dir_guard_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!("pioneer-npm-guard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dir = crate::agent::make_session_cache_dir(&state_dir).unwrap();
+        assert!(dir.is_dir(), "expected disk session cache dir to be created: {}", dir.display());
+        let nested = dir.join("npm").join("marker");
+        std::fs::write(&nested, "ok").unwrap();
+        {
+            let _guard = TempDirGuard(Some(dir.clone()));
+            assert!(dir.exists());
+        }
+        assert!(!dir.exists(), "TempDirGuard must remove per-session disk cache dir on drop: {}", dir.display());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_verified_scratch_binding_allows_own_and_blocks_spoofed_sibling() {
+        let host_sid = "aaaa1111-2222-3333-4444-555555555555";
+        let sibling_sid = "cccc1111-2222-3333-4444-777777777777";
+
+        // 1. Host-recorded primary wire SID passes verification.
+        assert_eq!(verify_scratch_wire_sid(host_sid, Some(host_sid)), Some(host_sid));
+
+        // 2. Spoofed sibling conversation ID (or uninitialized host_wire_sid) fails closed -> None.
+        assert_eq!(verify_scratch_wire_sid(sibling_sid, Some(host_sid)), None);
+        assert_eq!(verify_scratch_wire_sid(host_sid, None), None);
+        assert_eq!(verify_scratch_wire_sid("../escape", Some("../escape")), None);
+
+        // 3. End-to-end triager check: own verified SID auto-allows read/write/mkdir inside
+        //    `.gemini/antigravity-cli/brain/<verified-id>/scratch/`, while spoofed sibling
+        //    `req.session_id` yields `raw_wire_sid = None` and prompts for BOTH read and write!
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!("pioneer-scratch-spoof-{}-{}", std::process::id(), crate::now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let proj = home.join("proj");
+        let ag_rw = home.join(".gemini/antigravity-cli");
+        let ag_cfg = home.join(".gemini/config");
+        let ag_settings = home.join(".gemini/settings.json");
+        let own_scratch = ag_rw.join("brain").join(host_sid).join("scratch");
+        let sibling_scratch = ag_rw.join("brain").join(sibling_sid).join("scratch");
+        let own_sysgen = ag_rw.join("brain").join(host_sid).join(".system_generated");
+        for d in [&proj, &ag_cfg, &own_scratch, &sibling_scratch, &own_sysgen] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&ag_settings, "{}").unwrap();
+        let ag_fp = agent_slots::RuntimeFootprint {
+            home_rw: &[".gemini/antigravity-cli"],
+            home_ro: &[".gemini/config", ".gemini/settings.json"],
+            isolated_rw: &[],
+            isolated_ro: &[],
+            env_override: None,
+            shared_ro: &[],
+            session_scratch_home: &[".gemini/antigravity-cli/brain/{session_id}"],
+            session_scratch_isolated: &["gemini/app/brain/{session_id}"],
+            session_scratch_exclude: &[".system_generated"],
+        };
+        let model = crate::sandbox::SessionAccessModel::for_session(
+            &proj,
+            &[],
+            &[ag_rw],
+            &[ag_cfg.clone(), ag_settings.clone()],
+            None,
+            &[],
+            &[],
+            &home,
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(ag_fp));
+        let ports = crate::policy::ServicePorts::default();
+
+        // Host-verified primary ID auto-allows read, write, and mkdir in own scratch.
+        let verified = verify_scratch_wire_sid(host_sid, Some(host_sid));
+        let scratches = crate::sandbox::resolve_session_scratch(ag_fp, None, &home, verified);
+        let file = own_scratch.join("out.txt");
+        let read_act = crate::policy::boundary::classify_action_with_opts(
+            &crate::risk::Subject::Read(vec![file.clone()]),
+            &model,
+            &ports,
+            true,
+            &scratches,
+            true,
+        );
+        assert_eq!(read_act.kind, crate::policy::boundary::ActionKind::ProjectRead);
+        let edit_act = crate::policy::boundary::classify_action_with_opts(
+            &crate::risk::Subject::Edit(vec![file.clone()]),
+            &model,
+            &ports,
+            true,
+            &scratches,
+            true,
+        );
+        assert_eq!(edit_act.kind, crate::policy::boundary::ActionKind::ProjectEdit);
+        let mkdir_act = crate::policy::boundary::classify_action_with_opts(
+            &crate::risk::Subject::Command(format!("mkdir -p {}", own_scratch.join("sub").display())),
+            &model,
+            &ports,
+            true,
+            &scratches,
+            true,
+        );
+        assert!(matches!(mkdir_act.kind, crate::policy::boundary::ActionKind::LocalWorkspaceCommand { .. }));
+
+        // Spoofed sibling `req.session_id` -> `verify_scratch_wire_sid` returns `None` -> ZERO auto-allow!
+        let spoofed_verified = verify_scratch_wire_sid(sibling_sid, Some(host_sid));
+        assert_eq!(spoofed_verified, None);
+        let spoofed_scratches = crate::sandbox::resolve_session_scratch(ag_fp, None, &home, spoofed_verified);
+        assert!(spoofed_scratches.is_empty());
+        let sibling_file = sibling_scratch.join("secret.txt");
+        let spoof_read = crate::policy::boundary::classify_action_with_opts(
+            &crate::risk::Subject::Read(vec![sibling_file.clone()]),
+            &model,
+            &ports,
+            true,
+            &spoofed_scratches,
+            true,
+        );
+        assert!(
+            matches!(spoof_read.kind, crate::policy::boundary::ActionKind::OutsideRead { .. }),
+            "spoofed sibling read MUST prompt, got {spoof_read:?}"
+        );
+        let spoof_write = crate::policy::boundary::classify_action_with_opts(
+            &crate::risk::Subject::Edit(vec![sibling_file.clone()]),
+            &model,
+            &ports,
+            true,
+            &spoofed_scratches,
+            true,
+        );
+        assert!(
+            matches!(spoof_write.kind, crate::policy::boundary::ActionKind::OutsideWrite { .. }),
+            "spoofed sibling write MUST prompt, got {spoof_write:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_user_message_echoes_suppressed_while_session_load_replay_preserved() {
+        use agent_client_protocol_schema::v1::ContentBlock;
+        let tmp = std::env::temp_dir().join(format!(
+            "pioneer-echo-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let state_dir = tmp.join("state");
+        let page_dir = tmp.join("page");
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&page_dir).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let cfg = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: tmp.clone(),
+            allowed_hosts_override: false,
+            page_dir,
+            registry: crate::registry::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir,
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: tmp.clone(),
+            mail: crate::mail::MailConfig {
+                folder: tmp.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: Some("test".into()),
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: tmp.join("services"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        let host = crate::server::HostState::new(&cfg);
+        let sid = SessionId::new("sess-echo-dedup");
+        let sub_sid = SessionId::new("sess-echo-dedup-child");
+        let opening = host.transcripts.next_opening();
+        let held = Arc::new(Mutex::new(None::<SessionId>));
+        let ctx = NotifCtx {
+            host: host.clone(),
+            cwd: proj.clone(),
+            shows: crate::vis::Shows::of(None),
+            opening,
+            reopen: false,
+            stated: Arc::default(),
+            host_settled: Arc::default(),
+            subagent_bridge: Arc::new(Mutex::new(crate::acp_core::subagent_bridge::SubagentBridge::new(vec![]))),
+            held: held.clone(),
+        };
+        let mut page_rx = host.to_page.subscribe();
+        let mut v2_bridge = crate::acp_core::v2::V2TerminalBridge::default();
+
+        // 1. During `session/load` history replay (`in_load == true`, `held == None`), BOTH
+        //    ACP v1 `UserMessageChunk` and ACP v2 `UserMessage` MUST be recorded & broadcast.
+        host.set_loading(&sid, true);
+        let v1_replay = SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(agent_client_protocol_schema::v1::ContentChunk::new(
+                ContentBlock::from("historical v1 user message"),
+            )),
+        );
+        handle_canonical_notification(&ctx, v1_replay).await;
+
+        let v2_replay_raw: agent_client_protocol::v2::schema::UpdateSessionNotification =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "sess-echo-dedup",
+                "update": {
+                    "sessionUpdate": "user_message",
+                    "messageId": "msg-hist-2",
+                    "content": [{ "type": "text", "text": "historical v2 user message" }]
+                }
+            }))
+            .unwrap();
+        let (v2_replay_notifs, _) = v2_bridge.translate_update(&v2_replay_raw);
+        assert_eq!(v2_replay_notifs.len(), 1);
+        for n in v2_replay_notifs {
+            handle_canonical_notification(&ctx, n).await;
+        }
+        host.set_loading(&sid, false);
+
+        let mut replayed_broadcasts = 0usize;
+        while let Ok(msg) = page_rx.try_recv() {
+            if matches!(
+                msg,
+                HostToPage::SessionUpdate(n) if matches!(n.update, SessionUpdate::UserMessageChunk(_))
+            ) {
+                replayed_broadcasts += 1;
+            }
+        }
+        assert_eq!(replayed_broadcasts, 2, "session/load replay must broadcast both historical user messages");
+
+        // 2. Session becomes live (`held = Some(sid)`). Host records a normal prompt and an
+        //    injected mid-turn steer directly (as `send_prompt_mails` and `steered` do).
+        *held.lock().unwrap() = Some(sid.clone());
+        let host_prompt = SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(agent_client_protocol_schema::v1::ContentChunk::new(
+                ContentBlock::from("live normal prompt"),
+            )),
+        );
+        let _ = host.transcripts.update(&host_prompt);
+        host.steered(&sid, vec![ContentBlock::from("live mid-turn steer")], Ok("injected".into()))
+            .await;
+        while page_rx.try_recv().is_ok() {}
+
+        // 3. Adapter echoes back BOTH the normal prompt and mid-turn steer over ACP v1 and ACP v2.
+        //    All live primary-session echoes MUST be suppressed (zero WS broadcasts, zero `.jsonl` duplicates).
+        let v1_echo_prompt = SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(agent_client_protocol_schema::v1::ContentChunk::new(
+                ContentBlock::from("live normal prompt"),
+            )),
+        );
+        handle_canonical_notification(&ctx, v1_echo_prompt).await;
+
+        let mut v1_echo_with_id = agent_client_protocol_schema::v1::ContentChunk::new(
+            ContentBlock::from("live mid-turn steer"),
+        );
+        v1_echo_with_id.message_id = Some("adapter-echo-id-1".into());
+        handle_canonical_notification(
+            &ctx,
+            SessionNotification::new(sid.clone(), SessionUpdate::UserMessageChunk(v1_echo_with_id)),
+        )
+        .await;
+
+        let v2_echo_raw: agent_client_protocol::v2::schema::UpdateSessionNotification =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "sess-echo-dedup",
+                "update": {
+                    "sessionUpdate": "user_message",
+                    "messageId": "v2-echo-msg-9",
+                    "content": [{ "type": "text", "text": "live mid-turn steer" }]
+                }
+            }))
+            .unwrap();
+        let (v2_echo_notifs, _) = v2_bridge.translate_update(&v2_echo_raw);
+        for n in v2_echo_notifs {
+            handle_canonical_notification(&ctx, n).await;
+        }
+
+        let mut live_echo_broadcasts = 0usize;
+        while let Ok(msg) = page_rx.try_recv() {
+            if matches!(
+                msg,
+                HostToPage::SessionUpdate(n)
+                    if n.session_id == sid && matches!(n.update, SessionUpdate::UserMessageChunk(_))
+            ) {
+                live_echo_broadcasts += 1;
+            }
+        }
+        assert_eq!(live_echo_broadcasts, 0, "live adapter UserMessage echoes must NEVER broadcast");
+
+        // Verify `.jsonl` transcript reload contains ONLY the 4 legitimate user messages:
+        // 2 historical replays + 1 host normal prompt + 1 host mid-turn steer.
+        let (events, _) = host.transcripts.page("sess-echo-dedup", None, None, 50);
+        let user_texts: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e.update.as_ref().map(|u| &u.update) {
+                Some(SessionUpdate::UserMessageChunk(c)) => match &c.content {
+                    ContentBlock::Text(t) => Some(t.text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec![
+                "historical v1 user message",
+                "historical v2 user message",
+                "live normal prompt",
+                "live mid-turn steer",
+            ],
+            "transcript reload must contain zero duplicate user echoes"
+        );
+
+        // 4. Sub-agent `UserMessageChunk` (non-primary session ID) is NOT suppressed.
+        let sub_msg = SessionNotification::new(
+            sub_sid.clone(),
+            SessionUpdate::UserMessageChunk(agent_client_protocol_schema::v1::ContentChunk::new(
+                ContentBlock::from("sub-agent task prompt"),
+            )),
+        );
+        handle_canonical_notification(&ctx, sub_msg).await;
+        let mut saw_sub = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            if matches!(
+                msg,
+                HostToPage::SessionUpdate(n)
+                    if n.session_id == sub_sid && matches!(n.update, SessionUpdate::UserMessageChunk(_))
+            ) {
+                saw_sub = true;
+            }
+        }
+        assert!(saw_sub, "sub-agent UserMessageChunk must not be suppressed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_cancelled_prompt_result_eliminates_cancel_error_flash() {
+        use agent_client_protocol_schema::v1::StopReason;
+        // Explicit user cancel converts adapter RPC errors into clean StopReason::Cancelled.
+        let err = agent_client_protocol::Error::internal_error().data("turn aborted");
+        let norm = normalize_cancelled_prompt_result(true, Err(err)).expect("should normalize");
+        assert_eq!(norm.stop_reason, StopReason::Cancelled);
+
+        // JSON-RPC -32800 RequestCancelled normalizes even without the user_cancelled flag.
+        let rpc_cancel = agent_client_protocol::Error::new(-32800, "Request cancelled");
+        let norm2 = normalize_cancelled_prompt_result(false, Err(rpc_cancel)).expect("should normalize -32800");
+        assert_eq!(norm2.stop_reason, StopReason::Cancelled);
+
+        // Genuine non-cancel errors when user did NOT cancel stay Err, even if wording contains "aborted".
+        let real_err = agent_client_protocol::Error::internal_error().data("rate limit exceeded");
+        assert!(normalize_cancelled_prompt_result(false, Err(real_err)).is_err());
+        let aborted_err = agent_client_protocol::Error::new(-32000, "connection aborted by peer");
+        assert!(normalize_cancelled_prompt_result(false, Err(aborted_err)).is_err());
+
+        // AUTH_REQUIRED is NEVER swallowed, even if user_cancelled is set.
+        let auth_err = agent_client_protocol::Error::new(AUTH_REQUIRED, "Authentication required");
+        assert!(normalize_cancelled_prompt_result(true, Err(auth_err)).is_err());
+    }
+
+    #[test]
+    fn cancel_session_gates_clears_open_gates_and_broadcasts_answered() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pioneer-cancel-gates-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("state")).unwrap();
+        std::fs::create_dir_all(tmp.join("page")).unwrap();
+        let cfg = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: tmp.clone(),
+            allowed_hosts_override: false,
+            page_dir: tmp.join("page"),
+            registry: crate::registry::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: tmp.join("state"),
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: tmp.clone(),
+            mail: crate::mail::MailConfig {
+                folder: tmp.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: Some("test".into()),
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: tmp.join("services"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        let host = crate::server::HostState::new(&cfg);
+        let mut page_rx = host.to_page.subscribe();
+        let sid = SessionId::new("sess-cancel-acp");
+        let other_sid = SessionId::new("sess-other");
+        let mk_req = |s: &SessionId, tcid: &str| {
+            let tc = agent_client_protocol_schema::v1::ToolCallUpdate::new(
+                agent_client_protocol_schema::v1::ToolCallId::new(tcid.to_owned()),
+                agent_client_protocol_schema::v1::ToolCallUpdateFields::new(),
+            );
+            agent_client_protocol_schema::v1::RequestPermissionRequest::new(s.clone(), tc, vec![])
+        };
+        host.open_gates.lock().unwrap().push(("perm-1".into(), mk_req(&sid, "tc-acp-1")));
+        host.open_gates.lock().unwrap().push(("perm-2".into(), mk_req(&other_sid, "tc-other")));
+        let pending = std::sync::Mutex::new(HashMap::new());
+
+        cancel_session_gates(&host, &sid, &pending);
+
+        assert_eq!(host.open_gates.lock().unwrap().len(), 1);
+        assert_eq!(host.open_gates.lock().unwrap()[0].0, "perm-2");
+        let mut saw_answered = false;
+        while let Ok(msg) = page_rx.try_recv() {
+            if let HostToPage::Answered(a) = msg {
+                if a.session_id == "sess-cancel-acp" && a.tool_call_id == "tc-acp-1" && a.option_id == "reject_once" {
+                    saw_answered = true;
+                }
+            }
+        }
+        assert!(saw_answered, "PageToHost::Cancel must broadcast HostToPage::Answered for cleared ACP gates");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

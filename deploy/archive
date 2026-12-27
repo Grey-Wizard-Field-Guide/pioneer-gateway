@@ -157,8 +157,11 @@ for arch in "${ARCHS[@]}"; do
         continue
     fi
     bin=$REPO/target/archive/$t/release/agent-chat-host
+    shim=$REPO/target/archive/$t/release/pioneer-cargo-shim
     need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
     [[ $(printf '%s\n%s\n' "$need" "$GLIBC" | sort -V | tail -1) == "$GLIBC" ]] || die "archive: $t needs glibc $need, newer than $GLIBC"
+    shim_need=$(objdump -T "$shim" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+    [[ $(printf '%s\n%s\n' "$shim_need" "$GLIBC" | sort -V | tail -1) == "$GLIBC" ]] || die "archive: $t shim needs glibc $shim_need, newer than $GLIBC"
     # The program's own entries (B16): no checkout of the build machine built in, read for every machine type.
     # Another machine type's program is read in the build container, which has that type's libraries
     # (QEMU_LD_PREFIX), through this machine's binfmt emulation; if it can't run there, the archive stops.
@@ -176,9 +179,11 @@ for arch in "${ARCHS[@]}"; do
     fi
     STAGE=$WORK/$arch
     G=$STAGE/gateway
-    mkdir -p "$G/bin" "$G/systemd"
+    mkdir -p "$G/bin" "$G/shims" "$G/systemd"
     install -m 755 "$bin" "$G/bin/agent-chat-host"
     strip --strip-debug "$G/bin/agent-chat-host" 2>/dev/null || true
+    install -m 755 "$shim" "$G/shims/cargo"
+    strip --strip-debug "$G/shims/cargo" 2>/dev/null || true
     cp -a chat/dist/public "$G/page"
     install -m 644 agents/agents.toml "$G/agents.toml"
     install -m 644 host/settings-list.toml "$G/settings-list.toml"

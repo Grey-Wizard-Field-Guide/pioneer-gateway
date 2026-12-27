@@ -6,7 +6,7 @@ folder, at the same time.
 
 ## Start a chat
 
-1. Click **+ New chat** in the top bar, or press `Ctrl N`.
+1. Click **+ New chat** in the left sidebar, or press `Ctrl N`.
 2. Pick a folder. The list offers the focused pane's folder first, then this tab's folders, then the Git folders
    found on your machine. Type to narrow it, or choose **Browse for a folder…**.
 3. For a Git folder, choose where the agent works: **Here, on** *its branch* (the agent edits this folder), or **In a
