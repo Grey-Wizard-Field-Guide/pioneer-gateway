@@ -54,7 +54,7 @@ impl HostState {
             .filter(|h| h.decision.is_empty())
             .map(|h| {
                 let path = cfg.folder.join(&h.key);
-                let (header, words) = mail::read_message(&path).unwrap_or_default();
+                let (header, words) = mail::read_message_in(&cfg.folder, &h.key).unwrap_or_default();
                 let (sender_project, why) = self.held_why(&r, h, &names);
                 HeldMail {
                     id: h.id.clone(),
@@ -76,8 +76,12 @@ impl HostState {
             .map(|(key, why)| {
                 let file = key.rsplit('/').next().unwrap_or(&key).to_owned();
                 // A delivered one is filed into done/ once its turn ends: read it there.
-                let path = Some(cfg.folder.join(&key)).filter(|p| p.is_file()).unwrap_or_else(|| cfg.folder.join("done").join(&file));
-                let (header, words) = mail::read_message(&path).unwrap_or_else(|| (Default::default(), format!("(no longer at {key} or in done/)")));
+                let (rel, path) = if mail::read_message_in(&cfg.folder, &key).is_some() {
+                    (key.clone(), cfg.folder.join(&key))
+                } else {
+                    (format!("done/{file}"), cfg.folder.join("done").join(&file))
+                };
+                let (header, words) = mail::read_message_in(&cfg.folder, &rel).unwrap_or_else(|| (Default::default(), format!("(no longer at {key} or in done/)")));
                 NoSenderMail { key, file, path: path.display().to_string(), header, words, why }
             })
             .collect();
@@ -221,7 +225,8 @@ impl HostState {
     /// The watcher saw this path change: a new message, or a new mailbox folder.
     pub(crate) async fn mail_arrived(self: &Arc<Self>, path: PathBuf) {
         let Some(folder) = self.mail_folder_rw().map(Path::to_path_buf) else { return };
-        if path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return };
+        if meta.file_type().is_dir() {
             if path.parent() == Some(folder.as_path()) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("to-")) {
                 let dir = path.file_name().unwrap().to_string_lossy().into_owned();
                 for (_, p) in mail::files(&folder, &dir) {
@@ -231,7 +236,7 @@ impl HostState {
             return;
         }
         let Some((key, name, file)) = mail::key_of(&folder, &path) else { return };
-        if !path.is_file() {
+        if !meta.file_type().is_file() {
             return;
         }
         let _one = self.mail_lock.lock().await;
@@ -253,10 +258,10 @@ impl HostState {
             return;
         }
         // Mail already in the folder when the chat took the mailbox (or alias watermark) is not delivered.
-        if !notice && mail::message_ms(&path) + 2000 < holder.watermark_for(&name) {
+        if !notice && mail::message_ms_in(&folder, &key) + 2000 < holder.watermark_for(&name) {
             return;
         }
-        let Some((header, words)) = mail::read_message(&path) else { return };
+        let Some((header, words)) = mail::read_message_in(&folder, &key) else { return };
         // A mail whose header names no mailbox but whose file name does goes back to that sender,
         // once, and is not delivered.
         if !notice {
@@ -514,7 +519,7 @@ impl HostState {
     /// A message's card, read again from its file.
     fn mail_meta_of(&self, folder: &Path, key: &str) -> Option<MailMeta> {
         let path = folder.join(key);
-        let (header, words) = mail::read_message(&path)?;
+        let (header, words) = mail::read_message_in(folder, key)?;
         let name = key.strip_prefix("to-")?.split('/').next()?.to_owned();
         let file = key.rsplit('/').next()?.to_owned();
         let sender = self.mail.lock().unwrap().holder(&header.from).cloned();
@@ -585,12 +590,14 @@ impl HostState {
             MailOp::Rename { session_id, name } => self.mail_rename(&session_id, name.trim()).await.map(|_| serde_json::json!({})),
             MailOp::List { session_id } => Ok(serde_json::to_value(self.mail_list(&session_id)).unwrap_or_default()),
             MailOp::Read { path } => {
-                let folder = self.mail_cfg.folder.canonicalize().map_err(|_| "the mailbox folder is not there".to_owned())?;
-                let p = Path::new(&path).canonicalize().map_err(|_| "that message is not there any more".to_owned())?;
-                if !p.starts_with(&folder) {
-                    return Err("not a message in the mailbox folder".into());
-                }
-                Ok(serde_json::json!({ "text": std::fs::read_to_string(&p).map_err(|e| e.to_string())? }))
+                let rel_path = Path::new(&path)
+                    .strip_prefix(&self.mail_cfg.folder)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .ok_or_else(|| "not a message in the mailbox folder".to_owned())?;
+                let text = mail::read_text_beneath(&self.mail_cfg.folder, rel_path)
+                    .ok_or_else(|| "that message is not there any more".to_owned())?;
+                Ok(serde_json::json!({ "text": text }))
             }
             MailOp::Dismiss { key } => {
                 if !self.mail.lock().unwrap().dismiss_no_sender(&key) {
@@ -850,7 +857,8 @@ impl HostState {
         let mut seen = std::collections::HashSet::new();
         let mut look = |dir: &str, in_done: bool, inbox: &mut Vec<MailItem>, outbox: &mut Vec<MailItem>| {
             for (file, p) in mail::files(folder, dir) {
-                let Some((h, w)) = mail::read_message(&p) else { continue };
+                let rel = format!("{dir}/{file}");
+                let Some((h, w)) = mail::read_message_in(folder, &rel) else { continue };
                 let to_me = dir.strip_prefix("to-").is_some_and(|n| names.iter().any(|x| x == n)) || (in_done && names.contains(&h.to));
                 let from_me = names.contains(&h.from) && !to_me;
                 if to_me && seen.insert(format!("in:{file}")) {
@@ -868,7 +876,15 @@ impl HostState {
         look("done", true, &mut inbox, &mut outbox);
         // An answer to one's own: "answered" on In, "a reply came" on Out.
         let ins: Vec<(String, String)> = inbox.iter().map(|i| (i.file.clone(), i.path.clone())).collect();
-        let res = |path: &str| mail::read_message(Path::new(path)).map(|(h, _)| h.re).unwrap_or_default();
+        let res = |path: &str| {
+            Path::new(path)
+                .strip_prefix(folder)
+                .ok()
+                .and_then(|p| p.to_str())
+                .and_then(|rel| mail::read_message_in(folder, rel))
+                .map(|(h, _)| h.re)
+                .unwrap_or_default()
+        };
         let in_res: Vec<String> = ins.iter().map(|(_, p)| res(p)).collect();
         let out_res: Vec<String> = outbox.iter().map(|o| res(&o.path)).collect();
         for o in outbox.iter_mut() {

@@ -38,6 +38,8 @@ pub struct AccessRule {
     /// `~/.gemini/settings.json`), kernel Landlock allows the agent process to boot, while Gateway
     /// policy never silently auto-allows tool reads/writes outside the verified session scratch carve-out.
     pub is_agent_runtime: bool,
+    /// When true, Landlock withholds symlink creation (`MakeSym`) under this directory.
+    pub no_symlinks: bool,
 }
 
 /// One resolved per-session agent scratch carve-out.
@@ -465,6 +467,7 @@ fn add_safe_cache_children(
                 tier: AccessTier::RuntimeRw,
                 is_temp_root: false,
                 is_agent_runtime: false,
+                no_symlinks: false,
             });
         }
     }
@@ -1051,7 +1054,7 @@ impl SessionAccessModel {
             {
                 existing.access = existing.access.union(access);
             } else {
-                rules.push(AccessRule { path: r, access, tier, is_temp_root, is_agent_runtime: false });
+                rules.push(AccessRule { path: r, access, tier, is_temp_root, is_agent_runtime: false, no_symlinks: false });
             }
         };
 
@@ -1206,9 +1209,27 @@ impl SessionAccessModel {
             }
         }
 
-        // 6. Built-in Global Write: Pioneer messaging mailbox (`WorkspaceRw`).
+        // 6. Built-in Global Write: Pioneer messaging mailbox (`WorkspaceRw`, without symlink creation).
         if let Some(mb) = mailbox_dir {
-            add_rule(&mut rules, mb.to_path_buf(), DiskAccess::READ_WRITE, AccessTier::WorkspaceRw, false);
+            let r = resolve_path_strict(mb);
+            if is_kernel_excluded_secret_root_with_state(&r, &home_r, &state_dirs_snap).is_none() {
+                if let Some(existing) = rules
+                    .iter_mut()
+                    .find(|x| x.path == r && x.tier == AccessTier::WorkspaceRw && !x.is_temp_root && !x.is_agent_runtime)
+                {
+                    existing.access = existing.access.union(DiskAccess::READ_WRITE);
+                    existing.no_symlinks = true;
+                } else {
+                    rules.push(AccessRule {
+                        path: r,
+                        access: DiskAccess::READ_WRITE,
+                        tier: AccessTier::WorkspaceRw,
+                        is_temp_root: false,
+                        is_agent_runtime: false,
+                        no_symlinks: true,
+                    });
+                }
+            }
         }
 
         // 7. Agent's resolved footprint (`RuntimeRw` for own state, `ReadOnly` for shared/config RO),
@@ -1240,6 +1261,7 @@ impl SessionAccessModel {
                     tier: AccessTier::RuntimeRw,
                     is_temp_root: false,
                     is_agent_runtime: true,
+                    no_symlinks: false,
                 });
             }
         }
@@ -1262,6 +1284,7 @@ impl SessionAccessModel {
                     tier: AccessTier::ReadOnly,
                     is_temp_root: false,
                     is_agent_runtime: true,
+                    no_symlinks: false,
                 });
             }
         }
@@ -1636,8 +1659,9 @@ impl SessionAccessModel {
             if let Some(existing) = merged.iter_mut().find(|x| x.path == r) {
                 existing.access = existing.access.union(rule.access);
                 existing.is_temp_root = existing.is_temp_root || rule.is_temp_root;
+                existing.no_symlinks = existing.no_symlinks || rule.no_symlinks;
             } else {
-                merged.push(SandboxRule { path: r, access: rule.access, is_temp_root: rule.is_temp_root });
+                merged.push(SandboxRule { path: r, access: rule.access, is_temp_root: rule.is_temp_root, no_symlinks: rule.no_symlinks });
             }
         }
         let mut read_paths = Vec::new();

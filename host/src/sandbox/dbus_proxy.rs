@@ -507,7 +507,7 @@ mod tests {
         let tmp_canon = crate::sandbox::resolve_path_strict(Path::new("/tmp"));
         prof.rules.retain(|r| r.path != tmp_canon && r.path != Path::new("/tmp"));
         prof.read_write_paths.retain(|p| *p != tmp_canon && p != Path::new("/tmp"));
-        prof.rules.push(SandboxRule { path: test_parent.clone(), access: DiskAccess::READ_EXEC, is_temp_root: false });
+        prof.rules.push(SandboxRule { path: test_parent.clone(), access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false });
 
         let run_in_landlock = |p: &SandboxProfile, env_bus: Option<&str>, code: &str| -> std::process::Output {
             let p_clone = p.clone();

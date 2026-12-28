@@ -586,6 +586,7 @@ struct HealthSummary {
     memory_tone: &'static str,
     memory_detail: String,
     memory_reason: Option<String>,
+    memory_issues: Vec<wire::MemoryHealthIssue>,
     memory_sync: Option<String>,
     memory_sweep: Option<String>,
     tooltip: String,
@@ -617,15 +618,30 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
         LinkState::Closed { reason } => ("closed", "Disconnected".to_owned(), reason.clone()),
     };
 
-    let (mem_label, mem_tone, mem_detail, mem_reason, mem_sync, mem_sweep, mem_short, mem_warn) = match mem {
+    let (
+        mem_label,
+        mem_tone,
+        mem_detail,
+        mem_reason,
+        mem_issues,
+        mem_sync,
+        mem_sweep,
+        mem_short,
+        mem_error,
+        mem_checking,
+        mem_warn,
+    ) = match mem {
         None => (
             "Unavailable".to_owned(),
             "text-faint",
             "Waiting for Gateway status".to_owned(),
             None,
+            Vec::new(),
             None,
             None,
             "Memory status loading".to_owned(),
+            false,
+            false,
             false,
         ),
         Some(m) => {
@@ -635,16 +651,54 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
             let caught_err = m.caught_up.as_ref().and_then(|c| c.error.as_deref());
             let pending = m.pending.len();
             let sweep_warn = m.sweep.as_ref().is_some_and(|w| !w.ok || !w.warning.is_empty());
-            // Only raise amber Attention on actual errors, failed-upload retries, sweep warnings,
-            // or a configured store that cannot capture — never for normal background sync (`behind > 0`).
-            let warn = caught_err.is_some()
+            // Local capture warnings (actual errors, retries, sweep warnings, or configured store
+            // unable to capture — never normal background sync `behind > 0`).
+            let capture_warn = caught_err.is_some()
                 || pending > 0
                 || sweep_warn
                 || (configured && m.why_not.is_some());
 
-            let (label, tone) = if capturing && !warn {
+            // Memory Service processing health from `GET {store}/health` (fail-closed: never green
+            // when service_health reports error/unreachable/warning/checking or while initial probe
+            // has not arrived yet for a configured store).
+            let (svc_error, svc_unreachable, svc_checking, svc_warn, svc_issues) = if !configured {
+                (false, false, false, false, Vec::new())
+            } else {
+                match m.service_health.as_ref() {
+                    None => (false, false, true, true, Vec::new()),
+                    Some(sh) => {
+                        let any_err_issue = sh
+                            .issues
+                            .iter()
+                            .any(|i| i.severity == wire::MemoryIssueSeverity::Error);
+                        let is_unreachable = sh.status == wire::MemoryHealthStatus::Unreachable;
+                        let is_checking = sh.status == wire::MemoryHealthStatus::Checking;
+                        let is_error = is_unreachable
+                            || sh.status == wire::MemoryHealthStatus::Error
+                            || any_err_issue
+                            || (!sh.ok && sh.status == wire::MemoryHealthStatus::Ok);
+                        let is_warn = is_error
+                            || is_checking
+                            || sh.status == wire::MemoryHealthStatus::Warning
+                            || !sh.ok
+                            || !sh.issues.is_empty();
+                        (is_error, is_unreachable, is_checking, is_warn, sh.issues.clone())
+                    }
+                }
+            };
+
+            let warn = capture_warn || svc_warn;
+
+            // Hard UI invariant: active Memory service error surfaces red even if local capture is paused.
+            let (label, tone) = if svc_error {
+                ("Needs attention".to_owned(), "text-red")
+            } else if svc_checking && !capture_warn {
+                ("Checking…".to_owned(), "text-yellow")
+            } else if svc_warn {
+                ("Warning".to_owned(), "text-yellow")
+            } else if capturing && !capture_warn {
                 ("Healthy".to_owned(), "text-green")
-            } else if capturing && warn {
+            } else if capturing && capture_warn {
                 ("Attention".to_owned(), "text-yellow")
             } else if !mem_setting {
                 ("Paused".to_owned(), "text-yellow")
@@ -663,7 +717,7 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
                     .unwrap_or_else(|| "No Datalake configured".to_owned())
             };
 
-            let reason = if warn {
+            let reason = if capture_warn {
                 let text = if pending > 0 {
                     match m.pending.iter().map(|p| p.error.trim()).find(|e| !e.is_empty()) {
                         Some(err) => format!("Retry failed: {}", truncate_reason(err, 96)),
@@ -680,7 +734,7 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
                             truncate_reason(msg, 110)
                         }
                     } else {
-                        "Last memory sweep failed to reach the store".to_owned()
+                        "Last capture sweep failed to reach the store".to_owned()
                     }
                 } else if let Some(why) = m.why_not.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
                     truncate_reason(why, 110)
@@ -688,6 +742,8 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
                     "Memory capture needs attention".to_owned()
                 };
                 Some(text)
+            } else if svc_checking {
+                Some("Checking Memory service health…".to_owned())
             } else {
                 None
             };
@@ -714,18 +770,34 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
                 sync
             };
 
+            // Rename upload sweep copy so capture sweeps are never mistaken for Memory processing health.
             let sweep = m.sweep.as_ref().map(|w| {
                 let at = short_clock_hm(&w.at);
                 if !w.ok {
-                    format!("Last sweep failed ({at})")
+                    format!("Capture sweep failed ({at})")
                 } else if !w.warning.is_empty() {
-                    format!("Last sweep warning ({at})")
+                    format!("Capture sweep warning ({at})")
                 } else {
-                    format!("Last sweep clean ({at})")
+                    format!("Capture sweep ok ({at})")
                 }
             });
 
-            let short = if caught_err.is_some() {
+            // Tooltip short text must never say "Memory caught up" while Memory has any error/warning/checking state.
+            let short = if svc_unreachable {
+                "Memory service unreachable".to_owned()
+            } else if svc_error {
+                "Memory needs attention".to_owned()
+            } else if svc_checking && !capture_warn {
+                "Checking memory health…".to_owned()
+            } else if svc_warn {
+                if svc_issues.len() == 1 {
+                    "1 memory warning".to_owned()
+                } else if svc_issues.len() > 1 {
+                    format!("{} memory warnings", svc_issues.len())
+                } else {
+                    "Memory warning".to_owned()
+                }
+            } else if caught_err.is_some() {
                 "Memory check failed".to_owned()
             } else if pending > 0 {
                 format!("Memory {pending} waiting to retry")
@@ -743,13 +815,27 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
                 "Memory not configured".to_owned()
             };
 
-            (label, tone, detail, reason, sync, sweep, short, warn)
+            (
+                label,
+                tone,
+                detail,
+                reason,
+                svc_issues,
+                sync,
+                sweep,
+                short,
+                svc_error,
+                svc_checking && !capture_warn,
+                warn,
+            )
         }
     };
 
     let (level, dot_cls, badge_cls, badge_label) = match link {
         LinkState::Closed { .. } => ("error", "bg-red", "text-red bg-red/10 border-red/40", "Disconnected"),
         LinkState::Connecting => ("warn", "bg-yellow", "text-yellow bg-yellow/10 border-yellow/40", "Reconnecting"),
+        LinkState::Open { .. } if mem_error => ("error", "bg-red", "text-red bg-red/10 border-red/40", "Error"),
+        LinkState::Open { .. } if mem_checking => ("warn", "bg-yellow", "text-yellow bg-yellow/10 border-yellow/40", "Checking"),
         LinkState::Open { .. } if mem_warn => ("warn", "bg-yellow", "text-yellow bg-yellow/10 border-yellow/40", "Attention"),
         LinkState::Open { .. } => ("ok", "bg-green", "text-green bg-green/10 border-green/40", "Healthy"),
     };
@@ -772,6 +858,7 @@ fn health_summary(link: &LinkState, mem: Option<&wire::MemoryInfo>, mem_setting:
         memory_tone: mem_tone,
         memory_detail: mem_detail,
         memory_reason: mem_reason,
+        memory_issues: mem_issues,
         memory_sync: mem_sync,
         memory_sweep: mem_sweep,
         tooltip,
@@ -911,6 +998,33 @@ fn SystemHealthChip(
                             span { class: "font-medium {summary.memory_tone}", "{summary.memory_label}" }
                         }
                         div { class: "text-fg-dim text-[11.5px] break-words", "{summary.memory_detail}" }
+                        if !summary.memory_issues.is_empty() {
+                            div { class: "health-memory-issues flex flex-col gap-1.5 my-0.5",
+                                for issue in summary.memory_issues.iter().take(3) {
+                                    {
+                                        let is_err = issue.severity == wire::MemoryIssueSeverity::Error;
+                                        let box_cls = if is_err {
+                                            "health-issue-card flex items-start gap-2 rounded-[7px] border border-red/35 bg-red/10 px-2 py-1.5 text-[11px] leading-snug text-fg"
+                                        } else {
+                                            "health-issue-card flex items-start gap-2 rounded-[7px] border border-yellow/35 bg-yellow/10 px-2 py-1.5 text-[11px] leading-snug text-fg"
+                                        };
+                                        let dot = if is_err { "bg-red" } else { "bg-yellow" };
+                                        rsx! {
+                                            div {
+                                                key: "{issue.code}",
+                                                class: "{box_cls}",
+                                                "data-issue-code": "{issue.code}",
+                                                span { class: "mt-[4px] size-[6px] shrink-0 rounded-full {dot}", "aria-hidden": "true" }
+                                                span { class: "min-w-0 break-words", "{crate::safeshare::m(&issue.summary)}" }
+                                            }
+                                        }
+                                    }
+                                }
+                                if summary.memory_issues.len() > 3 {
+                                    div { class: "text-faint text-[11px]", "+{summary.memory_issues.len() - 3} more in Memory settings" }
+                                }
+                            }
+                        }
                         if let Some(reason) = summary.memory_reason.as_deref() {
                             div {
                                 class: "health-memory-reason text-yellow text-[11px] truncate",
@@ -924,6 +1038,21 @@ fn SystemHealthChip(
                         if let Some(sweep) = summary.memory_sweep.as_deref() {
                             div { class: "text-faint text-[11px]", "{sweep}" }
                         }
+                        if let Some(intent_cb) = on_intent {
+                            button {
+                                r#type: "button",
+                                class: "health-memory-settings mt-0.5 w-full flex items-center justify-between px-2 py-1 rounded-[6px] text-blue text-[11.5px] font-medium text-left cursor-pointer hover:bg-raised",
+                                onclick: move |_| {
+                                    open.set(false);
+                                    intent_cb.call(crate::model::ChatIntent::OpenSettings {
+                                        section: Some(crate::model::Section::Memory),
+                                        folder: None,
+                                    });
+                                },
+                                span { "Open Memory settings…" }
+                                span { "→" }
+                            }
+                        }
                     }
                     div { class: "h-px bg-line/70" }
                     // Activity
@@ -933,21 +1062,6 @@ fn SystemHealthChip(
                             span { class: "text-fg-dim text-[11.5px]", "{open_chats} open" }
                         }
                         div { class: "text-fg text-[11.5px]", "{active_summary}" }
-                    }
-                    if let Some(intent_cb) = on_intent {
-                        div { class: "h-px bg-line" }
-                        button {
-                            r#type: "button",
-                            class: "health-memory-settings w-full px-2.5 py-1.5 rounded-[7px] text-fg-dim text-left cursor-pointer hover:bg-raised hover:text-fg",
-                            onclick: move |_| {
-                                open.set(false);
-                                intent_cb.call(crate::model::ChatIntent::OpenSettings {
-                                    section: Some(crate::model::Section::Memory),
-                                    folder: None,
-                                });
-                            },
-                            "Memory settings…"
-                        }
                     }
                 }
             }
@@ -962,9 +1076,16 @@ mod health_tests {
     #[test]
     fn health_summary_maps_gateway_and_memory_states() {
         let open_link = LinkState::Open { address: "127.0.0.1:8700".into() };
+        let ok_service = wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Ok,
+            ok: true,
+            issues: vec![],
+            checked_at: "2026-12-27T17:00:00Z".into(),
+        };
         let ok_mem = wire::MemoryInfo {
             launch_on: true,
             address: Some("http://127.0.0.1:9000".into()),
+            service_health: Some(ok_service.clone()),
             ..Default::default()
         };
         let s = health_summary(&open_link, Some(&ok_mem), true);
@@ -972,6 +1093,100 @@ mod health_tests {
         assert_eq!(s.memory_label, "Healthy");
         assert_eq!(s.memory_reason, None);
         assert!(s.tooltip.contains("Connected") && s.tooltip.contains("Memory caught up") && s.tooltip.contains("ACP v1"));
+
+        // Configured store before first /health response arrives must show Checking (amber), NOT Healthy.
+        let mut checking_mem = ok_mem.clone();
+        checking_mem.service_health = None;
+        let chk = health_summary(&open_link, Some(&checking_mem), true);
+        assert_eq!((chk.level, chk.dot_cls, chk.badge_label), ("warn", "bg-yellow", "Checking"));
+        assert_eq!(chk.memory_label, "Checking…");
+        assert!(!chk.tooltip.contains("Memory caught up"));
+
+        // Hard UI invariant: Memory service error turns dot RED even when uploads are 100% caught up
+        // and capture sweep succeeded — and copy never says "Last sweep clean" or "Memory caught up".
+        let mut err_svc_mem = ok_mem.clone();
+        err_svc_mem.caught_up = Some(wire::MemoryCaughtUp {
+            at: "2026-12-27T16:34:00Z".into(),
+            pieces: 9650,
+            caught_up: 9650,
+            ..Default::default()
+        });
+        err_svc_mem.sweep = Some(wire::MemorySweep {
+            at: "2026-12-27T16:34:00Z".into(),
+            ok: true,
+            warning: String::new(),
+            report: String::new(),
+            sent: String::new(),
+        });
+        err_svc_mem.service_health = Some(wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Error,
+            ok: false,
+            issues: vec![
+                wire::MemoryHealthIssue {
+                    code: "pass_failed".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Last hourly memory pass failed while saving new memories".into(),
+                    since: Some("2026-12-27T16:27:38Z".into()),
+                },
+                wire::MemoryHealthIssue {
+                    code: "hot_buffer_stalled".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "1,256 memories are waiting to flush after 2 passes".into(),
+                    since: None,
+                },
+            ],
+            checked_at: "2026-12-27T17:00:00Z".into(),
+        });
+        let es = health_summary(&open_link, Some(&err_svc_mem), true);
+        assert_eq!((es.level, es.dot_cls, es.badge_label), ("error", "bg-red", "Error"));
+        assert_eq!((es.memory_label.as_str(), es.memory_tone), ("Needs attention", "text-red"));
+        assert_eq!(es.memory_issues.len(), 2);
+        assert!(!es.tooltip.contains("Memory caught up"));
+        assert!(es.tooltip.contains("Memory needs attention"));
+        assert!(es.memory_sweep.as_deref().is_some_and(|w| w.starts_with("Capture sweep ok")));
+        assert!(!es.memory_sweep.as_deref().unwrap_or_default().contains("Last sweep clean"));
+
+        // Active Memory error still surfaces red even when local capture switch is paused.
+        let es_paused = health_summary(&open_link, Some(&err_svc_mem), false);
+        assert_eq!((es_paused.level, es_paused.dot_cls, es_paused.badge_label), ("error", "bg-red", "Error"));
+        assert_eq!(es_paused.memory_label, "Needs attention");
+        assert!(!es_paused.tooltip.contains("Memory paused"));
+
+        // Unreachable Memory service flips dot red and tooltip says unreachable.
+        let mut unreach_mem = ok_mem.clone();
+        unreach_mem.service_health = Some(wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Unreachable,
+            ok: false,
+            issues: vec![wire::MemoryHealthIssue {
+                code: "memory_unreachable".into(),
+                severity: wire::MemoryIssueSeverity::Error,
+                summary: "Memory service is unreachable".into(),
+                since: None,
+            }],
+            checked_at: "2026-12-27T17:00:00Z".into(),
+        });
+        let ur = health_summary(&open_link, Some(&unreach_mem), true);
+        assert_eq!((ur.level, ur.dot_cls, ur.badge_label), ("error", "bg-red", "Error"));
+        assert!(ur.tooltip.contains("Memory service unreachable"));
+
+        // Memory service warning turns dot amber Attention and updates tooltip.
+        let mut warn_svc_mem = ok_mem.clone();
+        warn_svc_mem.service_health = Some(wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Warning,
+            ok: false,
+            issues: vec![wire::MemoryHealthIssue {
+                code: "backup_overdue".into(),
+                severity: wire::MemoryIssueSeverity::Warning,
+                summary: "Daily memory backup is overdue".into(),
+                since: None,
+            }],
+            checked_at: "2026-12-27T17:00:00Z".into(),
+        });
+        let ws = health_summary(&open_link, Some(&warn_svc_mem), true);
+        assert_eq!((ws.level, ws.dot_cls, ws.badge_label), ("warn", "bg-yellow", "Attention"));
+        assert_eq!(ws.memory_label, "Warning");
+        assert!(!ws.tooltip.contains("Memory caught up"));
+        assert!(ws.tooltip.contains("1 memory warning"));
 
         // Normal background sync (`behind > 0` with no errors or retries) must NOT raise amber Attention.
         let mut syncing_mem = ok_mem.clone();

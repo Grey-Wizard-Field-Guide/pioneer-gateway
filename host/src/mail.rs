@@ -520,7 +520,7 @@ impl Records {
             return Unheld::Nothing;
         }
         let path = folder.join(key);
-        let Ok(text) = std::fs::read_to_string(&path) else { return Unheld::Nothing };
+        let Some(text) = read_text_beneath(folder, key) else { return Unheld::Nothing };
         let (header, _) = MailHeader::parse(&text);
         let unread = format!("no chat reads to-{name}/, so your mail there was never delivered.");
         if let Some(sender) = (!header.from.is_empty()).then(|| self.holder(&header.from).cloned()).flatten() {
@@ -549,7 +549,7 @@ impl Records {
         let file = key.rsplit('/').next().unwrap_or(key);
         let Some((sender, why)) = self.unsigned_sender(header, file) else { return Unsigned::Deliver };
         let path = folder.join(key);
-        let Ok(text) = std::fs::read_to_string(&path) else { return Unsigned::Deliver };
+        let Some(text) = read_text_beneath(folder, key) else { return Unsigned::Deliver };
         let why = format!(
             "Returned to you: {why}, so it was not delivered. Put `from: {}` and `to: {receiver}` first, then send it again.",
             sender.name
@@ -604,11 +604,216 @@ pub fn return_name(folder: &Path, to: &str) -> String {
     format!("to-{to}/{name}")
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+#[cfg(target_os = "linux")]
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+#[cfg(target_os = "linux")]
+const RESOLVE_BENEATH: u64 = 0x08;
+
+static MAIL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+fn open_mail_root(folder: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(folder.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid mail root"))?;
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn openat2_beneath(
+    dir_fd: std::os::fd::RawFd,
+    rel: &str,
+    flags: u64,
+    mode: u64,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    if rel.is_empty() || rel.starts_with('/') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid relative path"));
+    }
+    let c = CString::new(rel)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+    let how = OpenHow {
+        flags,
+        mode,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir_fd,
+            c.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_dir_beneath(root_fd: std::os::fd::RawFd, name: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid directory name"));
+    }
+    let c = CString::new(name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid directory name"))?;
+    let rc = unsafe { libc::mkdirat(root_fd, c.as_ptr(), 0o755) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+    openat2_beneath(root_fd, name, (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn renameat2_noreplace(
+    src_fd: std::os::fd::RawFd,
+    src_name: &std::ffi::CStr,
+    dst_fd: std::os::fd::RawFd,
+    dst_name: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            src_fd,
+            src_name.as_ptr(),
+            dst_fd,
+            dst_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_atomic_beneath(
+    dir_fd: std::os::fd::RawFd,
+    final_name: &str,
+    content: &str,
+    allow_replace: bool,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::Write;
+    if final_name.is_empty() || final_name.contains('/') || final_name == "." || final_name == ".." {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name"));
+    }
+    let final_c = CString::new(final_name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name"))?;
+    if allow_replace {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstatat(dir_fd, final_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "target is not a regular file"));
+        }
+    }
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = MAIL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{final_name}.{pid}-{nanos}-{seq}.tmp");
+    let tmp_c = CString::new(tmp_name.as_str())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid temp name"))?;
+    let tmp_fd = openat2_beneath(
+        dir_fd,
+        &tmp_name,
+        (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC) as u64,
+        0o644,
+    )?;
+    let mut file = std::fs::File::from(tmp_fd);
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        unsafe { libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0) };
+        return Err(e);
+    }
+    drop(file);
+    let rename_res = if allow_replace {
+        let rc = unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, final_c.as_ptr()) };
+        if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    } else {
+        renameat2_noreplace(dir_fd, &tmp_c, dir_fd, &final_c)
+    };
+    if let Err(e) = rename_res {
+        unsafe { libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0) };
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Read a UTF-8 regular file strictly beneath `folder` at relative path `rel`, refusing symlinks
+/// at every path component.
+pub fn read_text_beneath(folder: &Path, rel: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let root_fd = open_mail_root(folder).ok()?;
+    let fd = openat2_beneath(root_fd.as_raw_fd(), rel, (libc::O_RDONLY | libc::O_CLOEXEC) as u64, 0).ok()?;
+    let mut file = std::fs::File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Read a message strictly beneath `folder` at relative path `rel`: its header and words.
+pub fn read_message_in(folder: &Path, rel: &str) -> Option<(MailHeader, String)> {
+    let text = read_text_beneath(folder, rel)?;
+    Some(MailHeader::parse(&text))
+}
+
+/// Last-modified time (ms since epoch) of a regular file strictly beneath `folder` at `rel`.
+pub fn message_ms_in(folder: &Path, rel: &str) -> u64 {
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return 0 };
+    let Ok(fd) = openat2_beneath(root_fd.as_raw_fd(), rel, (libc::O_RDONLY | libc::O_CLOEXEC) as u64, 0) else {
+        return 0;
+    };
+    let file = std::fs::File::from(fd);
+    file.metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Writes the note at `key` (from [`return_name`]) returning the message at `original` (its whole `text` quoted) to the
 /// mailbox `to`, `why` its first paragraph. Written aside and renamed in, so the watcher never sees half of it.
 pub fn write_return_at(folder: &Path, key: &str, to: &str, original: &Path, why: &str, text: &str) -> Option<PathBuf> {
-    let path = folder.join(key);
-    std::fs::create_dir_all(path.parent()?).ok()?;
+    use std::os::fd::AsRawFd;
+    let (dir_name, file_name) = key.split_once('/')?;
+    if file_name.contains('/') || dir_name != format!("to-{to}") {
+        return None;
+    }
+    let root_fd = open_mail_root(folder).ok()?;
+    let dir_fd = ensure_dir_beneath(root_fd.as_raw_fd(), dir_name).ok()?;
     let re = original.file_name()?.to_string_lossy().into_owned();
     let quoted: Vec<String> = text.lines().map(|l| if l.is_empty() { ">".to_owned() } else { format!("> {l}") }).collect();
     let body = format!(
@@ -616,44 +821,78 @@ pub fn write_return_at(folder: &Path, key: &str, to: &str, original: &Path, why:
         original.display(),
         quoted.join("\n")
     );
-    let tmp = path.with_file_name(format!(".{}.tmp", path.file_name()?.to_string_lossy()));
-    std::fs::write(&tmp, body).ok()?;
-    std::fs::rename(&tmp, &path).ok()?;
-    Some(path)
+    write_atomic_beneath(dir_fd.as_raw_fd(), file_name, &body, false).ok()?;
+    Some(folder.join(key))
 }
 
-/// Read a message: its header and words.
+/// Read a message: its header and words (refuses symlinks on the final path component).
 pub fn read_message(path: &Path) -> Option<(MailHeader, String)> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text).ok()?;
     Some(MailHeader::parse(&text))
 }
 
 /// Move a message into `done/` (a name taken there gets `-2`, `-3`…). Answers where it went.
 pub fn file_done(folder: &Path, key: &str) -> Option<PathBuf> {
-    let from = folder.join(key);
-    if !from.exists() {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    let (src_dir, name) = key.split_once('/')?;
+    if src_dir.is_empty() || name.is_empty() || name.contains('/') || name.starts_with('.') {
         return None;
     }
-    let done = folder.join("done");
-    let _ = std::fs::create_dir_all(&done);
-    let name = key.rsplit('/').next().unwrap_or(key);
-    let mut to = done.join(name);
-    let mut n = 2;
-    while to.exists() {
-        let stem = name.trim_end_matches(".md");
-        to = done.join(format!("{stem}-{n}.md"));
-        n += 1;
+    let root_fd = open_mail_root(folder).ok()?;
+    let src_fd = openat2_beneath(root_fd.as_raw_fd(), src_dir, (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64, 0).ok()?;
+    let src_c = CString::new(name).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(src_fd.as_raw_fd(), src_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return None;
     }
-    std::fs::rename(&from, &to).ok()?;
-    Some(to)
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    let done_fd = ensure_dir_beneath(root_fd.as_raw_fd(), "done").ok()?;
+    let mut candidate = name.to_owned();
+    let mut n = 2usize;
+    loop {
+        let dst_c = CString::new(candidate.as_str()).ok()?;
+        match renameat2_noreplace(src_fd.as_raw_fd(), &src_c, done_fd.as_raw_fd(), &dst_c) {
+            Ok(()) => return Some(folder.join("done").join(candidate)),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) && n < 10_000 => {
+                let stem = name.trim_end_matches(".md");
+                candidate = format!("{stem}-{n}.md");
+                n += 1;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// The README's "Mailboxes" list: a line for `name` (made with a README if there is none). Nothing if it
 /// already lists it.
 pub fn readme_add(folder: &Path, name: &str, chat: &str) {
-    let path = folder.join("README.md");
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return };
+    let text = match read_text_beneath(folder, "README.md") {
+        Some(t) => t,
+        None => {
+            // If README.md exists as a non-regular file (e.g. symlink), refuse to replace it.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let c = std::ffi::CString::new("README.md").unwrap();
+            if unsafe { libc::fstatat(root_fd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+                return;
+            }
+            String::new()
+        }
+    };
     let line = format!("- `to-{name}/`: messages for the chat \"{chat}\" in the Editor (the Gateway Service delivers them).");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
     if text.contains(&format!("`to-{name}/`")) {
         return;
     }
@@ -662,10 +901,7 @@ pub fn readme_add(folder: &Path, name: &str, chat: &str) {
     } else {
         insert_in_list(&text, &line)
     };
-    let tmp = folder.join(".README.md.tmp");
-    if std::fs::write(&tmp, new).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_atomic_beneath(root_fd.as_raw_fd(), "README.md", &new, true);
 }
 
 /// The README's "## Mailboxes" section: its heading's line and the line after its end. Exactly that
@@ -705,8 +941,9 @@ fn insert_in_list(text: &str, line: &str) -> String {
 
 /// The README's list says the new name where it said the old one.
 pub fn readme_rename(folder: &Path, old: &str, new: &str, chat: &str) {
-    let path = folder.join("README.md");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return };
+    let Some(text) = read_text_beneath(folder, "README.md") else {
         readme_add(folder, new, chat);
         return;
     };
@@ -734,30 +971,31 @@ pub fn readme_rename(folder: &Path, old: &str, new: &str, chat: &str) {
     if text.ends_with('\n') {
         s.push('\n');
     }
-    let tmp = folder.join(".README.md.tmp");
-    if std::fs::write(&tmp, s).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_atomic_beneath(root_fd.as_raw_fd(), "README.md", &s, true);
 }
 
 /// The short mail back to a sender whose message was refused, in its mailbox. Answers its key.
 pub fn write_refusal(folder: &Path, sender: &str, receiver: &str, refused_file: &str) -> Option<String> {
-    let dir = folder.join(format!("to-{sender}"));
-    std::fs::create_dir_all(&dir).ok()?;
+    use std::os::fd::AsRawFd;
+    let dir_name = format!("to-{sender}");
+    let root_fd = open_mail_root(folder).ok()?;
+    let dir_fd = ensure_dir_beneath(root_fd.as_raw_fd(), &dir_name).ok()?;
     let stamp = stamp_now();
-    let mut name = format!("{stamp}-{receiver}-refused.md");
-    let mut n = 2;
-    while dir.join(&name).exists() {
-        name = format!("{stamp}-{receiver}-refused-{n}.md");
-        n += 1;
-    }
     let text = format!(
         "from: {receiver}\nto: {sender}\ntype: answer\nre: {refused_file}\nneeds-reply: no\ntouches: -\n\nNot delivered: the owner refused this message ({refused_file}); {receiver}'s agent never saw it.\n"
     );
-    let tmp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, text).ok()?;
-    std::fs::rename(&tmp, dir.join(&name)).ok()?;
-    Some(format!("to-{sender}/{name}"))
+    let mut name = format!("{stamp}-{receiver}-refused.md");
+    let mut n = 2usize;
+    loop {
+        match write_atomic_beneath(dir_fd.as_raw_fd(), &name, &text, false) {
+            Ok(()) => return Some(format!("{dir_name}/{name}")),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) && n < 10_000 => {
+                name = format!("{stamp}-{receiver}-refused-{n}.md");
+                n += 1;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// `YYYYMMDD-HHMM` now, in local time as the agents' `date` writes it.
@@ -774,7 +1012,13 @@ pub fn stamp_now() -> String {
 
 /// A message file's time: from its name, else when it was last written; ms since the epoch.
 pub fn message_ms(path: &Path) -> u64 {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// A time written as `YYYYMMDD-HHMM` (the clock of whoever wrote it), as ms since the epoch read as UTC:
@@ -793,21 +1037,80 @@ pub fn civil_ms(y: u32, mo: u32, d: u32, h: u32, mi: u32) -> u64 {
 
 /// Every message file in a folder of the mailbox folder (`to-<name>` or `done`): (file, path).
 pub fn files(folder: &Path, dir: &str) -> Vec<(String, PathBuf)> {
-    let Ok(rd) = std::fs::read_dir(folder.join(dir)) else { return vec![] };
-    let mut v: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .filter(|(n, _)| n.ends_with(".md") && !n.starts_with('.'))
-        .collect();
+    use std::ffi::{CStr, CString};
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return vec![] };
+    let Ok(sub_fd) = openat2_beneath(root_fd.as_raw_fd(), dir, (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64, 0) else {
+        return vec![];
+    };
+    let dup_fd = unsafe { libc::fcntl(sub_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return vec![];
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return vec![];
+    }
+    let base = folder.join(dir);
+    let mut v = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_string_lossy().into_owned();
+        if name.starts_with('.') || !name.ends_with(".md") {
+            continue;
+        }
+        let Ok(cname) = CString::new(name.as_str()) else { continue };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(sub_fd.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+        v.push((name.clone(), base.join(name)));
+    }
+    unsafe { libc::closedir(dirp) };
     v.sort();
     v
 }
 
-/// The `to-<name>` folders in the mailbox folder.
+/// The `to-<name>` folders in the mailbox folder (real directories only).
 pub fn boxes(folder: &Path) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(folder) else { return vec![] };
-    let mut v: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).filter_map(|e| e.file_name().to_string_lossy().strip_prefix("to-").map(str::to_owned)).collect();
+    use std::ffi::{CStr, CString};
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return vec![] };
+    let dup_fd = unsafe { libc::fcntl(root_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return vec![];
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return vec![];
+    }
+    let mut v = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_string_lossy().into_owned();
+        let Some(box_name) = name.strip_prefix("to-") else { continue };
+        let Ok(cname) = CString::new(name.as_str()) else { continue };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(root_fd.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            continue;
+        }
+        v.push(box_name.to_owned());
+    }
+    unsafe { libc::closedir(dirp) };
     v.sort();
     v
 }
@@ -1183,5 +1486,72 @@ mod tests {
         assert_eq!(m.since, crate::rfc3339_ms(explicit_wm));
         assert_eq!(m.watermark_for("beta"), 1_700_000_500_000);
         assert_eq!(m.watermark_for("alpha"), 1_700_000_000_000);
+    }
+
+    #[test]
+    fn dirfd_mail_io_refuses_non_regular_files_temp_targets_and_linked_dirs() {
+        const STAMP: &str = "20260101-1200";
+        let root = tmp("dirfd-mail-io");
+        let mail_dir = root.join("mail");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(mail_dir.join("to-alpha")).unwrap();
+        std::fs::create_dir_all(mail_dir.join("to-sender")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Linked message file inside a mailbox folder is never read or moved.
+        let outside_note = outside.join("external.txt");
+        std::fs::write(&outside_note, "from: sender\nto: alpha\n\nexternal-data\n").unwrap();
+        let link_name = format!("{STAMP}-sender-link.md");
+        let link_rel = format!("to-alpha/{link_name}");
+        let linked_msg = mail_dir.join(&link_rel);
+        std::os::unix::fs::symlink(&outside_note, &linked_msg).unwrap();
+        assert!(read_message_in(&mail_dir, &link_rel).is_none());
+        assert!(read_message(&linked_msg).is_none());
+        assert!(files(&mail_dir, "to-alpha").is_empty());
+        assert!(file_done(&mail_dir, &link_rel).is_none());
+        assert!(outside_note.exists());
+
+        // Pre-planted links at temporary or README names never overwrite external files.
+        let outside_target = outside.join("keep.txt");
+        std::fs::write(&outside_target, "original-content").unwrap();
+        std::os::unix::fs::symlink(&outside_target, mail_dir.join(".README.md.tmp")).unwrap();
+        readme_add(&mail_dir, "alpha", "Alpha");
+        assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "original-content");
+        readme_rename(&mail_dir, "alpha", "beta", "Beta");
+        assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "original-content");
+
+        let ret_name = format!("{STAMP}-gateway-returned.md");
+        let ret_key = format!("to-sender/{ret_name}");
+        let ret_tmp = format!("to-sender/.{ret_name}.tmp");
+        std::os::unix::fs::symlink(&outside_target, mail_dir.join(&ret_tmp)).unwrap();
+        assert!(write_return_at(&mail_dir, &ret_key, "sender", &linked_msg, "why", "body").is_some());
+        assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "original-content");
+
+        let ref_key = write_refusal(&mail_dir, "sender", "alpha", "msg.md");
+        assert!(ref_key.is_some());
+        assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "original-content");
+
+        // Linked README.md itself is refused without modifying outside_target.
+        std::fs::remove_file(mail_dir.join("README.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_target, mail_dir.join("README.md")).unwrap();
+        readme_add(&mail_dir, "gamma", "Gamma");
+        assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "original-content");
+
+        // Linked mailbox directory pointing outside is ignored by boxes, files, reads, writes, and moves.
+        let outside_dir = outside.join("docs");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let doc_name = format!("{STAMP}-x-doc.md");
+        let outside_md = outside_dir.join(&doc_name);
+        std::fs::write(&outside_md, "from: x\nto: linked\n\nkeep-here\n").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, mail_dir.join("to-linked")).unwrap();
+        assert!(!boxes(&mail_dir).iter().any(|b| b == "linked"));
+        assert!(files(&mail_dir, "to-linked").is_empty());
+        let linked_rel = format!("to-linked/{doc_name}");
+        assert!(read_message_in(&mail_dir, &linked_rel).is_none());
+        assert!(file_done(&mail_dir, &linked_rel).is_none());
+        assert!(write_refusal(&mail_dir, "linked", "alpha", "m.md").is_none());
+        assert!(outside_md.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

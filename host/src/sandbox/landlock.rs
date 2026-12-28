@@ -32,7 +32,7 @@ pub fn probe() -> Option<String> {
 /// CRITICAL: When `access.exec == false`, strips ONLY `AccessFs::Execute`, leaving `AccessFs::ReadDir`
 /// and `AccessFs::ReadFile` intact so directory traversal (`ls`, `read_dir`) never breaks while native
 /// `execve` is blocked at the kernel level (`EACCES`).
-fn access_for_path(path: &Path, access: DiskAccess) -> landlock::BitFlags<AccessFs> {
+fn access_for_path(path: &Path, access: DiskAccess, no_symlinks: bool) -> landlock::BitFlags<AccessFs> {
     let mut flags = if access.write {
         AccessFs::from_all(TARGET_ABI)
     } else {
@@ -40,6 +40,9 @@ fn access_for_path(path: &Path, access: DiskAccess) -> landlock::BitFlags<Access
     };
     if !access.exec {
         flags.remove(AccessFs::Execute);
+    }
+    if no_symlinks {
+        flags.remove(AccessFs::MakeSym);
     }
     // Landlock rejects directory-only rights (ReadDir, Make*, Remove*, Refer) on regular files / devices.
     // Keep IoctlDev so character devices like /dev/ptmx and /dev/tty can allocate PTYs under ABI v5+.
@@ -61,7 +64,7 @@ pub fn build_ruleset(profile: &SandboxProfile) -> Result<RulesetCreated, String>
     if !profile.rules.is_empty() {
         for rule in &profile.rules {
             if let Ok(fd) = PathFd::new(&rule.path) {
-                let acc = access_for_path(&rule.path, rule.access);
+                let acc = access_for_path(&rule.path, rule.access, rule.no_symlinks);
                 if !acc.is_empty() {
                     created = created
                         .add_rule(PathBeneath::new(fd, acc))
@@ -73,7 +76,7 @@ pub fn build_ruleset(profile: &SandboxProfile) -> Result<RulesetCreated, String>
         // Fallback for hand-constructed profiles in unit tests that populate only `read_paths`/`read_write_paths`.
         for p in &profile.read_paths {
             if let Ok(fd) = PathFd::new(p) {
-                let acc = access_for_path(p, DiskAccess::READ_EXEC);
+                let acc = access_for_path(p, DiskAccess::READ_EXEC, false);
                 created = created
                     .add_rule(PathBeneath::new(fd, acc))
                     .map_err(|e| format!("landlock read rule {}: {e}", p.display()))?;
@@ -81,7 +84,7 @@ pub fn build_ruleset(profile: &SandboxProfile) -> Result<RulesetCreated, String>
         }
         for p in &profile.read_write_paths {
             if let Ok(fd) = PathFd::new(p) {
-                let acc = access_for_path(p, DiskAccess::READ_WRITE_EXEC);
+                let acc = access_for_path(p, DiskAccess::READ_WRITE_EXEC, false);
                 created = created
                     .add_rule(PathBeneath::new(fd, acc))
                     .map_err(|e| format!("landlock rw rule {}: {e}", p.display()))?;
@@ -132,6 +135,7 @@ const FS_EXECUTE: u64 = 1u64 << 0;
 const FS_WRITE_FILE: u64 = 1u64 << 1;
 const FS_READ_FILE: u64 = 1u64 << 2;
 const FS_READ_DIR: u64 = 1u64 << 3;
+const FS_MAKE_SYM: u64 = 1u64 << 12;
 const FS_TRUNCATE: u64 = 1u64 << 14;
 const FS_IOCTL_DEV: u64 = 1u64 << 15;
 const FS_RESOLVE_UNIX: u64 = 1u64 << 16;
@@ -148,10 +152,13 @@ const FILE_COMPAT_ABI_V5: u64 = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_T
 /// - Non-directories strip all directory-only bits (`READ_DIR`, `REMOVE_*`, `MAKE_*`, `REFER`),
 ///   keeping `FS_RESOLVE_UNIX` only on writable `S_IFSOCK` inodes when `allow_unix_connect` is true.
 /// - Returns `0` when no rights apply (callers MUST skip `landlock_add_rule` to avoid `ENOMSG`).
-fn access_for_abi9_fd(access: DiskAccess, is_dir: bool, is_sock: bool, allow_unix_connect: bool) -> u64 {
+fn access_for_abi9_fd(access: DiskAccess, is_dir: bool, is_sock: bool, allow_unix_connect: bool, no_symlinks: bool) -> u64 {
     let mut flags = 0u64;
     if access.write {
         flags |= ALL_ABI_V5_FS;
+        if no_symlinks {
+            flags &= !FS_MAKE_SYM;
+        }
         if allow_unix_connect && (is_dir || is_sock) {
             flags |= FS_RESOLVE_UNIX;
         }
@@ -371,7 +378,7 @@ fn build_unified_abi9_ruleset(
 
     // Profile paths: open with `O_PATH | O_CLOEXEC` (no `O_NOFOLLOW`, so symlinked system dirs
     // like `/bin` -> `/usr/bin` open their target directory inode and `fstat(fd)` sees `S_IFDIR`).
-    let add_profile_path = |p: &Path, access: DiskAccess, allow_unix_connect: bool| -> Result<(), String> {
+    let add_profile_path = |p: &Path, access: DiskAccess, allow_unix_connect: bool, no_symlinks: bool| -> Result<(), String> {
         let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else {
             return Ok(());
         };
@@ -390,6 +397,7 @@ fn build_unified_abi9_ruleset(
             fmt == libc::S_IFDIR,
             fmt == libc::S_IFSOCK,
             allow_unix_connect,
+            no_symlinks,
         );
         if allowed_access == 0 {
             unsafe { libc::close(fd) };
@@ -500,14 +508,14 @@ fn build_unified_abi9_ruleset(
     if !profile.rules.is_empty() {
         for r in &profile.rules {
             let allow_unix_connect = !r.is_temp_root && !temp_roots.iter().any(|t| r.path == *t);
-            if let Err(e) = add_profile_path(&r.path, r.access, allow_unix_connect) {
+            if let Err(e) = add_profile_path(&r.path, r.access, allow_unix_connect, r.no_symlinks) {
                 res = Err(e);
                 break;
             }
         }
     } else {
         for p in &profile.read_paths {
-            if let Err(e) = add_profile_path(p, DiskAccess::READ_EXEC, false) {
+            if let Err(e) = add_profile_path(p, DiskAccess::READ_EXEC, false, false) {
                 res = Err(e);
                 break;
             }
@@ -515,7 +523,7 @@ fn build_unified_abi9_ruleset(
         if res.is_ok() {
             for p in &profile.read_write_paths {
                 let allow_unix_connect = !temp_roots.iter().any(|t| p == t);
-                if let Err(e) = add_profile_path(p, DiskAccess::READ_WRITE_EXEC, allow_unix_connect) {
+                if let Err(e) = add_profile_path(p, DiskAccess::READ_WRITE_EXEC, allow_unix_connect, false) {
                     res = Err(e);
                     break;
                 }
@@ -813,47 +821,56 @@ mod tests {
     fn access_for_abi9_fd_masks_every_disk_access_and_file_type_cleanly() {
         const FS_REFER: u64 = 1u64 << 13;
         // Empty access returns 0 so caller skips landlock_add_rule cleanly (zero ENOMSG).
-        assert_eq!(access_for_abi9_fd(DiskAccess { read: false, write: false, exec: false }, true, false, true), 0);
-        assert_eq!(access_for_abi9_fd(DiskAccess { read: false, write: false, exec: false }, false, true, true), 0);
+        assert_eq!(access_for_abi9_fd(DiskAccess { read: false, write: false, exec: false }, true, false, true, false), 0);
+        assert_eq!(access_for_abi9_fd(DiskAccess { read: false, write: false, exec: false }, false, true, true, false), 0);
 
         // Read-only dir / file: NEVER grants REFER or RESOLVE_UNIX; READ strips EXECUTE.
-        let ro_dir = access_for_abi9_fd(DiskAccess::READ, true, false, true);
+        let ro_dir = access_for_abi9_fd(DiskAccess::READ, true, false, true, false);
         assert_eq!(ro_dir, FS_READ_FILE | FS_READ_DIR);
         assert_eq!(ro_dir & (FS_REFER | FS_RESOLVE_UNIX | FS_EXECUTE), 0);
 
-        let rx_dir = access_for_abi9_fd(DiskAccess::READ_EXEC, true, false, true);
+        let rx_dir = access_for_abi9_fd(DiskAccess::READ_EXEC, true, false, true, false);
         assert_eq!(rx_dir, FS_READ_FILE | FS_READ_DIR | FS_EXECUTE);
         assert_eq!(rx_dir & (FS_REFER | FS_RESOLVE_UNIX), 0);
 
-        let ro_sock = access_for_abi9_fd(DiskAccess::READ_EXEC, false, true, true);
+        let ro_sock = access_for_abi9_fd(DiskAccess::READ_EXEC, false, true, true, false);
         assert_eq!(ro_sock, FS_READ_FILE | FS_EXECUTE);
         assert_eq!(ro_sock & (FS_REFER | FS_RESOLVE_UNIX), 0);
 
         // Shared temp root (allow_unix_connect = false): keeps FULL file/dir RWX + REFER, strips RESOLVE_UNIX.
-        let tmp_rwx = access_for_abi9_fd(DiskAccess::READ_WRITE_EXEC, true, false, false);
+        let tmp_rwx = access_for_abi9_fd(DiskAccess::READ_WRITE_EXEC, true, false, false, false);
         assert_eq!(tmp_rwx, ALL_ABI_V5_FS);
         assert_ne!(tmp_rwx & FS_REFER, 0);
         assert_eq!(tmp_rwx & FS_RESOLVE_UNIX, 0);
 
         // Writable dir: grants REFER + RESOLVE_UNIX; RW strips EXECUTE, RWX keeps it.
-        let rw_dir = access_for_abi9_fd(DiskAccess::READ_WRITE, true, false, true);
+        let rw_dir = access_for_abi9_fd(DiskAccess::READ_WRITE, true, false, true, false);
         assert_ne!(rw_dir & FS_REFER, 0);
         assert_ne!(rw_dir & FS_RESOLVE_UNIX, 0);
         assert_eq!(rw_dir & FS_EXECUTE, 0);
 
-        let rwx_dir = access_for_abi9_fd(DiskAccess::READ_WRITE_EXEC, true, false, true);
+        // no_symlinks strips FS_MAKE_SYM in both ABI v5 and ABI v9 masks.
+        assert_eq!(FS_MAKE_SYM, landlock::BitFlags::<AccessFs>::from(AccessFs::MakeSym).bits());
+        let rw_nosym = access_for_abi9_fd(DiskAccess::READ_WRITE, true, false, true, true);
+        assert_eq!(rw_nosym & FS_MAKE_SYM, 0);
+        assert_ne!(rw_nosym & FS_WRITE_FILE, 0);
+        let v5_nosym = access_for_path(Path::new("/tmp"), DiskAccess::READ_WRITE, true);
+        assert!(!v5_nosym.contains(AccessFs::MakeSym));
+        assert!(v5_nosym.contains(AccessFs::WriteFile));
+
+        let rwx_dir = access_for_abi9_fd(DiskAccess::READ_WRITE_EXEC, true, false, true, false);
         assert_eq!(rwx_dir, ALL_ABI_V5_FS | FS_RESOLVE_UNIX);
 
         // Writable socket: keeps RESOLVE_UNIX only when allowed, strips dir-only bits (REFER, READ_DIR).
-        let rw_sock = access_for_abi9_fd(DiskAccess::READ_WRITE, false, true, true);
+        let rw_sock = access_for_abi9_fd(DiskAccess::READ_WRITE, false, true, true, false);
         assert_ne!(rw_sock & FS_RESOLVE_UNIX, 0);
         assert_eq!(rw_sock & (FS_REFER | FS_READ_DIR | FS_EXECUTE), 0);
 
-        let rw_sock_denied = access_for_abi9_fd(DiskAccess::READ_WRITE, false, true, false);
+        let rw_sock_denied = access_for_abi9_fd(DiskAccess::READ_WRITE, false, true, false, false);
         assert_eq!(rw_sock_denied & FS_RESOLVE_UNIX, 0);
 
         // Writable regular/device node: keeps IOCTL_DEV, strips dir-only bits and RESOLVE_UNIX.
-        let rw_dev = access_for_abi9_fd(DiskAccess::READ_WRITE, false, false, true);
+        let rw_dev = access_for_abi9_fd(DiskAccess::READ_WRITE, false, false, true, false);
         assert_ne!(rw_dev & FS_IOCTL_DEV, 0);
         assert_eq!(rw_dev & (FS_REFER | FS_READ_DIR | FS_RESOLVE_UNIX | FS_EXECUTE), 0);
     }

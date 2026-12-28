@@ -21,7 +21,7 @@ Settings restarts the Gateway or stops a chat. Three kinds of change are differe
   allowed addresses (**Remote access**) are never changed by an Editor message or web page without you. Every open
   Editor asks "Allow this change?". The change is made only when you click **Allow**. **Refuse** drops it, and an
   unanswered change expires after five minutes. *(Note: when **OS file protection** is off, which is the default in
-  0.1.1, an agent runs as your user account and can reach files you can; turn on **OS file protection** in
+  0.1.2, an agent runs as your user account and can reach files you can; turn on **OS file protection** in
   [Permissions](#permissions) if you want OS-level confinement.)*
 - **Changes that apply to new or restarted chats.** Turning **OS file protection** on, adding a folder exception, or
   changing hardware device access applies to chats started or restarted after the change. Restart open chats to cover
@@ -173,7 +173,7 @@ Switch to the **Projects** tab on the left to see every project, its folders and
 
 Pioneer separates permissions into two layers:
 
-1. **OS file protection (optional, off by default in Pioneer 0.1.1).** Turn it on with the master **OS file
+1. **OS file protection (optional, off by default in Pioneer 0.1.2).** Turn it on with the master **OS file
    protection** toggle at the top, and toggle individual agents underneath. Turning OS file protection on, or adding a
    folder exception, applies to chats started or restarted after the change; restart open chats to cover them. When OS
    file protection is enabled, Linux **Landlock** filesystem rules confine each enabled agent to its project folder and

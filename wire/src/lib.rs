@@ -2496,6 +2496,48 @@ pub struct MemoryInfo {
     /// (`dt id`, `dt name`), or why not yet, in words. `None` with the flag off: nothing shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_id_name: Option<String>,
+    /// Live Memory Service processing health rolled up from `GET {store}/health`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_health: Option<MemoryServiceHealth>,
+}
+
+/// Overall health status of the configured Memory Service (`GET /health`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryHealthStatus {
+    Ok,
+    Warning,
+    Error,
+    Unreachable,
+    Checking,
+}
+
+/// Severity of one plain-English Memory health issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryIssueSeverity {
+    Warning,
+    Error,
+}
+
+/// One sanitized, plain-English issue reported by Memory Service `GET /health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHealthIssue {
+    pub code: String,
+    pub severity: MemoryIssueSeverity,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+}
+
+/// Sanitized snapshot of the configured Memory Service's processing health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryServiceHealth {
+    pub status: MemoryHealthStatus,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<MemoryHealthIssue>,
+    pub checked_at: String,
 }
 
 /// A send that has not got in yet.

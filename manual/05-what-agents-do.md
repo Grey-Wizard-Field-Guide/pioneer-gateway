@@ -24,7 +24,8 @@ end always names the chat.
 
 The same turning ring shows on the chat's row in the list. When chats are active or waiting, the System Health dot in
 the top bar expands into a pill counting across all chats (for example, `1 waiting · 1 chat working`), with a hover
-popover that lists each chat and lets you act on or jump straight to it.
+popover that lists each chat and lets you act on or jump straight to it; the dot itself still turns amber or red for
+Gateway or Memory issues (click it for details).
 
 A desktop notification comes when a chat you aren't looking at finishes, or waits on you. The browser asks for
 permission the first time. **Settings › Notifications** turns each kind on and off ([Settings](11-settings.md)).
@@ -83,7 +84,7 @@ every folder. **Settings › Permissions** lists every kept answer and lets you 
 
 ## OS file protection
 
-**OS file protection** is **optional and off by default in Pioneer 0.1.1**. Turn it on in **Settings › Permissions**
+**OS file protection** is **optional and off by default in Pioneer 0.1.2**. Turn it on in **Settings › Permissions**
 (where you can toggle it globally and per agent). Turning OS file protection on, or adding a folder exception, applies
 to chats started or restarted after the change; restart open chats to cover them. When OS file protection is off,
 shell commands inside your project default to your agent's normal approval prompts (or your saved Application Grants /

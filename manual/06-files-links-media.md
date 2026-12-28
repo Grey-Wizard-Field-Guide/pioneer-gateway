@@ -40,13 +40,14 @@ in [Panes and layout](04-panes-and-layout.md#codes-file-tree).
   disk while it is open, a bar says "changed on disk" and offers **Reload**.
 - **Markdown** opens formatted, with its headings, lists, links and pictures. **Text** switches to the source to edit
   it, and **Formatted** switches back. A link to another file in the folder opens that file in Code; a web link
-  opens in the browser pane.
+  opens in the browser pane. Right-click any local inline picture to choose **Copy image**.
 
   ![A README opened formatted in Code](https://pioneer-engine.com/manual/images/06-code-markdown.png)
 
 - **Pictures** (PNG, JPEG, GIF, WebP) open fitted to the pane, with their size in pixels and on disk. **Fit** (`0`)
   and **Actual size** (`1`) switch the zoom; the wheel zooms, a drag pans, and `←` `→` step through the folder's
-  pictures. An SVG has **Image** and **Text**. When an agent changes a picture, Code shows the new one.
+  pictures. Click **Copy** in the preview bar or right-click the picture (**Copy image**) to copy it to your
+  clipboard. An SVG has **Image** and **Text**. When an agent changes a picture, Code shows the new one.
 - **Videos and sounds** play in Code, in the Editor's own player.
 - **PDFs** open in the browser pane beside Code.
 - **Other files**, such as an archive or a font, say "is a binary file" and offer **Open in your editor**.
@@ -87,8 +88,23 @@ chat's pane; your other panes stay as they are.
 
 - The wheel zooms toward the pointer, a drag pans and a double-click fits it again.
 - `←` and `→` step through this chat's pictures.
+- **Copy** (or `Ctrl C`, or right-click -> **Copy image**) copies the picture to your clipboard as a clean PNG (the
+  button briefly shows `Copying…`, then `Copied`).
 - **Open in Code** opens it in Code beside the chat.
 - `Esc`, **Back to chat**, **×** or a click on the dimmed chat around it closes the viewer.
+
+### Copying pictures
+
+You can copy any local PNG, JPEG, WebP, or GIF picture straight to your system clipboard from four places:
+
+- **Chat messages and tool cards:** right-click an inline picture or thumbnail and choose **Copy image** (or **Copy**).
+- **Formatted Markdown in Code:** right-click an inline picture and choose **Copy image**.
+- **Code image preview:** click **Copy** in the preview toolbar, or right-click the picture and choose **Copy image**.
+- **The picture viewer:** click **Copy**, right-click the picture (**Copy image**), or press `Ctrl C`.
+
+Pioneer normally redraws the picture as a clean PNG, which removes embedded metadata such as EXIF and makes pasting
+reliable across Linux apps on both Wayland and X11. If a PNG can't be redrawn, the original file is copied as it is.
+External cross-origin web images are not copied directly.
 
 ## Video and sound
 

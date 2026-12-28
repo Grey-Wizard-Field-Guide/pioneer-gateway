@@ -296,6 +296,8 @@ pub struct HostState {
     pub last_sweep: std::sync::Mutex<Option<wire::MemorySweep>>,
     /// With `memory-sweep-every-agent` on: whether the sweep asks every agent, or why not yet (Settings › Memory).
     pub every_agent: std::sync::Mutex<Option<String>>,
+    /// Live Memory Service processing health (`GET {store}/health`), single-flight probed.
+    pub memory_health: crate::memory::MemoryHealthTracker,
     /// What the host has learnt of each site the Browser pane showed or refused.
     pub frames: crate::frame::FrameChecks,
     /// The pages each chat's agent named to show, for the host's own check.
@@ -988,6 +990,7 @@ impl HostState {
             frames: Default::default(),
             last_sweep: std::sync::Mutex::new(None),
             every_agent: std::sync::Mutex::new(None),
+            memory_health: crate::memory::MemoryHealthTracker::new(),
             searches: std::sync::Mutex::new(HashMap::new()),
             search_ids: AtomicU64::new(1),
             replaying: std::sync::Mutex::new(Default::default()),
@@ -2138,6 +2141,24 @@ impl HostState {
         )
     }
 
+    /// Probe configured Memory Service `GET {store}/health` (single-flight) and broadcast updated
+    /// `Settings` to connected pages whenever the health summary changes.
+    pub async fn probe_memory_health(self: &Arc<Self>) {
+        let Some(store) = self.memory_store.store.clone() else {
+            return;
+        };
+        let Some(_permit) = self.memory_health.try_begin_probe() else {
+            if self.memory_health.check_staleness_changed(true) {
+                let _ = self.to_page.send(self.settings_msg());
+            }
+            return;
+        };
+        let outcome = crate::memory::fetch_service_health(&store).await;
+        if self.memory_health.record_probe(outcome) {
+            let _ = self.to_page.send(self.settings_msg());
+        }
+    }
+
     /// Execute an on-demand Settings › Memory action strictly against this instance's capture store
     /// (`self.memory_store.store`), never `PIONEER_CHAT_VIEWER_STORE`.
     pub async fn handle_memory_action(
@@ -2147,7 +2168,7 @@ impl HostState {
         let Some(store) = self.memory_store.store.clone() else {
             return Err("Memory store is not configured on this instance.".into());
         };
-        match action {
+        let res = match action {
             wire::MemoryAction::Status => crate::memory::fetch_pass_status(&store).await,
             wire::MemoryAction::RunPass => {
                 if !self.capturing_now() {
@@ -2165,7 +2186,9 @@ impl HostState {
                 let secret = self.datalake_settings_key();
                 crate::memory::trigger_cleanup_with_auth(&store, secret.as_ref()).await
             }
-        }
+        };
+        self.probe_memory_health().await;
+        res
     }
 
     /// Codex's and Claude's own sessions in the recent folders (`session/list`), added to the rail as
@@ -3948,6 +3971,7 @@ impl HostState {
         about.memory.sweep = self.last_sweep.lock().unwrap().clone();
         about.memory.public_id_name = Some(crate::memory::m2::words(&self.memory_store));
         about.memory.every_agent = Some(self.every_agent.lock().unwrap().clone().unwrap_or_else(|| "not asked yet: memory's client is asked whether it takes the list a minute after start".to_owned()));
+        about.memory.service_health = self.memory_health.effective_snapshot(self.memory_store.store.is_some());
         for r in about.memory.routes.iter_mut() {
             let spool = crate::agent::AGENTS.iter().any(|d| d.id == r.agent && crate::memory::capture_of(true, d).is_some_and(|c| c.from_record()));
             if spool {
@@ -6784,7 +6808,35 @@ pub async fn serve(cfg: HostConfig) -> std::io::Result<()> {
                 if st.capturing_now() {
                     st.memory_sweep().await;
                 }
+                st.probe_memory_health().await;
                 tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+            }
+        });
+    }
+    // Lightweight Memory Service `/health` probe: runs at startup and every <= 30s so System Health
+    // never stays falsely green when Memory passes, Hot Buffer, embedder, storage, or backups fail.
+    if state.memory_store.store.is_some() {
+        let st = state.clone();
+        let interval_s = std::env::var("PIONEER_CHAT_MEMORY_HEALTH_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(2, 30);
+        tokio::spawn(async move {
+            loop {
+                st.probe_memory_health().await;
+                tokio::time::sleep(std::time::Duration::from_secs(interval_s)).await;
+            }
+        });
+        // Independent staleness watcher so a hung probe or stalled loop always pushes `Unreachable`
+        // once the last snapshot crosses the 90s expiry window.
+        let st_stale = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                if st_stale.memory_health.check_staleness_changed(true) {
+                    let _ = st_stale.to_page.send(st_stale.settings_msg());
+                }
             }
         });
     }

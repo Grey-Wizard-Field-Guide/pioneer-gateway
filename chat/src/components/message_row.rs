@@ -37,6 +37,8 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
     // stay live.
     let md_cache: Rc<RefCell<Option<(Option<Rc<wire::safeshare::Masker>>, String)>>> =
         use_hook(|| Rc::new(RefCell::new(None)));
+    let mut md_img_ctx = use_signal(|| None::<(f64, f64, String)>);
+    let md_copy_status = use_signal(super::image_copy::CopyStatus::default);
     match &*row.read() {
         Row::User { text, mid_turn, atts } => {
             // Rewind to here: on the chat's own messages (not a sub-agent's, not one told
@@ -143,8 +145,46 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
                 *md_cache.borrow_mut() = Some((cur_masker, rendered.clone()));
                 rendered
             };
-            rsx! { div { class: "agent-text md px-0.5 text-fg", dangerous_inner_html: "{html}",
-                onclick: move |e| md_click(&e, &sid, &on_intent) } }
+            rsx! {
+                div {
+                    class: "agent-text md px-0.5 text-fg",
+                    dangerous_inner_html: "{html}",
+                    onclick: move |e| md_click(&e, &sid, &on_intent),
+                    oncontextmenu: move |e: MouseEvent| {
+                        if e.modifiers().shift() {
+                            return;
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            use dioxus::web::WebEventExt;
+                            use wasm_bindgen::JsCast;
+                            let el = e.as_web_event().target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                            if let Some(img) = el.and_then(|x| x.closest("img.md-img").ok().flatten()) {
+                                let src = img.get_attribute("src").unwrap_or_default();
+                                if !src.is_empty() {
+                                    e.prevent_default();
+                                    e.stop_propagation();
+                                    let pt = e.client_coordinates();
+                                    md_img_ctx.set(Some((pt.x, pt.y, src)));
+                                }
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = e;
+                        }
+                    },
+                }
+                if let Some((mx, my, src)) = md_img_ctx() {
+                    super::image_copy::ImageContextMenu {
+                        x: mx,
+                        y: my,
+                        url: src,
+                        status: md_copy_status,
+                        on_close: move |_| md_img_ctx.set(None),
+                    }
+                }
+            }
         }
         Row::Thought { text } => {
             let sid = log.entry.read().session_id.0.to_string();

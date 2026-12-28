@@ -87,7 +87,7 @@ A backup is **not encrypted**, so anyone who can open the folder can read your c
 
 ### Back up
 
-In the Editor, open **Settings › Memory**, choose a backup folder and press **Back up now**. To back up once a day, set the schedule to **Daily**. The schedule is off until you turn it on. Pioneer keeps 7 daily and 4 weekly backups unless you change that. **Storage health** in the same section shows table count, on-disk versus live size, free disk space and any storage warnings.
+In the Editor, open **Settings › Memory**, choose a backup folder and press **Back up now**. To back up once a day, set the schedule to **Daily**. The schedule is off until you turn it on. Pioneer keeps 7 daily and 4 weekly backups unless you change that. **Storage health** in the same section shows table count, on-disk versus live size, free disk space and any storage warnings. When Storage health or a background memory pass reports a warning or error, the top bar's **System Health dot** also turns amber or red; click it and choose **Open Memory settings… →** to jump straight here.
 
 ![Settings › Memory: Storage health and Local Memory backups with destination folder, daily schedule, retention and verified snapshots](https://pioneer-engine.com/manual/images/10-memory-backup.png)
 
@@ -135,7 +135,7 @@ Your memory is unavailable during steps 2 and 3. If anything fails, or if you pr
 - The backup's model services and backup folder may not be taken over. If Pioneer says so, choose them again in Settings.
 - Chats saved after the backup was made are not in the restored memory. They are in the memory you had before.
 - Do not change a port or stop Pioneer's services by hand while a restore runs.
-- Only one backup or restore runs at a time. Install, Update and Remove wait for it.
+- Only one backup or restore runs at a time. While one runs, Install, Update and Remove change nothing and ask you to try again when it is done.
 
 ## Local models (Pioneer Model Manager)
 

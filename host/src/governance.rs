@@ -474,9 +474,16 @@ pub fn detect_rust_toolchain(home: &Path) -> (bool, Option<String>) {
 }
 
 /// Detect `mold` on trusted absolute `PATH` entries, returning its canonical absolute binary path
-/// (never picking up a project-local or `.venv/bin` `mold`).
+/// (never picking up a project-local or `.venv/bin` `mold`). Verifies the sibling `ld.mold`
+/// wrapper exists alongside `mold` so GCC `cc -B<dir> -fuse-ld=mold` can resolve it cleanly.
 pub fn detect_mold_abs(home: &Path) -> Option<PathBuf> {
-    find_trusted_executable_abs("mold", home, &[])
+    let abs = find_trusted_executable_abs("mold", home, &[])?;
+    let parent = abs.parent()?;
+    if parent.join("ld.mold").exists() {
+        Some(abs)
+    } else {
+        None
+    }
 }
 
 /// Fast Always-ON probe checking whether an external `sccache` TCP server answers on `127.0.0.1:4226`.
@@ -485,8 +492,12 @@ pub fn probe_host_sccache_4226() -> bool {
     TcpStream::connect_timeout(&addr, HOST_SCCACHE_PROBE_TIMEOUT).is_ok()
 }
 
-/// Apply optional `-C link-arg=-fuse-ld=<abs_mold>` to `RUSTFLAGS` without duplicating or clobbering
-/// an existing `-fuse-ld` flag.
+/// Apply optional `-C link-arg=-B<trusted_dir> -C link-arg=-fuse-ld=mold` to `RUSTFLAGS` without
+/// duplicating or clobbering an existing `-fuse-ld` flag.
+///
+/// GCC (`cc`) rejects an absolute path in `-fuse-ld=/usr/bin/mold`; passing `-fuse-ld=mold`
+/// paired with `-B<parent_dir>` works with both GCC and Clang while pinning linker lookup to
+/// the trusted directory verified by [`detect_mold_abs`].
 pub fn apply_mold_rustflags(envs: &mut HashMap<String, String>, mold_abs: &Path) {
     let existing = envs
         .get("RUSTFLAGS")
@@ -496,13 +507,13 @@ pub fn apply_mold_rustflags(envs: &mut HashMap<String, String>, mold_abs: &Path)
     if existing.contains("fuse-ld=") {
         return;
     }
-    let Some(path_str) = mold_abs.to_str() else {
+    let Some(parent_str) = mold_abs.parent().and_then(Path::to_str) else {
         return;
     };
-    if path_str.chars().any(char::is_whitespace) {
+    if parent_str.is_empty() || parent_str.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return;
     }
-    let addition = format!("-C link-arg=-fuse-ld={path_str}");
+    let addition = format!("-C link-arg=-B{parent_str} -C link-arg=-fuse-ld=mold");
     let next = if existing.trim().is_empty() {
         addition
     } else {
@@ -1119,16 +1130,79 @@ mod tests {
         assert!(!envs_proj.contains_key("CARGO_PROFILE_DEV_DEBUG"));
 
         let mut envs_mold = HashMap::new();
+        envs_mold.insert("RUSTFLAGS".into(), String::new());
         apply_mold_rustflags(&mut envs_mold, Path::new("/usr/bin/mold"));
         assert_eq!(
             envs_mold.get("RUSTFLAGS").map(String::as_str),
-            Some("-C link-arg=-fuse-ld=/usr/bin/mold")
+            Some("-C link-arg=-B/usr/bin -C link-arg=-fuse-ld=mold")
         );
         // Existing -fuse-ld is preserved untouched.
         apply_mold_rustflags(&mut envs_mold, Path::new("/opt/other/mold"));
         assert_eq!(
             envs_mold.get("RUSTFLAGS").map(String::as_str),
-            Some("-C link-arg=-fuse-ld=/usr/bin/mold")
+            Some("-C link-arg=-B/usr/bin -C link-arg=-fuse-ld=mold")
         );
+    }
+
+    #[test]
+    fn emitted_mold_rustflags_actually_link_with_cc_and_rustc() {
+        let Some(mold_abs) = detect_mold_abs(Path::new("/home/person")) else {
+            return;
+        };
+        let mut envs = HashMap::new();
+        envs.insert("RUSTFLAGS".into(), String::new());
+        apply_mold_rustflags(&mut envs, &mold_abs);
+        let flags = envs.get("RUSTFLAGS").expect("RUSTFLAGS must be set");
+        let rustc_args: Vec<&str> = flags.split_whitespace().collect();
+        assert!(
+            rustc_args.contains(&"link-arg=-fuse-ld=mold"),
+            "must pass -fuse-ld=mold (name only) for GCC compatibility: {flags}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("pioneer-mold-link-test-{}", crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("main.rs");
+        let bin = dir.join("main_bin");
+        std::fs::write(&src, "fn main() {}\n").unwrap();
+
+        // Invoke real `rustc` with the exact emitted flags (which links through the system `cc` driver).
+        let out = Command::new("rustc")
+            .args(&rustc_args)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .env_remove("RUSTFLAGS")
+            .output()
+            .expect("rustc must run");
+        assert!(
+            out.status.success(),
+            "rustc linking with emitted mold RUSTFLAGS ({flags}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run = Command::new(&bin).status().expect("linked binary must run");
+        assert!(run.success(), "linked binary exited non-zero");
+
+        // Also invoke system `cc` directly with the extracted `-B...` and `-fuse-ld=mold` link-args.
+        let cc_args: Vec<&str> = rustc_args
+            .iter()
+            .filter_map(|a| a.strip_prefix("link-arg="))
+            .collect();
+        let c_src = dir.join("main.c");
+        let c_bin = dir.join("main_c_bin");
+        std::fs::write(&c_src, "int main(void) { return 0; }\n").unwrap();
+        let cc_out = Command::new("cc")
+            .arg(&c_src)
+            .args(&cc_args)
+            .arg("-o")
+            .arg(&c_bin)
+            .output()
+            .expect("cc must run");
+        assert!(
+            cc_out.status.success(),
+            "cc linking with extracted mold flags ({cc_args:?}) failed: {}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

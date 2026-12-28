@@ -46,19 +46,35 @@ fn kept_in_code(folder: &str, url: &str) -> Option<(String, String)> {
     (!folder.is_empty()).then(|| (folder.to_owned(), format!("{}{f}", wire::shows::CHAT_PICTURE)))
 }
 
-/// A sent or tray image over the chat its element is drawn in (the pane from its `data-pane`).
-pub fn show_from(ctx: Option<PictureCtx>, el: Option<web_sys::Element>, url: String, name: String) -> bool {
-    let Some(PictureCtx(mut shown)) = ctx else { return false };
-    let Some(pane_el) = el.and_then(|e| e.closest("[data-pane]").ok().flatten()) else { return false };
-    let Some(pane) = pane_el.get_attribute("data-pane") else { return false };
-    let session = pane_el.query_selector(".pane-header").ok().flatten().and_then(|h| h.get_attribute("data-session")).unwrap_or_default();
+/// Extract `(pane, session, folder)` from any DOM element inside a chat pane.
+pub fn pane_target_from(el: Option<&web_sys::Element>) -> Option<(String, String, String)> {
+    let pane_el = el.and_then(|e| e.closest("[data-pane]").ok().flatten())?;
+    let pane = pane_el.get_attribute("data-pane")?;
+    let session = pane_el
+        .query_selector(".pane-header")
+        .ok()
+        .flatten()
+        .and_then(|h| h.get_attribute("data-session"))
+        .unwrap_or_default();
     if session.is_empty() {
-        return false;
+        return None;
     }
     let folder = pane_el.get_attribute("data-folder").unwrap_or_default();
+    Some((pane, session, folder))
+}
+
+/// Show a picture overlay in a known `(pane, session, folder)` without retaining a DOM element.
+pub fn show_in_pane(ctx: Option<PictureCtx>, pane: String, session: String, folder: String, url: String, name: String) -> bool {
+    let Some(PictureCtx(mut shown)) = ctx else { return false };
     let code = kept_in_code(&folder, &url);
     shown.write().insert(pane, Pic { session, url, name, code, video: false });
     true
+}
+
+/// A sent or tray image over the chat its element is drawn in (the pane from its `data-pane`).
+pub fn show_from(ctx: Option<PictureCtx>, el: Option<web_sys::Element>, url: String, name: String) -> bool {
+    let Some((pane, session, folder)) = pane_target_from(el.as_ref()) else { return false };
+    show_in_pane(ctx, pane, session, folder, url, name)
 }
 
 /// The chat's pictures in the thread's order: each message's images, each tool's pictures, once each.
@@ -170,6 +186,8 @@ pub fn ViewerBar(
     on_code: Option<EventHandler<()>>,
     code_class: String,
     code_title: String,
+    #[props(default)] on_copy: Option<EventHandler<()>>,
+    #[props(default)] copy_status: Option<super::image_copy::CopyStatus>,
     #[props(default)] bar_class: String,
     children: Element,
 ) -> Element {
@@ -187,9 +205,36 @@ pub fn ViewerBar(
                 }
                 super::chat_actions::CloseX { on_close: move |_| on_close.call(()), push: "".to_owned(), show_key: false }
             }
-            // What is shown (its name, place and size), Open in Code, and the way back.
+            // What is shown (its name, place and size), Copy, Open in Code, and the way back.
             div { class: "h-10 flex items-center gap-2 pl-3.5 pr-2",
                 div { class: "viewer-details min-w-0 flex-1 flex items-center gap-2.5 overflow-hidden", {children} }
+                if let Some(copy_cb) = on_copy {
+                    {
+                        let st = copy_status.unwrap_or_default();
+                        let label = st.label();
+                        let is_copied = st.is_copied();
+                        let failed = st.failed_reason().map(str::to_owned);
+                        let copy_cls = if is_copied {
+                            "border-green/60 bg-green/15 text-green"
+                        } else if failed.is_some() {
+                            "border-red/60 bg-red/10 text-red"
+                        } else {
+                            "border-line2 bg-card text-fg hover:border-blue"
+                        };
+                        let copy_title = failed.unwrap_or_else(|| "Copy image to clipboard (Ctrl+C)".to_owned());
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                class: "pic-copy shrink-0 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] border text-[12px] cursor-pointer {copy_cls}",
+                                "data-copied": if is_copied { "yes" } else { "no" },
+                                title: "{copy_title}",
+                                onclick: move |e: MouseEvent| { e.stop_propagation(); copy_cb.call(()); },
+                                span { class: "flex", super::CopyIcon {} }
+                                span { "{label}" }
+                            }
+                        }
+                    }
+                }
                 button { class: "{code_class} shrink-0 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] border border-line2 bg-card text-[12px] {code_cls}",
                     disabled: on_code.is_none(),
                     title: "{code_title}",

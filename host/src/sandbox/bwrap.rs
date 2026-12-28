@@ -163,10 +163,10 @@ mod tests {
         // Branch 1: `profile.rules` populated.
         let profile_rules = SandboxProfile {
             rules: vec![
-                SandboxRule { path: PathBuf::from("/dev/null"), access: DiskAccess::READ_WRITE, is_temp_root: false },
-                SandboxRule { path: PathBuf::from("/dev/mem"), access: DiskAccess::READ_WRITE, is_temp_root: false },
-                SandboxRule { path: hw.clone(), access: DiskAccess::READ_WRITE, is_temp_root: false },
-                SandboxRule { path: PathBuf::from("/tmp"), access: DiskAccess::READ_WRITE_EXEC, is_temp_root: true },
+                SandboxRule { path: PathBuf::from("/dev/null"), access: DiskAccess::READ_WRITE, is_temp_root: false, no_symlinks: false },
+                SandboxRule { path: PathBuf::from("/dev/mem"), access: DiskAccess::READ_WRITE, is_temp_root: false, no_symlinks: false },
+                SandboxRule { path: hw.clone(), access: DiskAccess::READ_WRITE, is_temp_root: false, no_symlinks: false },
+                SandboxRule { path: PathBuf::from("/tmp"), access: DiskAccess::READ_WRITE_EXEC, is_temp_root: true, no_symlinks: false },
             ],
             read_paths: Vec::new(),
             read_write_paths: Vec::new(),
@@ -229,7 +229,7 @@ mod tests {
 
         // 1. Valid proxy socket -> --bind <sock> <sock> + --setenv DBUS_SESSION_BUS_ADDRESS unix:path=<sock>
         let prof_ok = SandboxProfile {
-            rules: vec![SandboxRule { path: PathBuf::from("/usr"), access: DiskAccess::READ_EXEC, is_temp_root: false }],
+            rules: vec![SandboxRule { path: PathBuf::from("/usr"), access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false }],
             read_paths: Vec::new(),
             read_write_paths: Vec::new(),
             hidden_paths: Vec::new(),
@@ -263,7 +263,7 @@ mod tests {
         // 2. None / symlink / regular file -> --unsetenv DBUS_SESSION_BUS_ADDRESS and no --bind
         for bad in [None, Some(symlink_sock), Some(regular_file)] {
             let prof_bad = SandboxProfile {
-                rules: vec![SandboxRule { path: PathBuf::from("/usr"), access: DiskAccess::READ_EXEC, is_temp_root: false }],
+                rules: vec![SandboxRule { path: PathBuf::from("/usr"), access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false }],
                 read_paths: Vec::new(),
                 read_write_paths: Vec::new(),
                 hidden_paths: Vec::new(),
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn bwrap_enforces_unshare_pid_tmpfs_run_and_unsetenv_secrets() {
         let prof = SandboxProfile {
-            rules: vec![SandboxRule { path: PathBuf::from("/usr"), access: DiskAccess::READ_EXEC, is_temp_root: false }],
+            rules: vec![SandboxRule { path: PathBuf::from("/usr"), access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false }],
             read_paths: Vec::new(),
             read_write_paths: Vec::new(),
             hidden_paths: Vec::new(),

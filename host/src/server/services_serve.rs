@@ -223,6 +223,7 @@ impl HostState {
                     tier: crate::sandbox::AccessTier::WorkspaceRw,
                     is_temp_root: false,
                     is_agent_runtime: false,
+                    no_symlinks: false,
                 });
             }
         }

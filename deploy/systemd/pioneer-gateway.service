@@ -13,7 +13,7 @@ WorkingDirectory=%h/.pioneer/bin/gateway
 EnvironmentFile=-%h/.pioneer/secrets
 # The agents' adapters start through npx (Node, put in ~/.pioneer/bin by the install); an agent the person
 # installed is found through their login shell ($SHELL -lc 'command -v <the program its entry names>').
-Environment=PATH=%h/.pioneer/bin:%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.pioneer/bin:%h/.local/bin:%h/.opencode/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.pioneer/bin/gateway/bin/agent-chat-host
 Restart=on-failure
 RestartSec=5

@@ -4,6 +4,30 @@ This repository holds the Editor and the Gateway Service that runs your agents. 
 [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the memory's in
 [pioneer-memory](https://github.com/Grey-Wizard-Field-Guide/pioneer-memory/blob/main/CHANGELOG.md).
 
+## 0.1.2
+
+### Added
+
+- Copy image: copy a picture to your clipboard from a chat, a formatted
+  Markdown page, the Code pane or the picture viewer.
+
+### Changed
+
+- The health light in the top bar now covers the memory as well as the
+  Gateway. It turns amber for a warning and red for an error, and a click
+  shows the reason.
+- Pioneer Engine has a new logo.
+
+### Fixed
+
+- A security fix for folder protection. If you turned it on under
+  Settings > Permissions, please update.
+- The health light stayed green when the memory had a problem.
+- Agent builds with the mold linker turned on failed when the system
+  compiler was GCC.
+- With agent build limits on, the Rust build queue now covers `cargo` from a
+  standard rustup install.
+
 ## 0.1.1
 
 ### Added

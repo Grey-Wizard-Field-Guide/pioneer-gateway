@@ -302,6 +302,7 @@ pub fn ChatPage(
     });
     // The picture each chat pane shows over itself: a click on a picture in a chat.
     let mut pictures = use_context_provider(|| super::picture_overlay::PictureCtx(Signal::new(HashMap::new()))).0;
+    use_context_provider(|| super::image_copy::ImageMenuCtx(Signal::new(None)));
     // File heat's kind: one pick for Code, Git and the review, kept in this browser.
     use_context_provider(|| crate::heat::HeatPick(Signal::new(crate::heat::kept_mode())));
     // A working chat asks before it is shut down or archived; archiving shows "Archived · Undo".
@@ -1708,6 +1709,7 @@ pub fn ChatPage(
             } else if picking() && pick_folder().is_none() {
                 super::open_box::OpenBox { mode: crate::model::OpenMode::Folder(crate::model::FolderPurpose::NewChat), on_close: move |_| picking.set(false) }
             }
+            super::image_copy::ImageContextMenuHost {}
             if let Some(edit) = project_edit() {
                 {
                     let existing = edit.as_ref().and_then(|id| ws.read().projects.iter().find(|p| &p.id == id).cloned());

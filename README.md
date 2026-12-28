@@ -1,6 +1,6 @@
 # Pioneer Gateway
 
-The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.1`. Run multiple AI coding agents side by side in separate project folders, manage registered agents in the Agent Roster, back up your local Memory, watch every file edit and command in real time, and keep sessions alive after you close the browser.
+The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.2`. Run multiple AI coding agents side by side in separate project folders, manage registered agents in the Agent Roster, back up your local Memory, watch every file edit and command in real time, and keep sessions alive after you close the browser.
 
 ![The Pioneer Engine workspace: a chat with a coding agent beside the project's files and a formatted README](https://pioneer-engine.com/manual/images/04-split.png)
 
@@ -83,7 +83,7 @@ cargo build --release --locked -p host --bin agent-chat-host
 
 ## Pioneer Engine Repositories
 
-Pioneer Engine `0.1.1` consists of four Apache-2.0 repositories:
+Pioneer Engine `0.1.2` consists of four Apache-2.0 repositories:
 
 | Repository | Role |
 | --- | --- |

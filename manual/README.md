@@ -24,7 +24,7 @@ Pioneer has four parts, two that you always use and two that are optional:
 - The **Pioneer Model Manager** (optional) runs free open-source summary and search models on your own machine,
   downloading nothing until you agree.
 
-This manual is for Pioneer 0.1.1 on Linux (x86_64).
+This manual is for Pioneer 0.1.2 on Linux (x86_64).
 
 ## Contents
 

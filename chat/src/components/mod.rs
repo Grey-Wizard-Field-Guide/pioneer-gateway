@@ -10,6 +10,7 @@ pub mod finish;
 pub mod browser;
 pub mod lane_gutter;
 pub mod widgets;
+pub mod image_copy;
 pub mod picture_overlay;
 pub mod player;
 pub mod video;

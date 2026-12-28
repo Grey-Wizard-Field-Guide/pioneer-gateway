@@ -44,6 +44,9 @@ pub struct SandboxRule {
     /// `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` on ABI v9+ so shared-temp sockets (X11, tmux, etc.) stay blocked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_temp_root: bool,
+    /// True when symlink creation (`LANDLOCK_ACCESS_FS_MAKE_SYM`) must be withheld for this folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_symlinks: bool,
 }
 
 /// Platform-neutral disk guard profile ( §2.2).
@@ -420,7 +423,7 @@ impl SandboxProfile {
         if let Some(existing) = self.rules.iter_mut().find(|r| r.path == resolved) {
             existing.access = existing.access.union(DiskAccess::READ_EXEC);
         } else {
-            self.rules.push(SandboxRule { path: resolved, access: DiskAccess::READ_EXEC, is_temp_root: false });
+            self.rules.push(SandboxRule { path: resolved, access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false });
         }
     }
 
@@ -1517,7 +1520,7 @@ assert p.returncode == 0, f'child failed: rc={p.returncode} out={p.stdout} err={
             prof.rules.retain(|r| r.path != tmp_canon && r.path != Path::new("/tmp"));
             prof.read_write_paths.retain(|p| *p != tmp_canon && p != Path::new("/tmp"));
             // Model `/run` ReadOnly parent directory around `$XDG_RUNTIME_DIR`.
-            prof.rules.push(SandboxRule { path: resolve_path_strict(&rt_dir), access: DiskAccess::READ_EXEC, is_temp_root: false });
+            prof.rules.push(SandboxRule { path: resolve_path_strict(&rt_dir), access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false });
             prof
         };
 
@@ -1837,9 +1840,9 @@ except OSError as e:
         let tmp_canon = resolve_path_strict(Path::new("/tmp"));
         prof.rules.retain(|r| r.path != tmp_canon && r.path != Path::new("/tmp"));
         prof.read_write_paths.retain(|p| *p != tmp_canon && p != Path::new("/tmp"));
-        prof.rules.push(SandboxRule { path: resolve_path_strict(&rt_dir), access: DiskAccess::READ_EXEC, is_temp_root: false });
-        prof.rules.push(SandboxRule { path: resolve_path_strict(&ro_dir), access: DiskAccess::READ, is_temp_root: false });
-        prof.rules.push(SandboxRule { path: resolve_path_strict(&tmp_base), access: DiskAccess::READ_WRITE_EXEC, is_temp_root: false });
+        prof.rules.push(SandboxRule { path: resolve_path_strict(&rt_dir), access: DiskAccess::READ_EXEC, is_temp_root: false, no_symlinks: false });
+        prof.rules.push(SandboxRule { path: resolve_path_strict(&ro_dir), access: DiskAccess::READ, is_temp_root: false, no_symlinks: false });
+        prof.rules.push(SandboxRule { path: resolve_path_strict(&tmp_base), access: DiskAccess::READ_WRITE_EXEC, is_temp_root: false, no_symlinks: false });
 
         let bus_clone = discovered_bus.clone();
         let prof_clone = prof.clone();

@@ -197,22 +197,94 @@ pub fn Tray(
 #[component]
 pub fn SentAtts(atts: Vec<Att>) -> Element {
     let over = try_use_context::<super::picture_overlay::PictureCtx>();
+    let img_menu = try_use_context::<super::image_copy::ImageMenuCtx>();
+    let mut copied_idx = use_signal(|| None::<usize>);
+    let copy_status = use_signal(super::image_copy::CopyStatus::default);
     rsx! {
         div { class: "sent-atts flex flex-wrap gap-2 mt-2 whitespace-normal",
             for (i, a) in atts.into_iter().enumerate() {
                 match a {
                     Att::Image { src, token } => {
                         let label = if token.is_empty() { format!("image {}", i + 1) } else { token };
+                        let st = copy_status();
+                        let is_this_copied = copied_idx() == Some(i) && st.is_copied();
+                        let is_this_failed = copied_idx() == Some(i) && st.failed_reason().is_some();
+                        let copy_btn_cls = if is_this_copied {
+                            "opacity-100 border-green/70 bg-bg/95 text-green"
+                        } else if is_this_failed {
+                            "opacity-100 border-red/70 bg-bg/95 text-red"
+                        } else {
+                            "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-line2 bg-bg/90 text-fg hover:border-blue"
+                        };
+                        let copy_title = if is_this_copied {
+                            "Copied".to_owned()
+                        } else if is_this_failed {
+                            st.failed_reason().unwrap_or("Copy failed").to_owned()
+                        } else {
+                            format!("Copy {label} to clipboard")
+                        };
+                        let (src_open, label_open) = (src.clone(), label.clone());
+                        let (src_ctx, label_ctx) = (src.clone(), label.clone());
+                        let src_copy = src.clone();
                         rsx! {
-                            button { key: "a{i}", class: "sent-thumb relative block size-[72px] rounded-lg overflow-hidden border border-line2 cursor-zoom-in hover:border-blue",
-                                "data-token": "{label}",
-                                title: "{label} · click to look at it over the chat",
-                                onclick: {
-                                    let (src, label) = (src.clone(), label.clone());
-                                    move |e: MouseEvent| open_over(over, &e, src.clone(), label.clone())
+                            div {
+                                key: "a{i}",
+                                class: "sent-thumb-wrap group relative size-[72px] shrink-0",
+                                oncontextmenu: move |e: MouseEvent| {
+                                    if e.modifiers().shift() {
+                                        return;
+                                    }
+                                    e.prevent_default();
+                                    e.stop_propagation();
+                                    use dioxus::web::WebEventExt;
+                                    use wasm_bindgen::JsCast;
+                                    let el = e.as_web_event().target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                                    let pt = e.client_coordinates();
+                                    copied_idx.set(Some(i));
+                                    let open = super::picture_overlay::pane_target_from(el.as_ref()).map(|(pane, session, folder)| {
+                                        super::image_copy::ImageMenuOpen::PictureOverlay {
+                                            pane,
+                                            session,
+                                            folder,
+                                            url: src_ctx.clone(),
+                                            name: label_ctx.clone(),
+                                        }
+                                    });
+                                    super::image_copy::open_image_menu(
+                                        img_menu,
+                                        super::image_copy::ImageMenuReq {
+                                            x: pt.x,
+                                            y: pt.y,
+                                            url: src_ctx.clone(),
+                                            status: copy_status,
+                                            open,
+                                        },
+                                    );
                                 },
-                                img { class: "size-full object-cover", src: "{crate::link::auth_asset_url(&src)}", alt: "{label}" }
-                                span { class: "pointer-events-none absolute left-1 bottom-1 px-1 rounded bg-bg/80 text-fg text-[10px] font-mono leading-[15px]", "{label}" }
+                                button { class: "sent-thumb relative block size-full rounded-lg overflow-hidden border border-line2 cursor-zoom-in hover:border-blue",
+                                    "data-token": "{label}",
+                                    title: "{label} · click to look at it over the chat",
+                                    onclick: move |e: MouseEvent| open_over(over, &e, src_open.clone(), label_open.clone()),
+                                    img { class: "size-full object-cover", src: "{crate::link::auth_asset_url(&src)}", alt: "{label}" }
+                                    span { class: "pointer-events-none absolute left-1 bottom-1 px-1 rounded bg-bg/80 text-fg text-[10px] font-mono leading-[15px]", "{label}" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "img-copy-btn absolute top-1 right-1 h-[22px] px-1.5 inline-flex items-center justify-center gap-1 rounded-[5px] border text-[10px] leading-none cursor-pointer transition-opacity {copy_btn_cls}",
+                                    "data-copied": if is_this_copied { "yes" } else { "no" },
+                                    "aria-label": "Copy image",
+                                    title: "{copy_title}",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        copied_idx.set(Some(i));
+                                        super::image_copy::trigger_copy_image(src_copy.clone(), copy_status);
+                                    },
+                                    if is_this_copied {
+                                        span { "Copied" }
+                                    } else {
+                                        span { class: "flex", super::CopyIcon {} }
+                                    }
+                                }
                             }
                         }
                     }

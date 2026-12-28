@@ -89,9 +89,12 @@ The Editor has a two-strip top bar over the list and your panes:
 7. **Agent Roster and your harnesses**, at the foot of the list: click **Agent Roster** to open your Registered Agents
    directory, and see whether each installed harness is signed in.
 
-The **System Health dot** is green while the Editor is connected to the Gateway. Click it to open its status popover
-with the Gateway link, Memory status, active sessions, and a shortcut to **Memory settings…**. If the Gateway restarts,
-the dot turns red and the page connects again by itself.
+The **System Health dot** combines Gateway connection and Memory health: **green** when connected and Memory is healthy
+(or not configured), **amber** while reconnecting or when Memory is checking, paused, or reporting a warning (such as
+low storage or failed jobs), and **red** when disconnected from the Gateway or when Memory is unreachable or reports an
+error. Click the dot to read the exact reason in its popover, jump straight to **Open Memory settings… →**, or check
+active sessions; if the Gateway restarts, the page connects again by itself. See
+[The dot in the top bar isn't green](13-troubleshooting.md#the-dot-in-the-top-bar-isnt-green).
 
 Under each chat pane is its status line: the harness and its state, how full the conversation is, the tokens and the
 cost so far, and the folder's check-in status ([What agents do](05-what-agents-do.md#usage-and-check-in)).

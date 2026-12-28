@@ -85,9 +85,10 @@ pane's menu, or press `Alt P`.
 
 Two strips run across the top of the Editor:
 
-- **Top bar (row 1):** The Pioneer mark (**P**), the sidebar toggle (`Ctrl B`), **Pioneer Engine**, the search box
-  (**Search chats, folders…**, `Ctrl K`), the clickable **System Health dot** (opens a status
-  popover with the Gateway link, Memory status, active sessions, and **Memory settings…**; expands into a live pill
+- **Top bar (row 1):** The Pioneer Engine mark, the sidebar toggle (`Ctrl B`), **Pioneer Engine**, the search box
+  (**Search chats, folders…**, `Ctrl K`), the clickable **System Health dot** (green when Gateway and Memory are
+  healthy, amber while reconnecting or on a Memory warning, red when disconnected or on a Memory error; click for the
+  status popover with **GATEWAY**, **MEMORY**, **ACTIVITY**, and **Open Memory settings… →**; expands into a live pill
   such as `1 waiting · 1 chat working` with a hover popover when chats are active), the **Privacy mode** eye, **?** for
   keyboard shortcuts, and the notched **Settings** cog (`Ctrl ,`).
 - **Tab strip (row 2):** A full-width row holding your project tabs and **+** to add or reopen projects.

@@ -123,6 +123,7 @@ instead. In the viewer:
 | `0` | Fit the picture to the viewer |
 | `1` | Actual size |
 | `←` / `→` | The previous or next picture in this chat |
+| `Ctrl C` | Copy the picture to the clipboard |
 | `Esc` | Back to the chat (**Back to chat**, or a click on the dimmed chat, does the same) |
 
 ## Videos and sounds

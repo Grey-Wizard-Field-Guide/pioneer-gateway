@@ -421,6 +421,9 @@ fn BgState(task: Option<wire::TaskEntry>, since: Option<f64>, folder: String, on
 fn ToolImages(images: Vec<wire::shows::ToolImage>, folder: String, on_intent: EventHandler<ChatIntent>) -> Element {
     let one = images.len() == 1;
     let row_h = images.iter().map(|i| i.h).filter(|h| *h > 0).min().unwrap_or(220).min(220);
+    let img_menu = try_use_context::<super::image_copy::ImageMenuCtx>();
+    let mut copied_file = use_signal(|| None::<String>);
+    let copy_status = use_signal(super::image_copy::CopyStatus::default);
     rsx! {
         div { class: if one { "tool-images flex flex-col items-start gap-[5px] pl-[42px] pr-3 pb-3 pt-0.5 min-w-0" } else { "tool-images tool-images-row flex gap-2 pl-[42px] pr-3 pb-3.5 pt-0.5 overflow-x-auto min-w-0" },
             "data-count": "{images.len()}",
@@ -428,7 +431,10 @@ fn ToolImages(images: Vec<wire::shows::ToolImage>, folder: String, on_intent: Ev
                 {
                     let file = img.file.clone();
                     let file_c = file.clone();
+                    let file_ctx = file.clone();
+                    let file_copy = file.clone();
                     let folder = folder.clone();
+                    let folder_ctx = folder.clone();
                     let words = wire::shows::image_words(img.w, img.h, img.bytes);
                     let alt = img.name.clone().or_else(|| img.path.clone()).unwrap_or_else(|| "picture".into());
                     let style = if one {
@@ -438,20 +444,83 @@ fn ToolImages(images: Vec<wire::shows::ToolImage>, folder: String, on_intent: Ev
                     } else {
                         format!("display:block; height:{row_h}px; width:auto; flex:0 0 auto")
                     };
-                    let img_src = crate::link::auth_asset_url(&format!("{}/{file}", wire::IMAGES_PATH));
+                    let raw_url = format!("{}/{file}", wire::IMAGES_PATH);
+                    let raw_url_ctx = raw_url.clone();
+                    let raw_url_copy = raw_url.clone();
+                    let img_src = crate::link::auth_asset_url(&raw_url);
+                    let st = copy_status();
+                    let is_this_copied = copied_file().as_deref() == Some(file.as_str()) && st.is_copied();
+                    let is_this_failed = copied_file().as_deref() == Some(file.as_str()) && st.failed_reason().is_some();
+                    let copy_btn_cls = if is_this_copied {
+                        "opacity-100 border-green/70 bg-bg/95 text-green"
+                    } else if is_this_failed {
+                        "opacity-100 border-red/70 bg-bg/95 text-red"
+                    } else {
+                        "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-line2 bg-bg/90 text-fg hover:border-blue"
+                    };
+                    let copy_label = if is_this_copied { "Copied" } else if is_this_failed { "Copy failed" } else { "Copy" };
+                    let copy_title = if is_this_failed {
+                        st.failed_reason().unwrap_or("Copy failed").to_owned()
+                    } else {
+                        "Copy image to clipboard".to_owned()
+                    };
                     rsx! {
-                        button { key: "{file}", class: "tool-image block p-0 m-0 bg-transparent border-0 cursor-zoom-in shrink-0 max-w-full text-left",
-                            "data-file": "{file}", "data-w": "{img.w}", "data-h": "{img.h}", "data-bytes": "{img.bytes}",
-                            title: "{alt} · {words} · click to look at it over the chat",
-                            onclick: move |e: MouseEvent| {
+                        div {
+                            key: "{file}",
+                            class: "tool-image-wrap group relative inline-block shrink-0 max-w-full",
+                            oncontextmenu: move |e: MouseEvent| {
+                                if e.modifiers().shift() {
+                                    return;
+                                }
+                                e.prevent_default();
                                 e.stop_propagation();
                                 use dioxus::web::WebEventExt;
                                 use wasm_bindgen::JsCast;
                                 let from = e.as_web_event().target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|el| super::file_link::pane_at(&el));
-                                on_intent.call(ChatIntent::OpenInCode { folder: folder.clone(), path: format!("{}{}", wire::shows::CHAT_PICTURE, file_c), line: None, from_pane: from });
+                                let pt = e.client_coordinates();
+                                copied_file.set(Some(file_ctx.clone()));
+                                super::image_copy::open_image_menu(
+                                    img_menu,
+                                    super::image_copy::ImageMenuReq {
+                                        x: pt.x,
+                                        y: pt.y,
+                                        url: raw_url_ctx.clone(),
+                                        status: copy_status,
+                                        open: Some(super::image_copy::ImageMenuOpen::InCode {
+                                            folder: folder_ctx.clone(),
+                                            file: file_ctx.clone(),
+                                            from_pane: from,
+                                        }),
+                                    },
+                                );
                             },
-                            img { class: "tool-image-img rounded-[6px] border border-line bg-code", src: "{img_src}", loading: "lazy", decoding: "async",
-                                width: "{img.w}", height: "{img.h}", alt: "{alt}", draggable: "false", style: "{style}" }
+                            button { class: "tool-image block p-0 m-0 bg-transparent border-0 cursor-zoom-in shrink-0 max-w-full text-left",
+                                "data-file": "{file}", "data-w": "{img.w}", "data-h": "{img.h}", "data-bytes": "{img.bytes}",
+                                title: "{alt} · {words} · click to look at it over the chat",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    use dioxus::web::WebEventExt;
+                                    use wasm_bindgen::JsCast;
+                                    let from = e.as_web_event().target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|el| super::file_link::pane_at(&el));
+                                    on_intent.call(ChatIntent::OpenInCode { folder: folder.clone(), path: format!("{}{}", wire::shows::CHAT_PICTURE, file_c), line: None, from_pane: from });
+                                },
+                                img { class: "tool-image-img rounded-[6px] border border-line bg-code", src: "{img_src}", loading: "lazy", decoding: "async",
+                                    width: "{img.w}", height: "{img.h}", alt: "{alt}", draggable: "false", style: "{style}" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "img-copy-btn absolute top-1.5 right-1.5 h-6 px-2 inline-flex items-center gap-1 rounded-[6px] border text-[11px] leading-none cursor-pointer shadow-sm transition-opacity {copy_btn_cls}",
+                                "data-copied": if is_this_copied { "yes" } else { "no" },
+                                "aria-label": "Copy image",
+                                title: "{copy_title}",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    copied_file.set(Some(file_copy.clone()));
+                                    super::image_copy::trigger_copy_image(raw_url_copy.clone(), copy_status);
+                                },
+                                span { class: "flex", super::CopyIcon {} }
+                                span { "{copy_label}" }
+                            }
                         }
                         if one {
                             span { class: "tool-image-words text-faint text-[11px]", "{words}" }

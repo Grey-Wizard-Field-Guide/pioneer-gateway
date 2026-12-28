@@ -52,7 +52,7 @@ changing them.
 
 ## Opening the Editor over SSH or from another machine
 
-Pioneer 0.1.1 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
+Pioneer 0.1.2 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
 same-origin browser headers so external websites cannot connect.
 
 | What you see | Cause | Fix |
@@ -64,13 +64,15 @@ same-origin browser headers so external websites cannot connect.
 ## The dot in the top bar isn't green
 
 The clickable **System Health dot** in the top bar (which expands into a live pill such as `1 waiting · 1 chat working`
-when chats are busy) shows the page's connection to the Gateway. Click it to open its status popover for details.
+when chats are busy) reports both the page's connection to the Gateway and Memory health. Hover it for a quick summary,
+or click it to open its **System health** popover (**GATEWAY**, **MEMORY**, **ACTIVITY**, and an
+**Open Memory settings… →** link).
 
-| Dot | Means | Fix |
+| Dot | Means | What to do |
 |---|---|---|
-| Green | Connected. | None |
-| Yellow | Connecting. | Wait: the page tries again by itself, every half second at first and then every 10 seconds at most. |
-| Red | Disconnected, with the reason. | Check that the Gateway is running (above). The page reconnects by itself once it is back. Reload only if it stays red after the Gateway is up. |
+| **Green** (`Healthy`) | Connected to the Gateway, and Memory is healthy and caught up (or not configured). | Nothing needed. |
+| **Amber** (`Reconnecting`, `Checking`, `Attention`, or Memory `Paused`) | Either the Editor is reconnecting to the Gateway, or the Gateway is connected while Memory is checking health, paused, or reporting a warning (for example, failed memory jobs, pending retries, a capture sweep warning, or storage running low or fragmented). | Click the dot to see which section is amber. If **GATEWAY** says `Reconnecting`, wait: the page retries automatically (every half second at first, up to every 10 seconds). If **MEMORY** shows a warning or `Paused`, read the issue card and click **Open Memory settings… →** to inspect **Storage health**, resume capture, or run cleanup or backups. |
+| **Red** (`Disconnected` or `Error`) | Either the Editor lost its connection to the Gateway, or the Gateway is connected while the Memory service is unreachable or reporting an error (for example, a failed background pass, stuck buffer, or unreachable embedder or store). | Click the dot to see which service is red. If **GATEWAY** says `Disconnected`, check that the Gateway is running (above); the page reconnects by itself once it is back (reload only if it stays red after the Gateway is up). If **MEMORY** says `Unreachable` or `Error`, click **Open Memory settings… →** or see [Nothing is captured to the memory](#nothing-is-captured-to-the-memory). |
 
 ## An agent isn't signed in, isn't found, or is too old
 
@@ -108,7 +110,7 @@ If an agent is installed outside your login shell's `PATH`, see
 
 ## OS file protection and Permission denied
 
-OS file protection is optional and off by default in Pioneer 0.1.1. When OS file protection is enabled in
+OS file protection is optional and off by default in Pioneer 0.1.2. When OS file protection is enabled in
 [Settings › Permissions](11-settings.md#permissions), Pioneer confines enabled agents and project services with Linux
 Landlock and a filtered `xdg-dbus-proxy` session bus.
 

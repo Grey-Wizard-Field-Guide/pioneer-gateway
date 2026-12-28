@@ -1746,34 +1746,13 @@ pub(crate) fn CodeWidget(pane: String, widget: PaneWidget, on_intent: EventHandl
                                     }
                                 }
                             } else if show_page {
-                                div { class: "code-page flex-1 min-h-0 overflow-auto",
-                                    onclick: move |e: MouseEvent| {
-                                        use dioxus::web::WebEventExt;
-                                        use wasm_bindgen::JsCast;
-                                        let ev = e.as_web_event();
-                                        if ev.ctrl_key() || ev.meta_key() || ev.shift_key() {
-                                            return;
-                                        }
-                                        let el = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
-                                        // A web link opens in the browser pane beside this Code pane.
-                                        if let Some(w) = el.as_ref().and_then(|el| el.closest("a[href], a[data-ss-href]").ok().flatten()).filter(|a| !a.class_list().contains("file-link")) {
-                                            let href = crate::safeshare::real_href(&w);
-                                            if href.starts_with("http://") || href.starts_with("https://") {
-                                                e.prevent_default();
-                                                on_intent.call(ChatIntent::OpenInBrowser { url: href, folder: None, from: super::file_link::pane_at(&w) });
-                                            }
-                                            return;
-                                        }
-                                        let Some(a) = el.and_then(|el| el.closest("a.file-link").ok().flatten()) else { return };
-                                        e.prevent_default();
-                                        if ev.alt_key() {
-                                            on_intent.call(ChatIntent::OpenInEditor { path: a.get_attribute("data-abs").unwrap_or_default() });
-                                        } else if let Some(r) = a.get_attribute("data-rel") {
-                                            let mut o = open_from_page.clone();
-                                            o(r);
-                                        }
-                                    },
-                                    div { class: "code-md md px-7 py-5 max-w-[920px]", dangerous_inner_html: "{html}" }
+                                MdPageWithImageCopy {
+                                    html,
+                                    on_intent,
+                                    open_from_page: EventHandler::new(move |r: String| {
+                                        let mut o = open_from_page.clone();
+                                        o(r);
+                                    }),
                                 }
                             } else {
                             div { class: "code-editor flex-1 min-h-0 flex flex-col",
@@ -2015,6 +1994,24 @@ pub(crate) fn ImageView(
     };
     let side = "img-step absolute top-1/2 -translate-y-1/2 size-9 grid place-items-center rounded-full bg-bg/70 border border-line2 text-fg text-[20px] leading-none cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity hover:border-blue";
     let side_word = if over || chat_pic.is_some() { "chat's" } else { "folder's" };
+    let copy_status = use_signal(super::image_copy::CopyStatus::default);
+    let img_menu = try_use_context::<super::image_copy::ImageMenuCtx>();
+    let url_bar = url.clone();
+    let url_key = url.clone();
+    let url_menu = url.clone();
+    let url_pane = url.clone();
+    let cur_copy = copy_status();
+    let copy_label = cur_copy.label();
+    let copy_is_copied = cur_copy.is_copied();
+    let copy_failed = cur_copy.failed_reason().map(str::to_owned);
+    let copy_btn_cls = if copy_is_copied {
+        "border-green/60 bg-green/15 text-green"
+    } else if copy_failed.is_some() {
+        "border-red/60 bg-red/10 text-red"
+    } else {
+        "border-line2 bg-card text-fg hover:border-blue"
+    };
+    let copy_btn_title = copy_failed.unwrap_or_else(|| "Copy image to clipboard (Ctrl+C)".to_owned());
     rsx! {
         if over {
             super::picture_overlay::ViewerBar { kind: "picture", glyph: "image", chat: chat.clone(),
@@ -2022,6 +2019,10 @@ pub(crate) fn ImageView(
                 on_code,
                 code_class: "pic-open-code",
                 code_title: if on_code.is_some() { "Open it in Code beside the chat".to_owned() } else { code_off.clone().unwrap_or_else(|| "Code can't show this picture".into()) },
+                on_copy: EventHandler::new(move |_: ()| {
+                    super::image_copy::trigger_copy_image(url_bar.clone(), copy_status);
+                }),
+                copy_status: Some(cur_copy.clone()),
                 span { class: "pic-name truncate min-w-0 text-fg-dim", title: "{crate::safeshare::name(&rel, &rel, true)}", "{crate::safeshare::name(&rel, &rel, true)}" }
                 if let Some(c) = count.clone() { span { class: "img-count tabular-nums shrink-0", "{c}" } }
                 if let Some((w, h)) = nat() { span { class: "img-px tabular-nums shrink-0", "{w} × {h}" } }
@@ -2034,6 +2035,18 @@ pub(crate) fn ImageView(
             div { class: "zoom-mode inline-flex p-0.5 rounded-[7px] border border-line2",
                 button { class: seg(zoom().is_none()), "data-zoom": "fit", title: "The whole picture in the pane (0)", onclick: move |_| fit_now(), "Fit" }
                 button { class: seg(zoom() == Some(1.0)), "data-zoom": "actual", title: "Pixel for pixel (1)", onclick: move |_| zoom_to(1.0, 0.0, 0.0), "Actual size" }
+            }
+            button {
+                r#type: "button",
+                class: "pic-copy h-6 px-2 inline-flex items-center gap-1 rounded-[6px] border text-[11.5px] cursor-pointer {copy_btn_cls}",
+                "data-copied": if copy_is_copied { "yes" } else { "no" },
+                title: "{copy_btn_title}",
+                onclick: move |e: MouseEvent| {
+                    e.stop_propagation();
+                    super::image_copy::trigger_copy_image(url_pane.clone(), copy_status);
+                },
+                span { class: "flex", super::CopyIcon {} }
+                span { "{copy_label}" }
             }
             span { class: "ml-auto" }
             button { class: "zoom-out size-6 grid place-items-center rounded-[6px] border border-line2 text-fg-dim cursor-pointer hover:text-fg", title: "Smaller (−)",
@@ -2161,6 +2174,16 @@ pub(crate) fn ImageView(
             },
             onkeydown: move |e: KeyboardEvent| {
                 let m = e.modifiers();
+                if (m.ctrl() || m.meta()) && !m.alt() && !m.shift() {
+                    if matches!(e.key(), Key::Character(ref c) if c.eq_ignore_ascii_case("c"))
+                        && !super::image_copy::has_text_selection()
+                    {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        super::image_copy::trigger_copy_image(url_key.clone(), copy_status);
+                    }
+                    return;
+                }
                 if m.ctrl() || m.meta() || m.alt() {
                     return;
                 }
@@ -2179,6 +2202,24 @@ pub(crate) fn ImageView(
                     e.prevent_default();
                     e.stop_propagation();
                 }
+            },
+            oncontextmenu: move |e: MouseEvent| {
+                if e.modifiers().shift() {
+                    return;
+                }
+                e.prevent_default();
+                e.stop_propagation();
+                let pt = e.client_coordinates();
+                super::image_copy::open_image_menu(
+                    img_menu,
+                    super::image_copy::ImageMenuReq {
+                        x: pt.x,
+                        y: pt.y,
+                        url: url_menu.clone(),
+                        status: copy_status,
+                        open: None,
+                    },
+                );
             },
             img { class: "code-img block pointer-events-none", src: "{crate::link::auth_asset_url(&url)}", alt: "{rel}", draggable: "false", style: "{img_style}",
                 onload: {
@@ -2207,6 +2248,139 @@ pub(crate) fn ImageView(
             if let Some((w, h)) = nat() { span { class: "img-px tabular-nums", "{w} × {h}" } }
             if let Some(n) = bytes() { span { class: "img-bytes tabular-nums", "{size_words(n)}" } }
         }
+        }
+    }
+}
+
+/// Rendered Markdown page in Code with hover Copy Image button and right-click context menu
+/// on inline `img.md-img` images (keeping raw Markdown HTML unchanged and `Shift+Right-Click` native).
+#[component]
+fn MdPageWithImageCopy(
+    html: String,
+    on_intent: EventHandler<ChatIntent>,
+    open_from_page: EventHandler<String>,
+) -> Element {
+    let mut hovered_img = use_signal(|| None::<(String, f64, f64)>);
+    let img_menu = try_use_context::<super::image_copy::ImageMenuCtx>();
+    let copy_status = use_signal(super::image_copy::CopyStatus::default);
+    let cur_copy = copy_status();
+    rsx! {
+        div {
+            class: "code-page relative flex-1 min-h-0 overflow-auto",
+            onmouseleave: move |_| hovered_img.set(None),
+            onscroll: move |_| hovered_img.set(None),
+            onmouseover: move |e: MouseEvent| {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    use dioxus::web::WebEventExt;
+                    use wasm_bindgen::JsCast;
+                    let ev = e.as_web_event();
+                    let el = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                    if el.as_ref().and_then(|x| x.closest(".md-img-copy").ok().flatten()).is_some() {
+                        return;
+                    }
+                    if let Some(img) = el.and_then(|x| x.closest("img.md-img").ok().flatten()) {
+                        let src = img.get_attribute("src").unwrap_or_default();
+                        if !src.is_empty() {
+                            let r = img.get_bounding_client_rect();
+                            hovered_img.set(Some((src, (r.right() - 8.0).max(8.0), (r.top() + 8.0).max(8.0))));
+                            return;
+                        }
+                    }
+                    hovered_img.set(None);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = (e, img_menu);
+                }
+            },
+            oncontextmenu: move |e: MouseEvent| {
+                if e.modifiers().shift() {
+                    return;
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    use dioxus::web::WebEventExt;
+                    use wasm_bindgen::JsCast;
+                    let ev = e.as_web_event();
+                    let el = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                    if let Some(img) = el.and_then(|x| x.closest("img.md-img").ok().flatten()) {
+                        let src = img.get_attribute("src").unwrap_or_default();
+                        if !src.is_empty() {
+                            e.prevent_default();
+                            e.stop_propagation();
+                            let pt = e.client_coordinates();
+                            super::image_copy::open_image_menu(
+                                img_menu,
+                                super::image_copy::ImageMenuReq {
+                                    x: pt.x,
+                                    y: pt.y,
+                                    url: src,
+                                    status: copy_status,
+                                    open: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = (e, img_menu);
+                }
+            },
+            onclick: move |e: MouseEvent| {
+                use dioxus::web::WebEventExt;
+                use wasm_bindgen::JsCast;
+                let ev = e.as_web_event();
+                if ev.ctrl_key() || ev.meta_key() || ev.shift_key() {
+                    return;
+                }
+                let el = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                if let Some(w) = el.as_ref().and_then(|el| el.closest("a[href], a[data-ss-href]").ok().flatten()).filter(|a| !a.class_list().contains("file-link")) {
+                    let href = crate::safeshare::real_href(&w);
+                    if href.starts_with("http://") || href.starts_with("https://") {
+                        e.prevent_default();
+                        on_intent.call(ChatIntent::OpenInBrowser { url: href, folder: None, from: super::file_link::pane_at(&w) });
+                    }
+                    return;
+                }
+                let Some(a) = el.and_then(|el| el.closest("a.file-link").ok().flatten()) else { return };
+                e.prevent_default();
+                if ev.alt_key() {
+                    on_intent.call(ChatIntent::OpenInEditor { path: a.get_attribute("data-abs").unwrap_or_default() });
+                } else if let Some(r) = a.get_attribute("data-rel") {
+                    open_from_page.call(r);
+                }
+            },
+            div { class: "code-md md px-7 py-5 max-w-[920px]", dangerous_inner_html: "{html}" }
+            if let Some((src, right_x, top_y)) = hovered_img() {
+                {
+                    let is_copied = cur_copy.is_copied();
+                    let label = if is_copied { "Copied" } else if cur_copy.failed_reason().is_some() { "Copy failed" } else { "Copy image" };
+                    let cls = if is_copied {
+                        "border-green/60 bg-bg/95 text-green"
+                    } else if cur_copy.failed_reason().is_some() {
+                        "border-red/60 bg-bg/95 text-red"
+                    } else {
+                        "border-line2 bg-bg/90 text-fg hover:border-blue"
+                    };
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            class: "md-img-copy img-copy-btn fixed z-30 h-7 px-2 inline-flex items-center gap-1.5 rounded-[7px] border shadow-md text-[11.5px] cursor-pointer -translate-x-full {cls}",
+                            "data-copied": if is_copied { "yes" } else { "no" },
+                            style: "left: {right_x:.0}px; top: {top_y:.0}px;",
+                            title: "{cur_copy.failed_reason().unwrap_or(\"Copy image to clipboard\")}",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                super::image_copy::trigger_copy_image(src.clone(), copy_status);
+                            },
+                            span { class: "flex", super::CopyIcon {} }
+                            span { "{label}" }
+                        }
+                    }
+                }
+            }
         }
     }
 }

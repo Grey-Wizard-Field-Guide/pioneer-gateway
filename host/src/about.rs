@@ -166,6 +166,7 @@ pub fn detect(instance: Option<&str>, state_dir: &Path, root: &Path, exe: Option
             sweep: None,
             every_agent: None,
             public_id_name: None,
+            service_health: None,
         },
     }
 }

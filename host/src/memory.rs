@@ -1672,6 +1672,757 @@ pub async fn trigger_cleanup_with_auth(
     .await
 }
 
+/// Maximum bytes accepted from Memory `GET /health` (enforced while streaming).
+const MAX_HEALTH_BODY_BYTES: usize = 256 * 1024;
+/// Maximum issues forwarded in `wire::MemoryServiceHealth`.
+const MAX_HEALTH_ISSUES: usize = 8;
+/// Maximum characters kept in a single issue summary.
+const MAX_HEALTH_SUMMARY_CHARS: usize = 160;
+/// Treat a Memory health snapshot older than this as stale / unreachable.
+pub const MEMORY_HEALTH_STALE_AFTER: Duration = Duration::from_secs(90);
+
+fn datalake_health_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("could not initialize health HTTP client: {e}"))
+}
+
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read error: {e}"))? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("response exceeded maximum allowed size".to_owned());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "response was not valid UTF-8".to_owned())
+}
+
+/// Strip ASCII control characters, zero-width / Unicode tag characters, and BiDi/format controls,
+/// collapse whitespace to a single line, and cap length at `MAX_HEALTH_SUMMARY_CHARS`.
+pub fn sanitize_health_summary(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            let bidi_or_fmt = matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            );
+            if bidi_or_fmt {
+                ' '
+            } else if c.is_control() {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    '\0'
+                }
+            } else {
+                c
+            }
+        })
+        .filter(|&c| c != '\0')
+        .collect();
+    let single = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single.chars().count();
+    if count <= MAX_HEALTH_SUMMARY_CHARS {
+        single
+    } else {
+        let mut s: String = single.chars().take(MAX_HEALTH_SUMMARY_CHARS.saturating_sub(1)).collect();
+        while s.ends_with(' ') {
+            s.pop();
+        }
+        s.push('…');
+        s
+    }
+}
+
+/// Strict issue code rule: `[a-z0-9_]{1,48}`.
+pub fn valid_issue_code(raw: &str) -> Option<String> {
+    if !raw.is_empty()
+        && raw.len() <= 48
+        && raw.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Strict RFC 3339 timestamp validator (`YYYY-MM-DD[T ]HH:MM:SS(.frac)?(Z|[+-]HH:MM)`).
+pub fn valid_rfc3339_since(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b.len() > 40 {
+        return None;
+    }
+    let parse_u32 = |slice: &[u8]| -> Option<u32> {
+        if !slice.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse().ok()
+    };
+    if b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b't' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year = parse_u32(&b[0..4])?;
+    let month = parse_u32(&b[5..7])?;
+    let day = parse_u32(&b[8..10])?;
+    let hour = parse_u32(&b[11..13])?;
+    let minute = parse_u32(&b[14..16])?;
+    let second = parse_u32(&b[17..19])?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let mut idx = 19;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == start || idx - start > 9 {
+            return None;
+        }
+    }
+    let tz = &b[idx..];
+    if tz == b"Z" || tz == b"z" {
+        Some(s.to_owned())
+    } else if tz.len() == 6 && (tz[0] == b'+' || tz[0] == b'-') && tz[3] == b':' {
+        let oh = parse_u32(&tz[1..3])?;
+        let om = parse_u32(&tz[4..6])?;
+        if oh <= 23 && om <= 59 {
+            Some(s.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn status_rank(s: wire::MemoryHealthStatus) -> u8 {
+    match s {
+        wire::MemoryHealthStatus::Ok => 0,
+        wire::MemoryHealthStatus::Checking => 1,
+        wire::MemoryHealthStatus::Warning => 2,
+        wire::MemoryHealthStatus::Error => 3,
+        wire::MemoryHealthStatus::Unreachable => 4,
+    }
+}
+
+fn worst_status(a: wire::MemoryHealthStatus, b: wire::MemoryHealthStatus) -> wire::MemoryHealthStatus {
+    if status_rank(a) >= status_rank(b) { a } else { b }
+}
+
+/// Parse and sanitize Memory `GET /health` JSON into a closed-enum `wire::MemoryServiceHealth`.
+/// Fail-closed: any unrecognized status, severity, contradictory `ok: false`, or malformed payload
+/// becomes an error and can never resolve to `Ok`.
+/// For older `0.1.0`/`0.1.1` servers omitting `status` and `issues`, derives issues strictly using
+/// fixed plain-English Gateway templates (never forwarding raw error strings from legacy bodies).
+pub fn parse_memory_service_health(body: &str, checked_at: String) -> wire::MemoryServiceHealth {
+    let parsed: Value = match serde_json::from_str::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return wire::MemoryServiceHealth {
+                status: wire::MemoryHealthStatus::Error,
+                ok: false,
+                issues: vec![wire::MemoryHealthIssue {
+                    code: "invalid_health_payload".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory service returned an unreadable health report".into(),
+                    since: None,
+                }],
+                checked_at,
+            };
+        }
+    };
+
+    let obj = parsed.as_object().unwrap();
+    let has_new_contract = obj.contains_key("status") || obj.contains_key("issues");
+
+    let mut status = wire::MemoryHealthStatus::Ok;
+    let mut issues: Vec<wire::MemoryHealthIssue> = Vec::new();
+
+    if has_new_contract {
+        // Closed-enum status parsing: unrecognized values fail closed to Error.
+        if let Some(raw_status) = obj.get("status") {
+            match raw_status.as_str() {
+                Some("ok") => {}
+                Some("warning") => status = worst_status(status, wire::MemoryHealthStatus::Warning),
+                Some("error") => status = worst_status(status, wire::MemoryHealthStatus::Error),
+                _ => {
+                    status = worst_status(status, wire::MemoryHealthStatus::Error);
+                    issues.push(wire::MemoryHealthIssue {
+                        code: "unknown_health_status".into(),
+                        severity: wire::MemoryIssueSeverity::Error,
+                        summary: "Memory service reported an unrecognized health status".into(),
+                        since: None,
+                    });
+                }
+            }
+        }
+
+        // Parse and re-sanitize issues[]; compute worst-of across ALL items before sorting & capping to 8.
+        if let Some(raw_issues) = obj.get("issues") {
+            match raw_issues.as_array() {
+                Some(arr) => {
+                    for item in arr.iter() {
+                        let code = item
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .and_then(valid_issue_code)
+                            .unwrap_or_else(|| "unknown_issue".to_owned());
+                        // Closed-enum severity: unknown or wrong-case severity fails closed to Error.
+                        let severity = match item.get("severity").and_then(Value::as_str) {
+                            Some("warning") => wire::MemoryIssueSeverity::Warning,
+                            Some("error") => wire::MemoryIssueSeverity::Error,
+                            _ => wire::MemoryIssueSeverity::Error,
+                        };
+                        let summary = item
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(sanitize_health_summary)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Memory service reported an unspecified issue".to_owned());
+                        let since = item
+                            .get("since")
+                            .and_then(Value::as_str)
+                            .and_then(valid_rfc3339_since);
+                        status = worst_status(
+                            status,
+                            match severity {
+                                wire::MemoryIssueSeverity::Error => wire::MemoryHealthStatus::Error,
+                                wire::MemoryIssueSeverity::Warning => wire::MemoryHealthStatus::Warning,
+                            },
+                        );
+                        issues.push(wire::MemoryHealthIssue {
+                            code,
+                            severity,
+                            summary,
+                            since,
+                        });
+                    }
+                }
+                None => {
+                    status = worst_status(status, wire::MemoryHealthStatus::Error);
+                    issues.push(wire::MemoryHealthIssue {
+                        code: "invalid_health_payload".into(),
+                        severity: wire::MemoryIssueSeverity::Error,
+                        summary: "Memory service returned an invalid issues list".into(),
+                        since: None,
+                    });
+                }
+            }
+        }
+
+        // Contradictory `ok: false` beside `status: "ok"` (or non-boolean `ok`) never resolves green.
+        if let Some(ok_val) = obj.get("ok") {
+            match ok_val.as_bool() {
+                Some(true) => {}
+                Some(false) => {
+                    if status == wire::MemoryHealthStatus::Ok {
+                        status = wire::MemoryHealthStatus::Error;
+                        issues.push(wire::MemoryHealthIssue {
+                            code: "health_status_mismatch".into(),
+                            severity: wire::MemoryIssueSeverity::Error,
+                            summary: "Memory service reported unhealthy status".into(),
+                            since: None,
+                        });
+                    }
+                }
+                None => {
+                    status = worst_status(status, wire::MemoryHealthStatus::Error);
+                }
+            }
+        }
+    } else {
+        // Legacy 0.1.0 / 0.1.1 fallback: fixed Gateway templates ONLY (zero raw strings from body).
+        // Require explicit `"ok": true` so empty `{}` or unrelated HTTP 200 JSON can never resolve green.
+        match obj.get("ok").and_then(Value::as_bool) {
+            Some(true) => {}
+            Some(false) => {
+                status = worst_status(status, wire::MemoryHealthStatus::Error);
+                issues.push(wire::MemoryHealthIssue {
+                    code: "memory_health_error".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory service reported unhealthy status".into(),
+                    since: None,
+                });
+            }
+            None => {
+                status = worst_status(status, wire::MemoryHealthStatus::Error);
+                issues.push(wire::MemoryHealthIssue {
+                    code: "unrecognized_health_report".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory service returned an unrecognized health report".into(),
+                    since: None,
+                });
+            }
+        }
+
+        if let Some(pass_val) = obj.get("pass").filter(|v| !v.is_null()) {
+            if let Some(pass_obj) = pass_val.as_object() {
+                if let Some(last_val) = pass_obj.get("last").filter(|v| !v.is_null()) {
+                    if let Some(last) = last_val.as_object() {
+                        let failed_ok = last.get("ok").and_then(Value::as_bool) == Some(false);
+                        let has_err = last
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .is_some_and(|e| !e.trim().is_empty());
+                        if failed_ok || has_err {
+                            let since = last
+                                .get("finished")
+                                .or_else(|| last.get("started"))
+                                .and_then(Value::as_str)
+                                .and_then(valid_rfc3339_since);
+                            issues.push(wire::MemoryHealthIssue {
+                                code: "pass_failed".into(),
+                                severity: wire::MemoryIssueSeverity::Error,
+                                summary: "Last hourly memory pass failed while saving new memories".into(),
+                                since,
+                            });
+                            status = worst_status(status, wire::MemoryHealthStatus::Error);
+                        }
+                    } else {
+                        issues.push(wire::MemoryHealthIssue {
+                            code: "invalid_health_payload".into(),
+                            severity: wire::MemoryIssueSeverity::Error,
+                            summary: "Memory service returned an invalid pass health block".into(),
+                            since: None,
+                        });
+                        status = worst_status(status, wire::MemoryHealthStatus::Error);
+                    }
+                }
+            } else {
+                issues.push(wire::MemoryHealthIssue {
+                    code: "invalid_health_payload".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory service returned an invalid pass health block".into(),
+                    since: None,
+                });
+                status = worst_status(status, wire::MemoryHealthStatus::Error);
+            }
+        }
+
+        if let Some(emb) = obj.get("embedder").and_then(Value::as_object) {
+            let has_url = emb
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.trim().is_empty());
+            if has_url && emb.get("ok").and_then(Value::as_bool) == Some(false) {
+                issues.push(wire::MemoryHealthIssue {
+                    code: "embedder_down".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory embedder service is unreachable".into(),
+                    since: None,
+                });
+                status = worst_status(status, wire::MemoryHealthStatus::Error);
+            }
+        }
+
+        if let Some(ab) = obj.get("assets_bucket").and_then(Value::as_object) {
+            if ab.get("enabled").and_then(Value::as_bool) == Some(true)
+                && ab.get("ok").and_then(Value::as_bool) == Some(false)
+            {
+                issues.push(wire::MemoryHealthIssue {
+                    code: "assets_bucket_down".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory assets storage bucket is unreachable".into(),
+                    since: None,
+                });
+                status = worst_status(status, wire::MemoryHealthStatus::Error);
+            }
+        }
+
+        // Missing or null storage_health is unknown (neither ok nor degraded); "pending" ignored on startup;
+        // present-but-wrong-type storage_health fails closed to Error.
+        if let Some(sh_val) = obj.get("storage_health").filter(|v| !v.is_null()) {
+            if let Some(sh) = sh_val.as_object() {
+                let sh_status = sh.get("status").and_then(Value::as_str);
+                let sh_has_err = sh
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| !e.trim().is_empty());
+                match sh_status {
+                    None | Some("ok") | Some("pending") => {}
+                    Some("critical") | Some("error") => {
+                        issues.push(wire::MemoryHealthIssue {
+                            code: "storage_degraded".into(),
+                            severity: wire::MemoryIssueSeverity::Error,
+                            summary: "Memory storage reported a critical health issue".into(),
+                            since: None,
+                        });
+                        status = worst_status(status, wire::MemoryHealthStatus::Error);
+                    }
+                    Some("warning") => {
+                        issues.push(wire::MemoryHealthIssue {
+                            code: "storage_degraded".into(),
+                            severity: wire::MemoryIssueSeverity::Warning,
+                            summary: "Memory storage reported a health warning".into(),
+                            since: None,
+                        });
+                        status = worst_status(status, wire::MemoryHealthStatus::Warning);
+                    }
+                    Some("unknown") if sh_has_err => {
+                        issues.push(wire::MemoryHealthIssue {
+                            code: "storage_degraded".into(),
+                            severity: wire::MemoryIssueSeverity::Warning,
+                            summary: "Memory storage health check could not complete".into(),
+                            since: None,
+                        });
+                        status = worst_status(status, wire::MemoryHealthStatus::Warning);
+                    }
+                    Some("unknown") => {}
+                    Some(_) => {
+                        issues.push(wire::MemoryHealthIssue {
+                            code: "storage_degraded".into(),
+                            severity: wire::MemoryIssueSeverity::Error,
+                            summary: "Memory storage reported an unrecognized health state".into(),
+                            since: None,
+                        });
+                        status = worst_status(status, wire::MemoryHealthStatus::Error);
+                    }
+                }
+            } else {
+                issues.push(wire::MemoryHealthIssue {
+                    code: "storage_degraded".into(),
+                    severity: wire::MemoryIssueSeverity::Error,
+                    summary: "Memory storage returned an invalid health block".into(),
+                    since: None,
+                });
+                status = worst_status(status, wire::MemoryHealthStatus::Error);
+            }
+        }
+
+        // Legacy queue.failed counter is capped at Warning max; wrong-type queue/failed fails closed to Warning.
+        if let Some(q_val) = obj.get("queue").filter(|v| !v.is_null()) {
+            if let Some(q_obj) = q_val.as_object() {
+                if let Some(f_val) = q_obj.get("failed").filter(|v| !v.is_null()) {
+                    match f_val.as_u64() {
+                        Some(0) => {}
+                        Some(failed) => {
+                            let summary = if failed == 1 {
+                                "1 memory narration job failed".to_owned()
+                            } else {
+                                format!("{failed} memory narration jobs failed")
+                            };
+                            issues.push(wire::MemoryHealthIssue {
+                                code: "queue_failed".into(),
+                                severity: wire::MemoryIssueSeverity::Warning,
+                                summary,
+                                since: None,
+                            });
+                            status = worst_status(status, wire::MemoryHealthStatus::Warning);
+                        }
+                        None => {
+                            issues.push(wire::MemoryHealthIssue {
+                                code: "queue_failed".into(),
+                                severity: wire::MemoryIssueSeverity::Warning,
+                                summary: "Memory queue reported an invalid failure count".into(),
+                                since: None,
+                            });
+                            status = worst_status(status, wire::MemoryHealthStatus::Warning);
+                        }
+                    }
+                }
+            } else {
+                issues.push(wire::MemoryHealthIssue {
+                    code: "queue_failed".into(),
+                    severity: wire::MemoryIssueSeverity::Warning,
+                    summary: "Memory queue returned an invalid health block".into(),
+                    since: None,
+                });
+                status = worst_status(status, wire::MemoryHealthStatus::Warning);
+            }
+        }
+    }
+
+    // Sort errors ahead of warnings (preserving order within each tier) and cap to MAX_HEALTH_ISSUES.
+    issues.sort_by_key(|i| match i.severity {
+        wire::MemoryIssueSeverity::Error => 0u8,
+        wire::MemoryIssueSeverity::Warning => 1u8,
+    });
+    issues.truncate(MAX_HEALTH_ISSUES);
+
+    if status == wire::MemoryHealthStatus::Error && issues.is_empty() {
+        issues.push(wire::MemoryHealthIssue {
+            code: "memory_health_error".into(),
+            severity: wire::MemoryIssueSeverity::Error,
+            summary: "Memory service reported an error".into(),
+            since: None,
+        });
+    }
+
+    let ok = status == wire::MemoryHealthStatus::Ok && issues.is_empty();
+    wire::MemoryServiceHealth {
+        status,
+        ok,
+        issues,
+        checked_at,
+    }
+}
+
+/// Probe `GET {store_url}/health` once with strict 5s timeout, zero redirects, and streaming 256 KiB cap.
+pub async fn fetch_service_health(store_url: &str) -> Result<wire::MemoryServiceHealth, String> {
+    let client = datalake_health_client()?;
+    let url = format!("{}/health", store_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("unreachable: {e}"))?;
+    let http_status = resp.status();
+    let checked_at = crate::now_rfc3339();
+    if http_status.is_redirection() {
+        return Ok(wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Error,
+            ok: false,
+            issues: vec![wire::MemoryHealthIssue {
+                code: "unexpected_redirect".into(),
+                severity: wire::MemoryIssueSeverity::Error,
+                summary: "Memory health endpoint attempted a redirect".into(),
+                since: None,
+            }],
+            checked_at,
+        });
+    }
+    if !http_status.is_success() {
+        return Ok(wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Error,
+            ok: false,
+            issues: vec![wire::MemoryHealthIssue {
+                code: "health_http_error".into(),
+                severity: wire::MemoryIssueSeverity::Error,
+                summary: format!("Memory service health endpoint returned HTTP {}", http_status.as_u16()),
+                since: None,
+            }],
+            checked_at,
+        });
+    }
+    match read_bounded_body(resp, MAX_HEALTH_BODY_BYTES).await {
+        Ok(body) => Ok(parse_memory_service_health(&body, checked_at)),
+        Err(_) => Ok(wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Error,
+            ok: false,
+            issues: vec![wire::MemoryHealthIssue {
+                code: "invalid_health_payload".into(),
+                severity: wire::MemoryIssueSeverity::Error,
+                summary: "Memory service health response was unreadable or too large".into(),
+                since: None,
+            }],
+            checked_at,
+        }),
+    }
+}
+
+#[derive(Default)]
+struct MemoryHealthInner {
+    snapshot: Option<wire::MemoryServiceHealth>,
+    last_updated: Option<std::time::Instant>,
+    consecutive_misses: u32,
+    last_broadcast_sig: Option<(wire::MemoryHealthStatus, bool, Vec<wire::MemoryHealthIssue>)>,
+}
+
+/// Single-flight Gateway tracker for Memory Service health with startup `Checking` state,
+/// 2-miss unreachable debounce, and `> 90s` staleness expiry so stale `Ok` snapshots never stay green.
+pub struct MemoryHealthTracker {
+    inner: std::sync::Mutex<MemoryHealthInner>,
+    in_flight: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for MemoryHealthTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryHealthTracker {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(MemoryHealthInner::default()),
+            in_flight: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    /// Try to claim the single-flight probe permit; returns `None` if a probe is already running.
+    pub fn try_begin_probe(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.in_flight.clone().try_acquire_owned().ok()
+    }
+
+    /// Record a completed probe result (Ok snapshot or transport miss).
+    /// Returns `true` when the observable `(status, ok, issues)` changed and should be broadcast.
+    pub fn record_probe(&self, outcome: Result<wire::MemoryServiceHealth, String>) -> bool {
+        self.record_probe_at(outcome, std::time::Instant::now(), crate::now_rfc3339())
+    }
+
+    pub fn record_probe_at(
+        &self,
+        outcome: Result<wire::MemoryServiceHealth, String>,
+        now: std::time::Instant,
+        now_rfc3339: String,
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let next = match outcome {
+            Ok(snap) => {
+                g.consecutive_misses = 0;
+                snap
+            }
+            Err(_) => {
+                g.consecutive_misses = g.consecutive_misses.saturating_add(1);
+                if g.consecutive_misses == 1 {
+                    // First transient miss: preserve the worse of the previous status and Warning,
+                    // keeping prior active issues alongside the missed-check alert so an active
+                    // Error state is never downgraded to amber for one interval.
+                    let prev_status = g
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s.status)
+                        .unwrap_or(wire::MemoryHealthStatus::Ok);
+                    let next_status = worst_status(prev_status, wire::MemoryHealthStatus::Warning);
+                    let mut issues = g
+                        .snapshot
+                        .as_ref()
+                        .map(|s| {
+                            s.issues
+                                .iter()
+                                .filter(|i| i.code != "health_probe_missed")
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    issues.push(wire::MemoryHealthIssue {
+                        code: "health_probe_missed".into(),
+                        severity: wire::MemoryIssueSeverity::Warning,
+                        summary: "Memory service did not respond to its latest health check".into(),
+                        since: Some(now_rfc3339.clone()),
+                    });
+                    issues.sort_by_key(|i| match i.severity {
+                        wire::MemoryIssueSeverity::Error => 0u8,
+                        wire::MemoryIssueSeverity::Warning => 1u8,
+                    });
+                    issues.truncate(MAX_HEALTH_ISSUES);
+                    wire::MemoryServiceHealth {
+                        status: next_status,
+                        ok: false,
+                        issues,
+                        checked_at: now_rfc3339,
+                    }
+                } else {
+                    wire::MemoryServiceHealth {
+                        status: wire::MemoryHealthStatus::Unreachable,
+                        ok: false,
+                        issues: vec![wire::MemoryHealthIssue {
+                            code: "memory_unreachable".into(),
+                            severity: wire::MemoryIssueSeverity::Error,
+                            summary: "Memory service is unreachable".into(),
+                            since: Some(now_rfc3339.clone()),
+                        }],
+                        checked_at: now_rfc3339,
+                    }
+                }
+            }
+        };
+        g.last_updated = Some(now);
+        let sig = (next.status, next.ok, next.issues.clone());
+        let changed = g.last_broadcast_sig.as_ref() != Some(&sig);
+        g.last_broadcast_sig = Some(sig);
+        g.snapshot = Some(next);
+        changed
+    }
+
+    /// Current effective snapshot for `wire::MemoryInfo.service_health`, enforcing startup `Checking`
+    /// and `> 90s` staleness expiry.
+    pub fn effective_snapshot(&self, configured: bool) -> Option<wire::MemoryServiceHealth> {
+        self.effective_snapshot_at(configured, std::time::Instant::now(), &crate::now_rfc3339())
+    }
+
+    pub fn effective_snapshot_at(
+        &self,
+        configured: bool,
+        now: std::time::Instant,
+        now_rfc3339: &str,
+    ) -> Option<wire::MemoryServiceHealth> {
+        if !configured {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        match (&g.snapshot, g.last_updated) {
+            (None, _) | (_, None) => Some(wire::MemoryServiceHealth {
+                status: wire::MemoryHealthStatus::Checking,
+                ok: false,
+                issues: Vec::new(),
+                checked_at: now_rfc3339.to_owned(),
+            }),
+            (Some(snap), Some(at)) => {
+                if now.saturating_duration_since(at) > MEMORY_HEALTH_STALE_AFTER {
+                    Some(wire::MemoryServiceHealth {
+                        status: wire::MemoryHealthStatus::Unreachable,
+                        ok: false,
+                        issues: vec![wire::MemoryHealthIssue {
+                            code: "health_probe_stale".into(),
+                            severity: wire::MemoryIssueSeverity::Error,
+                            summary: "Memory health check is stale (no recent response)".into(),
+                            since: Some(snap.checked_at.clone()),
+                        }],
+                        checked_at: snap.checked_at.clone(),
+                    })
+                } else {
+                    Some(snap.clone())
+                }
+            }
+        }
+    }
+
+    /// Check whether a previously fresh snapshot has now crossed the staleness threshold and needs broadcast.
+    pub fn check_staleness_changed(&self, configured: bool) -> bool {
+        if !configured {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let now_rfc = crate::now_rfc3339();
+        let mut g = self.inner.lock().unwrap();
+        let is_stale = g
+            .last_updated
+            .is_some_and(|at| now.saturating_duration_since(at) > MEMORY_HEALTH_STALE_AFTER);
+        if !is_stale {
+            return false;
+        }
+        let since = g.snapshot.as_ref().map(|s| s.checked_at.clone()).unwrap_or(now_rfc);
+        let stale_issues = vec![wire::MemoryHealthIssue {
+            code: "health_probe_stale".into(),
+            severity: wire::MemoryIssueSeverity::Error,
+            summary: "Memory health check is stale (no recent response)".into(),
+            since: Some(since),
+        }];
+        let sig = (wire::MemoryHealthStatus::Unreachable, false, stale_issues);
+        let changed = g.last_broadcast_sig.as_ref() != Some(&sig);
+        if changed {
+            g.last_broadcast_sig = Some(sig);
+        }
+        changed
+    }
+}
+
 /// Query `GET {store}/health` and extract the optional `"pass"` status object.
 pub async fn fetch_pass_status(store_url: &str) -> Result<wire::MemoryActionResult, String> {
     let client = datalake_action_client()?;
@@ -2510,5 +3261,233 @@ mod tests {
         drop(dead);
         let runreach = super::trigger_pass(&format!("http://{dead_addr}")).await.unwrap();
         assert!(!runreach.ok && runreach.code.as_deref() == Some("unreachable"));
+    }
+
+    #[test]
+    fn parse_service_health_enforces_closed_enums_sanitization_and_legacy_fallback() {
+        let now = "2026-12-27T17:00:00Z".to_owned();
+
+        // 1. Clean new-contract healthy response.
+        let ok = super::parse_memory_service_health(
+            r#"{"ok":true,"status":"ok","issues":[]}"#,
+            now.clone(),
+        );
+        assert_eq!(ok.status, wire::MemoryHealthStatus::Ok);
+        assert!(ok.ok);
+        assert!(ok.issues.is_empty());
+        assert_eq!(ok.checked_at, now);
+
+        // 2. Fail-closed checks: unknown status, unknown/wrong-case severity, ok:false beside status:ok,
+        // and status:error with empty issues must NEVER resolve to Ok.
+        let degraded = super::parse_memory_service_health(
+            r#"{"ok":true,"status":"degraded","issues":[]}"#,
+            now.clone(),
+        );
+        assert_eq!(degraded.status, wire::MemoryHealthStatus::Error);
+        assert!(!degraded.ok);
+
+        let bad_sev = super::parse_memory_service_health(
+            r#"{"ok":true,"status":"ok","issues":[{"code":"pass_failed","severity":"critical","summary":"x"}]}"#,
+            now.clone(),
+        );
+        assert_eq!(bad_sev.status, wire::MemoryHealthStatus::Error);
+        assert_eq!(bad_sev.issues[0].severity, wire::MemoryIssueSeverity::Error);
+
+        let wrong_case_sev = super::parse_memory_service_health(
+            r#"{"ok":true,"status":"ok","issues":[{"code":"pass_failed","severity":"Error","summary":"x"}]}"#,
+            now.clone(),
+        );
+        assert_eq!(wrong_case_sev.status, wire::MemoryHealthStatus::Error);
+        assert_eq!(wrong_case_sev.issues[0].severity, wire::MemoryIssueSeverity::Error);
+
+        let mismatch = super::parse_memory_service_health(
+            r#"{"ok":false,"status":"ok","issues":[]}"#,
+            now.clone(),
+        );
+        assert_eq!(mismatch.status, wire::MemoryHealthStatus::Error);
+        assert!(!mismatch.ok);
+        assert!(!mismatch.issues.is_empty());
+
+        let err_no_issues = super::parse_memory_service_health(
+            r#"{"ok":false,"status":"error","issues":[]}"#,
+            now.clone(),
+        );
+        assert_eq!(err_no_issues.status, wire::MemoryHealthStatus::Error);
+        assert!(!err_no_issues.issues.is_empty());
+
+        // Empty or unrelated JSON objects on legacy path must NEVER resolve green.
+        for bogus in ["{}", r#"{"x":1}"#, r#"{"error":"not found"}"#] {
+            let b = super::parse_memory_service_health(bogus, now.clone());
+            assert_eq!(b.status, wire::MemoryHealthStatus::Error, "bogus={bogus}");
+            assert!(!b.ok, "bogus={bogus}");
+        }
+
+        // Wrong-type legacy fields must fail closed rather than silently skipping.
+        let bad_types = super::parse_memory_service_health(
+            r#"{"ok":true,"storage_health":"bad","pass":123,"queue":{"failed":-1}}"#,
+            now.clone(),
+        );
+        assert_eq!(bad_types.status, wire::MemoryHealthStatus::Error);
+        assert!(!bad_types.ok);
+
+        // 3. Strict field rules: code [a-z0-9_]{1,48}, RFC3339 since, BiDi/zero-width/control strip,
+        // worst-of evaluated across all issues before capping to 8.
+        let hostile = serde_json::json!({
+            "ok": false,
+            "status": "warning",
+            "checked_at": "1999-01-01T00:00:00Z",
+            "issues": (0..12).map(|i| serde_json::json!({
+                "code": if i == 0 { "BAD CODE\n!" } else { "queue_failed" },
+                "severity": if i == 10 { "error" } else { "warning" },
+                "summary": format!("line1\n\u{202E}\u{200B}line2\t{}", "a".repeat(200)),
+                "since": if i == 0 { "not-a-timestamp" } else { "2026-12-27T16:27:38Z" },
+            })).collect::<Vec<_>>()
+        })
+        .to_string();
+        let parsed = super::parse_memory_service_health(&hostile, now.clone());
+        assert_eq!(parsed.checked_at, now);
+        assert_eq!(parsed.status, wire::MemoryHealthStatus::Error);
+        assert_eq!(parsed.issues.len(), 8);
+        assert_eq!(parsed.issues[0].severity, wire::MemoryIssueSeverity::Error);
+        let bad_item = parsed.issues.iter().find(|i| i.code == "unknown_issue").expect("invalid code normalized");
+        assert!(bad_item.since.is_none());
+        assert!(!bad_item.summary.contains('\n') && !bad_item.summary.contains('\u{202E}') && !bad_item.summary.contains('\u{200B}'));
+        assert!(bad_item.summary.chars().count() <= 160);
+
+        // 4. Legacy 0.1.1 fallback: fixed Gateway templates ONLY (zero raw error leak),
+        // storage_health critical -> Error, pending -> ignored, missing -> ignored, queue.failed -> Warning max.
+        let legacy_fail = serde_json::json!({
+            "ok": true,
+            "pass": {
+                "last": {
+                    "ok": false,
+                    "error": "/home/person/path/uuid-12345 vectorize_pre failed",
+                    "finished": "2026-12-27T16:27:38Z"
+                }
+            },
+            "storage_health": { "status": "critical", "error": "disk /dev/nvme0n1 full" },
+            "queue": { "failed": 9, "pending": 67 }
+        })
+        .to_string();
+        let lf = super::parse_memory_service_health(&legacy_fail, now.clone());
+        assert_eq!(lf.status, wire::MemoryHealthStatus::Error);
+        assert!(!lf.ok);
+        for issue in &lf.issues {
+            assert!(!issue.summary.contains("/home/person"), "raw error leaked: {}", issue.summary);
+            assert!(!issue.summary.contains("/dev/nvme0n1"), "raw path leaked: {}", issue.summary);
+        }
+        let q = lf.issues.iter().find(|i| i.code == "queue_failed").expect("queue_failed present");
+        assert_eq!(q.severity, wire::MemoryIssueSeverity::Warning);
+
+        let legacy_pending = serde_json::json!({
+            "ok": true,
+            "pass": { "last": { "ok": true } },
+            "storage_health": { "status": "pending" },
+            "queue": { "failed": 0 }
+        })
+        .to_string();
+        let lp = super::parse_memory_service_health(&legacy_pending, now.clone());
+        assert_eq!(lp.status, wire::MemoryHealthStatus::Ok);
+        assert!(lp.ok && lp.issues.is_empty());
+
+        let legacy_missing_sh = serde_json::json!({
+            "ok": true,
+            "pass": { "last": { "ok": true } }
+        })
+        .to_string();
+        let lm = super::parse_memory_service_health(&legacy_missing_sh, now);
+        assert_eq!(lm.status, wire::MemoryHealthStatus::Ok);
+        assert!(lm.ok && lm.issues.is_empty());
+    }
+
+    #[test]
+    fn memory_health_tracker_enforces_checking_debounce_and_staleness() {
+        let tracker = super::MemoryHealthTracker::new();
+        let t0 = std::time::Instant::now();
+        let ts0 = "2026-12-27T17:00:00Z".to_owned();
+
+        assert!(tracker.effective_snapshot_at(false, t0, &ts0).is_none());
+
+        let init = tracker.effective_snapshot_at(true, t0, &ts0).expect("checking snapshot");
+        assert_eq!(init.status, wire::MemoryHealthStatus::Checking);
+        assert!(!init.ok);
+
+        let ok_snap = wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Ok,
+            ok: true,
+            issues: vec![],
+            checked_at: ts0.clone(),
+        };
+        assert!(tracker.record_probe_at(Ok(ok_snap.clone()), t0, ts0.clone()));
+        assert!(!tracker.record_probe_at(Ok(ok_snap), t0, ts0.clone()));
+        let fresh = tracker.effective_snapshot_at(true, t0 + std::time::Duration::from_secs(30), &ts0).unwrap();
+        assert_eq!(fresh.status, wire::MemoryHealthStatus::Ok);
+
+        let stale = tracker
+            .effective_snapshot_at(true, t0 + std::time::Duration::from_secs(95), "2026-12-27T17:01:35Z")
+            .unwrap();
+        assert_eq!(stale.status, wire::MemoryHealthStatus::Unreachable);
+        assert!(!stale.ok);
+        assert_eq!(stale.issues[0].code, "health_probe_stale");
+
+        assert!(tracker.record_probe_at(Err("timeout".into()), t0, ts0.clone()));
+        let miss1 = tracker.effective_snapshot_at(true, t0, &ts0).unwrap();
+        assert_eq!(miss1.status, wire::MemoryHealthStatus::Warning);
+        assert!(tracker.record_probe_at(Err("timeout".into()), t0, ts0.clone()));
+        let miss2 = tracker.effective_snapshot_at(true, t0, &ts0).unwrap();
+        assert_eq!(miss2.status, wire::MemoryHealthStatus::Unreachable);
+
+        // First miss after an active Error must preserve Error and its prior issue (never downgrade to Warning).
+        let err_snap = wire::MemoryServiceHealth {
+            status: wire::MemoryHealthStatus::Error,
+            ok: false,
+            issues: vec![wire::MemoryHealthIssue {
+                code: "pass_failed".into(),
+                severity: wire::MemoryIssueSeverity::Error,
+                summary: "Last hourly memory pass failed while saving new memories".into(),
+                since: None,
+            }],
+            checked_at: ts0.clone(),
+        };
+        assert!(tracker.record_probe_at(Ok(err_snap), t0, ts0.clone()));
+        assert!(tracker.record_probe_at(Err("timeout".into()), t0, ts0.clone()));
+        let miss_after_err = tracker.effective_snapshot_at(true, t0, &ts0).unwrap();
+        assert_eq!(miss_after_err.status, wire::MemoryHealthStatus::Error);
+        assert!(miss_after_err.issues.iter().any(|i| i.code == "pass_failed"));
+        assert!(miss_after_err.issues.iter().any(|i| i.code == "health_probe_missed"));
+    }
+
+    #[tokio::test]
+    async fn fetch_service_health_rejects_oversized_body_and_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                if i == 0 {
+                    let big = format!(r#"{{"ok":true,"status":"ok","pad":"{}"}}"#, "x".repeat(300 * 1024));
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", big.len(), big);
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let big_res = super::fetch_service_health(&base).await.unwrap();
+        assert_eq!(big_res.status, wire::MemoryHealthStatus::Error);
+        assert!(!big_res.ok);
+
+        let redir_res = super::fetch_service_health(&base).await.unwrap();
+        assert_eq!(redir_res.status, wire::MemoryHealthStatus::Error);
+        assert_eq!(redir_res.issues[0].code, "unexpected_redirect");
+        srv.await.unwrap();
     }
 }
