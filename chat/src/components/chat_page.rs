@@ -1995,6 +1995,11 @@ fn act(
                 open_agent_roster(ws);
             }
         }
+        A::OpenPioneerHub => {
+            if registry.peek().dev_flags.on(wire::devflags::PIONEER_HUB_PREVIEW) {
+                open_feature_pane(ws, crate::features::hub::PIONEER_HUB_PANE.id);
+            }
+        }
         A::TextBigger | A::TextSmaller | A::TextReset => {
             let mut s = settings.peek().settings.clone();
             s.appearance = match a {
@@ -2101,16 +2106,20 @@ fn open_settings(
 }
 
 /// Open or focus the Agent Roster workspace pane beside the current pane (or in an empty unlocked pane).
-fn open_agent_roster(mut ws: Signal<Workspace>) {
+fn open_agent_roster(ws: Signal<Workspace>) {
+    open_feature_pane(ws, crate::features::roll::AGENT_ROSTER_PANE.id);
+}
+
+/// Open or focus a registered feature workspace pane beside the current pane (or in an empty unlocked pane).
+fn open_feature_pane(mut ws: Signal<Workspace>, kind_id: &str) {
     let mut w = ws.write();
     let Some(tab) = active_mut(&mut w) else { return };
     let locked = wsp::locked_panes(&tab);
-    let roster_id = crate::features::roll::AGENT_ROSTER_PANE.id;
     let existing = wsp::widgets(&tab)
         .into_iter()
-        .find(|(p, x)| x.kind.id() == roster_id && !locked.contains(p));
+        .find(|(p, x)| x.kind.id() == kind_id && !locked.contains(p));
     let record = wire::PaneWidget {
-        kind: wire::WidgetKind::new(roster_id),
+        kind: wire::WidgetKind::new(kind_id),
         folder: String::new(),
         open: vec![],
         at: None,

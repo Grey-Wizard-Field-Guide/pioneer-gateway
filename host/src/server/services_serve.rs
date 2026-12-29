@@ -933,6 +933,30 @@ impl HostState {
                     }
                 }
             }
+            "mail_send" => {
+                let teams_on = self.flag_on(wire::devflags::AGENT_TEAMS_PREVIEW);
+                let strict_sess = crate::features::teams_comms::session_in_strict_comms_team(
+                    &self.state_dir,
+                    &who.chat,
+                );
+                if !teams_on && !strict_sess {
+                    Err("mail_send requires agent-teams-preview or a strict-Team session".into())
+                } else {
+                    crate::features::teams_comms::handle_mcp_mail_send(self, &who.chat, args).await
+                }
+            }
+            "propose_subordinate_edit" => {
+                crate::features::hierarchy_adapter::handle_mcp_propose_subordinate_edit(self, &who.chat, args).await
+            }
+            "crew_request" => {
+                crate::features::teams_comms::handle_mcp_crew_request(self, &who.chat, args).await
+            }
+            "org_inventory" => {
+                crate::features::hierarchy_adapter::handle_mcp_org_inventory(self, &who.chat, args).await
+            }
+            "propose_roster_edit" => {
+                crate::features::roster_proposal_adapter::handle_mcp_propose_roster_edit(self, &who.chat, args).await
+            }
             other => Err(format!("the service tool has no call {other:?}")),
         };
         match res {
@@ -961,7 +985,32 @@ impl HostState {
                         "instructions": crate::standing::mcp_instructions() })
             }
             "ping" => json!({}),
-            "tools/list" => tool::list(true),
+            "tools/list" => {
+                let teams_on = self.flag_on(wire::devflags::AGENT_TEAMS_PREVIEW);
+                let asker_chat = self.asker(key).await.ok().map(|w| w.chat);
+                let strict_sess = if teams_on {
+                    true
+                } else {
+                    asker_chat.as_deref().is_some_and(|chat| {
+                        crate::features::teams_comms::session_in_strict_comms_team(&self.state_dir, chat)
+                    })
+                };
+                let include_org_inventory = if teams_on {
+                    if let Some(chat) = asker_chat.as_deref() {
+                        crate::features::hierarchy_adapter::can_use_org_inventory(self, chat).await
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                tool::list_with_teams_and_inventory(
+                    true,
+                    teams_on || strict_sess,
+                    teams_on,
+                    include_org_inventory,
+                )
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));

@@ -68,6 +68,14 @@ pub struct SandboxProfile {
     /// Optional Gateway-managed filtered D-Bus keyring proxy socket (Linux-only, ephemeral profile).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dbus_proxy_socket: Option<PathBuf>,
+    /// Directories granted ONLY `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` on ABI v9+ (zero read/readdir/write/make/remove),
+    /// allowing `connect(2)` to Gateway-managed UNIX sockets (e.g. per-project `sccache` `u/s.sock`) across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolve_unix_only_dirs: Vec<PathBuf>,
+    /// When true, deny all TCP networking at the kernel level (Landlock ABI v4+ `BIND_TCP | CONNECT_TCP`
+    /// with zero allowed ports + `bwrap --unshare-net`) and omit host system UNIX sockets (D-Bus/resolve).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deny_network: bool,
 }
 
 /// Parse environment variable key names from a `KEY=VALUE` / `export KEY=VALUE` secrets file

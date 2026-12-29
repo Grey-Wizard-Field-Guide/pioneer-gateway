@@ -183,7 +183,7 @@ fn access_for_abi9_fd(access: DiskAccess, is_dir: bool, is_sock: bool, allow_uni
     flags
 }
 
-fn kernel_landlock_abi() -> i64 {
+pub fn kernel_landlock_abi() -> i64 {
     unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -347,9 +347,13 @@ fn build_unified_abi9_ruleset(
     use std::os::unix::ffi::OsStrExt;
 
     #[repr(C)]
-    struct RulesetAttr {
+    struct RulesetAttrNet {
         handled_access_fs: u64,
+        handled_access_net: u64,
     }
+
+    const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1u64 << 0;
+    const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1u64 << 1;
 
     #[repr(C, packed)]
     struct PathBeneathAttr {
@@ -357,14 +361,19 @@ fn build_unified_abi9_ruleset(
         parent_fd: i32,
     }
 
-    let attr = RulesetAttr {
+    let attr = RulesetAttrNet {
         handled_access_fs: ALL_ABI_V5_FS | FS_RESOLVE_UNIX,
+        handled_access_net: if profile.deny_network {
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        } else {
+            0
+        },
     };
     let ruleset_fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
-            &attr as *const RulesetAttr,
-            std::mem::size_of::<RulesetAttr>(),
+            &attr as *const RulesetAttrNet,
+            std::mem::size_of::<RulesetAttrNet>(),
             0u32,
         )
     };
@@ -530,7 +539,64 @@ fn build_unified_abi9_ruleset(
             }
         }
     }
+    // Zero-TOCTOU resolve-unix-only directory rule (e.g. per-project sccache `u/`):
+    // open with `O_PATH | O_CLOEXEC | O_NOFOLLOW`, verify `S_IFDIR` and owner UID, and grant ONLY
+    // `FS_RESOLVE_UNIX` (zero read, readdir, write, make, or remove rights).
+    let add_verified_resolve_unix_dir = |p: &Path| -> Result<(), String> {
+        let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else {
+            return Ok(());
+        };
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Ok(());
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let fstat_rc = unsafe { libc::fstat(fd, &mut st) };
+        if fstat_rc < 0 {
+            unsafe { libc::close(fd) };
+            return Ok(());
+        }
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let uid_ok = expected_uid.is_none_or(|uid| st.st_uid == uid);
+        if !is_dir || !uid_ok {
+            unsafe { libc::close(fd) };
+            return Ok(());
+        }
+        let rule = PathBeneathAttr {
+            allowed_access: FS_RESOLVE_UNIX,
+            parent_fd: fd,
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const PathBeneathAttr,
+                0u32,
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if rc < 0 {
+            return Err(format!("landlock resolve_unix_only_dir {}: {err}", p.display()));
+        }
+        Ok(())
+    };
+
     if res.is_ok() {
+        for u_dir in &profile.resolve_unix_only_dirs {
+            if let Err(e) = add_verified_resolve_unix_dir(u_dir) {
+                res = Err(e);
+                break;
+            }
+        }
+    }
+    if res.is_ok() && !profile.deny_network {
         for sys_sock in ["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd", "/dev/log"] {
             if let Err(e) = add_resolve_only_path(Path::new(sys_sock)) {
                 res = Err(e);
@@ -538,7 +604,7 @@ fn build_unified_abi9_ruleset(
             }
         }
     }
-    if res.is_ok() {
+    if res.is_ok() && !profile.deny_network {
         if let Some(bus_path) = session_bus {
             res = add_verified_socket(bus_path);
         }

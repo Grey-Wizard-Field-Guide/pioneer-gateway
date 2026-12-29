@@ -17,7 +17,7 @@ use std::{
 use agent_client_protocol_schema::v1::{ContentBlock, SessionId, SessionUpdate};
 use feat_roll::{
     AgentRecord, AgentSessionRef, AgentStatus, FLAG, RollStore, STORE_KEY,
-    SessionPullOverride, apply_settings_patch, build_roll_init_prompt, clamp_token_max,
+    SessionPullOverride, apply_settings_patch, clamp_token_max,
     compute_changed_flags, compute_instruction_hashes, create_agent_record, estimate_tokens,
     geometric_session_budgets, preset_budget, provider_default_window, validate_agent_fields,
     validate_agent_id, validate_beat_range, validate_handoff_size,
@@ -321,10 +321,14 @@ pub async fn dispatch_with_memory(
         "agents_restore" => handle_agents_restore(state, &req.params).await?,
         "agents_delete" => handle_agents_delete(state, &req.params).await?,
         "agents_attach_session" => handle_agents_attach_session(state, &req.params).await?,
+        "agents_set_icon" => super::unified_identity::handle_agents_set_icon(state, &req.params).await?,
         "mailboxes_legacy" => handle_mailboxes_legacy(state, &req.params).await?,
         "mailboxes_migrate" => handle_mailboxes_migrate(state, &req.params).await?,
         "mailboxes_merge" => handle_mailboxes_merge(state, &req.params).await?,
         "mailboxes_unlink_alias" => handle_mailboxes_unlink_alias(state, &req.params).await?,
+        "mailbox_history" => super::unified_identity::handle_mailbox_history(state, &req.params).await?,
+        "mailboxes_strays" => super::unified_identity::handle_mailboxes_strays(state, &req.params).await?,
+        "mailboxes_archive_cleanup" => super::unified_identity::handle_mailboxes_archive_cleanup(state, &req.params).await?,
         "roll_preview" => handle_roll_preview(state, &req.params, memory).await?,
         "roll_session_inspect" => handle_roll_session_inspect(state, &req.params, memory).await?,
         "roll_execute" => handle_roll_execute(state, &req.params).await?,
@@ -351,6 +355,25 @@ pub async fn dispatch_with_memory(
             });
         }
     };
+    if matches!(
+        req.method.as_str(),
+        "agents_create"
+            | "agents_update"
+            | "agents_retire"
+            | "agents_restore"
+            | "agents_delete"
+            | "agents_attach_session"
+            | "agents_set_icon"
+            | "mailboxes_migrate"
+            | "mailboxes_merge"
+            | "mailboxes_unlink_alias"
+            | "mailboxes_archive_cleanup"
+            | "roll_execute"
+            | "agents_convert_from_session"
+            | "agents_roll_from_harness"
+    ) {
+        state.roster_changed();
+    }
     Ok(FeatureRpcResponse {
         result,
         intents: Vec::new(),
@@ -514,6 +537,7 @@ async fn handle_agents_list(state: &HostState, params: &Value) -> Result<Value, 
                 "state": s.state,
                 "updated_at": s.updated_at,
                 "archived": s.archived_at.is_some(),
+                "elsewhere": s.elsewhere.is_some(),
             })
         })
         .collect();
@@ -536,6 +560,7 @@ async fn handle_agents_list(state: &HostState, params: &Value) -> Result<Value, 
         .map(|a| {
             let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
             let changed = compute_changed_flags(a);
+            let (instructions_stale, stale_fields) = feat_roll::compute_instructions_stale(a);
             if let Some(obj) = v.as_object_mut() {
                 if privacy_on {
                     if let Some(imp) = obj.get_mut("imported_from").and_then(|v| v.as_object_mut()) {
@@ -543,6 +568,8 @@ async fn handle_agents_list(state: &HostState, params: &Value) -> Result<Value, 
                     }
                 }
                 obj.insert("changed".into(), serde_json::to_value(changed).unwrap_or(Value::Null));
+                obj.insert("instructions_stale".into(), json!(instructions_stale));
+                obj.insert("stale_fields".into(), json!(stale_fields));
             }
             v
         })
@@ -580,11 +607,19 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let confirm_retired_reuse = params["confirm_retired_reuse"].as_bool().unwrap_or(false);
+    let unified_on = super::unified_identity::is_enabled(state);
+
+    let name = if unified_on {
+        feat_roll::validate_agent_display_name(&name)?
+    } else {
+        name
+    };
 
     if let Some(ref mb) = requested_mailbox {
         if !wire::mail::valid_name(mb) {
             return Err(FeatureError::InvalidInput {
-                message: "mailbox name must be lowercase letters, digits, and '-' (up to 40 chars)".into(),
+                message: "mailbox name must be lowercase letters, digits, and '-' (up to 40 chars, excluding reserved names)".into(),
             });
         }
     }
@@ -596,6 +631,7 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
         .map(canonical_folder_str);
 
     let mut initial_session: Option<AgentSessionRef> = None;
+    let mut initial_wire_icon: Option<wire::icon::Icon> = None;
     if let Some(ref sid) = from_session_id {
         let found = state
             .sessions
@@ -607,7 +643,11 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
             .ok_or_else(|| FeatureError::NotFound {
                 message: format!("session '{sid}' not found"),
             })?;
-        let sess_folder = canonical_folder_str(&found.folder.path);
+        let sess_folder = if unified_on {
+            super::unified_identity::validate_session_for_registration(&found)?
+        } else {
+            canonical_folder_str(&found.folder.path)
+        };
         if let Some(ref f) = folder {
             if f != &sess_folder {
                 return Err(FeatureError::InvalidInput {
@@ -617,6 +657,7 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
         } else {
             folder = Some(sess_folder.clone());
         }
+        initial_wire_icon = found.icon.clone();
         initial_session = Some(AgentSessionRef {
             session_id: found.session_id.0.to_string(),
             folder: sess_folder,
@@ -625,6 +666,7 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
             title: found.shown_name(),
             attached_at: crate::now_rfc3339(),
             rolled_from_session_id: None,
+            session_role: Some("operations".into()),
         });
     }
 
@@ -641,6 +683,17 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
     if let Some(sref) = initial_session {
         record.active_session_id = Some(sref.session_id.clone());
         record.sessions.push(sref);
+        if unified_on {
+            record.icon = initial_wire_icon
+                .as_ref()
+                .and_then(|ic| super::unified_identity::copy_session_icon_to_agent(state, &record.agent_id, ic));
+            // Seed hashes from empty string so non-empty Role/Mission/Rules supplied on registration
+            // honestly surface `instructions_stale: true` until the session is rolled; empty fields stay clean.
+            let (empty_rh, empty_mh, empty_uh) = feat_roll::compute_instruction_hashes(None, "", "");
+            record.last_rolled_role_hash = empty_rh;
+            record.last_rolled_mission_hash = empty_mh;
+            record.last_rolled_rules_hash = empty_uh;
+        }
     }
 
     // Global lock order: mail_lock -> HostState.mail -> FEATURE_STORE_LOCK.
@@ -667,9 +720,29 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
                     });
                 }
             }
+            if unified_on {
+                super::unified_identity::check_orphan_mailbox_files(&state.mail_cfg.folder, mb)?;
+            }
         }
 
         let created = update_roll_store(&state.state_dir, |store| {
+            if unified_on {
+                super::unified_identity::check_duplicate_agent_name(
+                    state,
+                    &store.agents,
+                    None,
+                    record.folder.as_deref(),
+                    &record.name,
+                )?;
+                if let Some(ref mb) = record.mailbox {
+                    super::unified_identity::check_retired_handle_hold(
+                        &store.retired_handles,
+                        mb,
+                        None,
+                        confirm_retired_reuse,
+                    )?;
+                }
+            }
             if let Some(ref mb) = record.mailbox {
                 if store.agents.iter().any(|a| a.mailbox.as_deref() == Some(mb.as_str())) {
                     return Err(FeatureError::Conflict {
@@ -723,6 +796,17 @@ async fn handle_agents_create(state: &Arc<HostState>, params: &Value) -> Result<
         state.mail_changed();
     }
 
+    if unified_on {
+        if let Some(ref sid) = created.active_session_id {
+            state
+                .sync_session_entry_name(
+                    &SessionId::new(sid.clone()),
+                    Some(created.name.clone()),
+                )
+                .await;
+        }
+    }
+
     Ok(json!({ "agent": created }))
 }
 
@@ -751,10 +835,14 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
         }
     }
 
+    let confirm_retired_reuse = params["confirm_retired_reuse"].as_bool().unwrap_or(false);
+    let unified_on = super::unified_identity::is_enabled(state);
+
     // Global lock order: mail_lock -> HostState.mail -> FEATURE_STORE_LOCK -> ROLLING_AGENTS.
     let mut mail_dirty = false;
     let mut readme_rename: Option<(String, String, String)> = None;
     let mut readme_add_new: Option<(String, String)> = None;
+    let mut readme_name_only: Option<(String, String)> = None;
     let updated = {
         let _mail_gate = state.mail_lock.lock().await;
         let mut r = state.mail.lock().unwrap();
@@ -771,9 +859,12 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
                     ),
                 });
             }
+            if unified_on && r.holder(mb).is_none() {
+                super::unified_identity::check_orphan_mailbox_files(&state.mail_cfg.folder, mb)?;
+            }
         }
 
-        let (updated, mailbox_change) = update_roll_store(&state.state_dir, |store| {
+        let (updated, mailbox_change, name_changed) = update_roll_store(&state.state_dir, |store| {
             ensure_not_rolling(agent_id)?;
             if let Some(Some(ref mb)) = new_mailbox_req {
                 if store
@@ -785,6 +876,31 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
                         code: Some("MAILBOX_TAKEN".into()),
                         message: format!("mailbox '{mb}' is already assigned to another agent"),
                     });
+                }
+                if unified_on {
+                    super::unified_identity::check_retired_handle_hold(
+                        &store.retired_handles,
+                        mb,
+                        Some(agent_id),
+                        confirm_retired_reuse,
+                    )?;
+                }
+            }
+            let current_folder = store
+                .agents
+                .iter()
+                .find(|a| a.agent_id == agent_id)
+                .and_then(|a| a.folder.clone());
+            if unified_on {
+                if let Some(raw_name) = params.get("name").and_then(|v| v.as_str()) {
+                    let clean_name = feat_roll::validate_agent_display_name(raw_name)?;
+                    super::unified_identity::check_duplicate_agent_name(
+                        state,
+                        &store.agents,
+                        Some(agent_id),
+                        current_folder.as_deref(),
+                        &clean_name,
+                    )?;
                 }
             }
             let rec = store
@@ -839,7 +955,16 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
             let mission_edited = next_mission != rec.core_mission;
             let rules_edited = next_rules != rec.additional_instructions;
             let instructions_changed = role_edited || mission_edited || rules_edited;
-            rec.name = next_name.trim().to_owned();
+            let trimmed_next = next_name.trim().to_owned();
+            let name_changed = trimmed_next != rec.name;
+            rec.name = trimmed_next;
+            if name_changed {
+                if let Some(ref sid) = rec.active_session_id {
+                    if let Some(sref) = rec.sessions.iter_mut().find(|s| &s.session_id == sid) {
+                        sref.title = rec.name.clone();
+                    }
+                }
+            }
             rec.role = next_role;
             rec.core_mission = next_mission;
             rec.additional_instructions = next_rules;
@@ -875,7 +1000,7 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
                 }
             }
             rec.updated_at = crate::now_rfc3339();
-            Ok((rec.clone(), change))
+            Ok((rec.clone(), change, name_changed))
         })?;
 
         // Apply canonical alias-preserving rename or guarded release strictly by `owner_agent_id`.
@@ -938,7 +1063,17 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
                     mail_dirty = true;
                 }
             }
-            _ => {}
+            _ => {
+                if unified_on && name_changed {
+                    if let Some(mb) = r
+                        .mailboxes
+                        .iter()
+                        .find(|m| m.owner_agent_id.as_deref() == Some(agent_id))
+                    {
+                        readme_name_only = Some((mb.name.clone(), updated.name.clone()));
+                    }
+                }
+            }
         }
         updated
     };
@@ -955,12 +1090,35 @@ async fn handle_agents_update(state: &Arc<HostState>, params: &Value) -> Result<
             mail::readme_add(f, &new_mb, &display_name);
         }
     }
+    if let Some((mb, display_name)) = readme_name_only {
+        if let Some(f) = state.mail_folder_rw() {
+            mail::readme_update_name(f, &mb, &display_name);
+        }
+    }
     if mail_dirty {
         state.mail_changed();
     }
 
+    // Two-way sync: Agent name -> bound active chat (strictly after dropping all sync locks).
+    if unified_on {
+        if let Some(ref sid) = updated.active_session_id {
+            state
+                .sync_session_entry_name(
+                    &SessionId::new(sid.clone()),
+                    Some(updated.name.clone()),
+                )
+                .await;
+        }
+    }
+
     let changed = compute_changed_flags(&updated);
-    Ok(json!({ "agent": updated, "changed": changed }))
+    let (instructions_stale, stale_fields) = feat_roll::compute_instructions_stale(&updated);
+    Ok(json!({
+        "agent": updated,
+        "changed": changed,
+        "instructions_stale": instructions_stale,
+        "stale_fields": stale_fields,
+    }))
 }
 
 /// 3-part Release guard under `HostState.mail` lock (Appendix C):
@@ -1118,6 +1276,9 @@ async fn handle_agents_retire(state: &Arc<HostState>, params: &Value) -> Result<
         let clear_mailbox_on_record = mailbox_action == "release";
         let retired = update_roll_store(&state.state_dir, |store| {
             ensure_not_rolling(agent_id)?;
+            if store.primary_agent_id.as_deref() == Some(agent_id) {
+                store.primary_agent_id = None;
+            }
             let rec = store
                 .agents
                 .iter_mut()
@@ -1126,6 +1287,7 @@ async fn handle_agents_retire(state: &Arc<HostState>, params: &Value) -> Result<
                     message: format!("agent '{agent_id}' not found"),
                 })?;
             rec.status = AgentStatus::Retired;
+            rec.team_mgmt_session_id = None;
             if clear_mailbox_on_record {
                 rec.mailbox = None;
             }
@@ -1238,6 +1400,14 @@ async fn handle_agents_delete(state: &Arc<HostState>, params: &Value) -> Result<
                     message: format!("agent '{agent_id}' not found"),
                 });
             }
+            if store.primary_agent_id.as_deref() == Some(agent_id) {
+                store.primary_agent_id = None;
+            }
+            for a in &mut store.agents {
+                if a.reports_to.parent_agent_id() == Some(agent_id) {
+                    a.reports_to = feat_roll::ReportsTo::Unplaced;
+                }
+            }
             Ok(())
         })?;
 
@@ -1279,9 +1449,15 @@ async fn handle_agents_attach_session(
         .ok_or_else(|| FeatureError::NotFound {
             message: format!("session '{session_id}' not found"),
         })?;
-    let sess_folder = canonical_folder_str(&entry.folder.path);
+    let unified_on = super::unified_identity::is_enabled(state);
+    let sess_folder = if unified_on {
+        super::unified_identity::validate_session_for_registration(&entry)?
+    } else {
+        canonical_folder_str(&entry.folder.path)
+    };
 
     let mut created_mailbox: Option<String> = None;
+    let mut mailbox_conflict_notice: Option<String> = None;
     let updated = {
         let _mail_gate = state.mail_lock.lock().await;
         let mut r = state.mail.lock().unwrap();
@@ -1328,6 +1504,7 @@ async fn handle_agents_attach_session(
                     title: entry.shown_name(),
                     attached_at: crate::now_rfc3339(),
                     rolled_from_session_id: None,
+                    session_role: Some("operations".into()),
                 });
             }
             if set_active || rec.active_session_id.is_none() {
@@ -1347,7 +1524,14 @@ async fn handle_agents_attach_session(
                 .mailboxes
                 .iter()
                 .any(|m| m.name == mb || m.aliases.iter().any(|a| a == mb));
-            if !already_owned && !name_taken {
+            if !already_owned && name_taken {
+                mailbox_conflict_notice = Some(format!(
+                    "Mailbox '@{mb}' is already claimed by another chat; resolve or migrate it in Agent Roster > Mailboxes."
+                ));
+            } else if !already_owned && !name_taken {
+                if unified_on {
+                    super::unified_identity::check_orphan_mailbox_files(&state.mail_cfg.folder, mb)?;
+                }
                 let m = Mailbox {
                     name: mb.to_owned(),
                     chat: chat.to_owned(),
@@ -1374,8 +1558,27 @@ async fn handle_agents_attach_session(
         }
         state.mail_changed();
     }
+    if let Some(ref active_sid) = updated.active_session_id {
+        crate::features::teams_comms::drain_pending_team_mail(state, &updated.agent_id, active_sid).await;
+    }
 
-    Ok(json!({ "agent": updated }))
+    if unified_on {
+        if let Some(ref sid) = updated.active_session_id {
+            let s = SessionId::new(sid.clone());
+            state.sync_session_entry_name(&s, Some(updated.name.clone())).await;
+            if let Some(ref ic) = updated.icon {
+                state
+                    .sync_session_entry_icon(&s, Some(super::unified_identity::to_wire_icon(ic)))
+                    .await;
+            }
+        }
+    }
+
+    let mut out = json!({ "agent": updated });
+    if let Some(notice) = mailbox_conflict_notice {
+        out["mailbox_conflict_notice"] = json!(notice);
+    }
+    Ok(out)
 }
 
 async fn handle_mailboxes_legacy(
@@ -1984,9 +2187,14 @@ async fn handle_mailboxes_merge(
                     r.save_held(&h);
                 }
 
-                // Commit updated Agent record in RollStore.
+                // Commit updated Agent record in RollStore (recording merged handles for aggregated history).
                 let rec = &mut store.agents[agent_idx];
                 rec.mailbox = Some(canonical_name.clone());
+                for h in &absorbed_all_names {
+                    if h != &canonical_name && !rec.merged_history_handles.contains(h) {
+                        rec.merged_history_handles.push(h.clone());
+                    }
+                }
                 rec.updated_at = crate::now_rfc3339();
                 let updated_agent = rec.clone();
 
@@ -2223,6 +2431,26 @@ async fn handle_mailboxes_unlink_alias(
         m.alias_origin_folder.remove(&alias);
         let cloned = m.clone();
         r.save_mailbox(&cloned);
+
+        if super::unified_identity::is_enabled(state) {
+            let _ = update_roll_store(&state.state_dir, |store| {
+                let prev_name = store
+                    .agents
+                    .iter()
+                    .find(|a| a.agent_id == agent_id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                store.retired_handles.push(feat_roll::RetiredHandleEntry {
+                    handle: alias.clone(),
+                    retired_at: crate::now_rfc3339(),
+                    retired_at_ms: now_ms,
+                    previous_agent_id: agent_id.to_owned(),
+                    previous_agent_name: prev_name,
+                });
+                Ok(())
+            });
+        }
+
         (cloned.name, cloned.aliases, filed_count)
     };
 
@@ -2359,6 +2587,7 @@ async fn handle_mailboxes_migrate(
                         title: sess_title.clone(),
                         attached_at: crate::now_rfc3339(),
                         rolled_from_session_id: None,
+                        session_role: Some("operations".into()),
                     });
                 }
                 if rec.active_session_id.is_none() {
@@ -2395,6 +2624,7 @@ async fn handle_mailboxes_migrate(
                     title: sess_title,
                     attached_at: crate::now_rfc3339(),
                     rolled_from_session_id: None,
+                    session_role: Some("operations".into()),
                 });
                 store.agents.push(rec.clone());
                 Ok(rec)
@@ -3038,14 +3268,16 @@ async fn handle_roll_session_inspect(
 
 /// Core `roll_execute` entry point using live `AgentConnection::start` and `send_system_prompt`.
 async fn handle_roll_execute(state: &Arc<HostState>, params: &Value) -> Result<Value, FeatureError> {
+    let registered_agent_id = params["agent_id"].as_str().unwrap_or("").trim().to_owned();
     execute_roll_with_hooks(
         state,
         params,
-        |st, target_provider, folder_path, old_sid| {
+        move |st, target_provider, folder_path, old_sid| {
             let st = st.clone();
             let target_provider = target_provider.to_owned();
             let folder_path = folder_path.to_path_buf();
             let old_sid = old_sid.map(str::to_owned);
+            let reg_aid = registered_agent_id.clone();
             Box::pin(async move {
                 let agent_id = AgentId(target_provider);
                 let spec = st.spec_of(&agent_id).map_err(|why| FeatureError::InvalidInput {
@@ -3064,6 +3296,11 @@ async fn handle_roll_execute(state: &Arc<HostState>, params: &Value) -> Result<V
                         message: format!("not a folder: {}", canon.display()),
                     });
                 }
+                if canon != folder_path {
+                    return Err(FeatureError::Denied {
+                        message: "this agent's folder has moved or been replaced; re-confirm its folder".into(),
+                    });
+                }
                 let folder = crate::folder(&canon);
                 let alias = st
                     .flag_on(wire::devflags::UNIFORM_MEMORY_CAPTURE)
@@ -3072,8 +3309,19 @@ async fn handle_roll_execute(state: &Arc<HostState>, params: &Value) -> Result<V
                         rewind: None,
                         is_new: true,
                     });
+                let agent_strict_comms = crate::features::teams_comms::agent_in_strict_comms_team(
+                    &st.state_dir,
+                    &reg_aid,
+                );
                 let (conn, mut entry) =
-                    AgentConnection::start(&spec, &folder, st.clone(), crate::agents::Open::New, alias)
+                    AgentConnection::start_with_strict_comms(
+                        &spec,
+                        &folder,
+                        st.clone(),
+                        crate::agents::Open::New,
+                        alias,
+                        agent_strict_comms,
+                    )
                         .await
                         .map_err(|e| FeatureError::Internal { message: e.0 })?;
                 entry.ran_in = st.ran_in_now(&entry.agent);
@@ -3354,14 +3602,20 @@ where
         }
     }
 
-    // 3. Generate fresh 128-bit random hex nonce and assemble single fresh-session init prompt.
+    // 3. Generate fresh 128-bit random hex nonce and assemble single fresh-session init prompt
+    //    (injecting sanitized compact Team Directory when agent belongs to an active Team, §3.3).
     let nonce_hex = generate_random_nonce_hex()?;
-    let init_prompt = build_roll_init_prompt(
+    let team_dir = load_roll_store(&state.state_dir).ok().and_then(|st| {
+        let privs = crate::features::teams_adapter::private_project_ids(state);
+        feat_roll::teams::build_compact_team_directory(agent_id, &st.agents, &st.teams, &privs)
+    });
+    let init_prompt = feat_roll::build_roll_init_prompt_with_directory(
         reviewed_role.as_deref(),
         &reviewed_mission,
         &reviewed_rules,
         handoff_text,
         &nonce_hex,
+        team_dir.as_deref(),
     );
 
     // 4. Launch fresh session in exact same folder verbatim (temporary grants reset cleanly).
@@ -3469,6 +3723,7 @@ where
                     title: rec.name.clone(),
                     attached_at: crate::now_rfc3339(),
                     rolled_from_session_id: old_sid.clone(),
+                    session_role: Some("operations".into()),
                 });
                 rec.updated_at = crate::now_rfc3339();
                 Ok(rec.clone())
@@ -3509,6 +3764,9 @@ where
                     .iter()
                     .any(|m| m.name == mb || m.aliases.iter().any(|a| a == mb));
                 if !name_taken {
+                    if super::unified_identity::is_enabled(state) {
+                        super::unified_identity::check_orphan_mailbox_files(&state.mail_cfg.folder, mb)?;
+                    }
                     let m = Mailbox {
                         name: mb.to_owned(),
                         chat: new_sid.clone(),
@@ -3537,6 +3795,14 @@ where
         }
     };
 
+    if super::unified_identity::is_enabled(state) {
+        if let Some(ref ic) = updated_agent.icon {
+            state
+                .sync_session_entry_icon(&new_sid_typed, Some(super::unified_identity::to_wire_icon(ic)))
+                .await;
+        }
+    }
+
     if let Some(ref mb) = moved_mailbox {
         if let Some(f) = state.mail_folder_rw() {
             let _ = std::fs::create_dir_all(f.join(format!("to-{mb}")));
@@ -3556,6 +3822,9 @@ where
             state.archive(&SessionId::new(old.clone()), true).await;
         }
     }
+
+    // 8. Drain any authorized strict-Team messages queued while this agent had no active session.
+    crate::features::teams_comms::drain_pending_team_mail(state, &updated_agent.agent_id, &new_sid).await;
 
     Ok(json!({
         "new_session_id": new_sid,
@@ -5636,16 +5905,16 @@ mod tests {
 
     #[test]
     fn retired_session_name_appends_once_and_handles_utf8() {
-        assert_eq!(retired_session_name("Justice"), "Justice-retired");
-        assert_eq!(retired_session_name("Justice-retired"), "Justice-retired");
-        assert_eq!(retired_session_name("Justice-RETIRED"), "Justice-RETIRED");
+        assert_eq!(retired_session_name("Primary"), "Primary-retired");
+        assert_eq!(retired_session_name("Primary-retired"), "Primary-retired");
+        assert_eq!(retired_session_name("Primary-RETIRED"), "Primary-RETIRED");
         assert_eq!(retired_session_name("  Build Bot  "), "Build Bot-retired");
         assert_eq!(retired_session_name("🚀"), "🚀-retired");
         assert_eq!(retired_session_name("   "), "retired");
-        assert_eq!(unretired_session_name("Justice-retired").as_deref(), Some("Justice"));
-        assert_eq!(unretired_session_name("Justice-RETIRED").as_deref(), Some("Justice"));
+        assert_eq!(unretired_session_name("Primary-retired").as_deref(), Some("Primary"));
+        assert_eq!(unretired_session_name("Primary-RETIRED").as_deref(), Some("Primary"));
         assert_eq!(unretired_session_name("🚀-retired").as_deref(), Some("🚀"));
-        assert_eq!(unretired_session_name("Justice"), None);
+        assert_eq!(unretired_session_name("Primary"), None);
         assert_eq!(unretired_session_name("-retired"), None);
     }
 
@@ -5844,7 +6113,7 @@ mod tests {
         let created = handle_agents_create(
             &state,
             &json!({
-                "name": "Big Justice Agent",
+                "name": "Big Primary Agent",
                 "from_session_id": "s_big_1",
                 "role": "Chief Supervisor",
                 "core_mission": long_mission,

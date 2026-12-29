@@ -16,8 +16,9 @@ use crate::model::ChatIntent;
 
 use super::RollUiCtx;
 use super::api::{
-    self, AgentRecordDto, LegacyMailboxDto, MailboxSummaryDto, ProviderDto, SessionSummaryDto,
-    agent_hidden, format_imported_origin, provider_kind_from, short_folder_name,
+    self, AgentRecordDto, LegacyMailboxDto, MailboxHistoryDto, MailboxSummaryDto,
+    MailboxesStraysDto, ProviderDto, SessionSummaryDto, agent_hidden, format_imported_origin,
+    provider_kind_from, short_folder_name,
 };
 use super::harness_modal::RollFromHarnessModal;
 
@@ -32,12 +33,18 @@ pub enum RosterModalKind {
     RollFromHarness,
     MergeMailboxes(AgentRecordDto),
     UnlinkAlias(AgentRecordDto, String),
+    RegisterChat,
 }
 
 #[component]
 pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
     let pctx = use_context::<PaneCtx>();
     let mut roll_ui = use_context::<RollUiCtx>();
+    let open_ctx_opt = try_use_context::<crate::components::open_box::OpenCtx>();
+    let rethink_on = open_ctx_opt
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::CONTEXT_MENU_RETHINK));
+    let unified_on = open_ctx_opt
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY));
     let privacy_on = crate::safeshare::on();
     let privacy = crate::features::privacy_hooks();
 
@@ -45,6 +52,16 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
     let mut mailboxes = use_signal(Vec::<MailboxSummaryDto>::new);
     let mut providers = use_signal(Vec::<ProviderDto>::new);
     let mut legacy = use_signal(Vec::<LegacyMailboxDto>::new);
+    let mut strays = use_signal(MailboxesStraysDto::default);
+    let mut roster_tab = use_signal(|| "agents");
+    let mut selected_stray = use_signal(|| Option::<(String, String)>::None);
+    let mut adopt_confirm_open = use_signal(|| false);
+    let mut stray_action_msg = use_signal(|| Option::<String>::None);
+    let mut stray_busy = use_signal(|| false);
+    let mut history_open = use_signal(|| false);
+    let mut history_data = use_signal(|| Option::<MailboxHistoryDto>::None);
+    let mut history_for_agent = use_signal(|| Option::<String>::None);
+    let mut history_loading = use_signal(|| false);
     let mut legacy_drawer_open = use_signal(|| false);
     let mut legacy_dismissed = use_signal(|| false);
     let mut search = use_signal(String::new);
@@ -53,8 +70,37 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
     let mut selected_id = roll_ui.roster_selected_id;
     let mut show_all_sessions = use_signal(|| false);
     let mut more_menu_open = use_signal(|| false);
+    let mut row_ctx_menu = use_signal(|| Option::<(AgentRecordDto, f64, f64)>::None);
     let mut error_msg = use_signal(|| Option::<String>::None);
+    let mut proposal_status_msg = use_signal(|| Option::<String>::None);
+    let mut proposals_open = use_signal(|| false);
     let mut loading = use_signal(|| true);
+    let mut view_mode = use_signal(|| "list"); // "list" | "tree" | "mailboxes"
+    let mut hierarchy_snap = use_signal(super::hierarchy_api::HierarchySnapshotDto::default);
+    let mut pending_primary_pick = use_signal(|| Option::<Option<super::hierarchy_api::HierarchyAgentDto>>::None);
+    let mut tree_focus_agent = use_signal(|| Option::<String>::None);
+    let mut tree_open_tm = use_signal(|| Option::<String>::None);
+    let teams_preview_on = open_ctx_opt
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::AGENT_TEAMS_PREVIEW));
+
+    let reload_hierarchy = move || {
+        let active = open_ctx_opt
+            .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::AGENT_TEAMS_PREVIEW));
+        if !active {
+            return;
+        }
+        spawn(async move {
+            match super::hierarchy_api::fetch_hierarchy_snapshot().await {
+                Ok(snap) => {
+                    hierarchy_snap.set(snap);
+                    error_msg.set(None);
+                }
+                Err(e) => {
+                    error_msg.set(Some(e.message));
+                }
+            }
+        });
+    };
 
     let reload = move || {
         spawn(async move {
@@ -82,6 +128,12 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                             .map(|a| a.agent_id.clone());
                         selected_id.set(first);
                     }
+                    let stale_set: std::collections::HashSet<String> = list
+                        .iter()
+                        .filter(|a| a.instructions_stale)
+                        .filter_map(|a| a.active_session_id.clone())
+                        .collect();
+                    roll_ui.stale_sessions.set(stale_set);
                     agents.set(list);
                     roll_ui.roster_sessions.set(sess);
                     roll_ui.roster_providers.set(provs.clone());
@@ -105,13 +157,38 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                 roll_ui.roster_legacy.set(items.clone());
                 legacy.set(items);
             }
+            let unified_now = open_ctx_opt
+                .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY));
+            if unified_now {
+                if let Ok(sv) = api::post_feature(
+                    wire::devflags::ROLL_AGENT_PREVIEW,
+                    "mailboxes_strays",
+                    &win_payload,
+                )
+                .await
+                {
+                    let parsed: MailboxesStraysDto =
+                        serde_json::from_value(sv).unwrap_or_default();
+                    strays.set(parsed);
+                }
+            }
             loading.set(false);
         });
     };
 
     use_effect(move || {
         let _tick = roll_ui.refresh_tick.read();
+        let _live_tick = *super::LIVE_ROSTER_TICK.read();
+        let teams_now = open_ctx_opt
+            .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::AGENT_TEAMS_PREVIEW));
+        let _unified_now = open_ctx_opt
+            .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY));
         reload();
+        if teams_now {
+            reload_hierarchy();
+        } else {
+            hierarchy_snap.set(super::hierarchy_api::HierarchySnapshotDto::default());
+        }
     });
 
     {
@@ -262,10 +339,237 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                     button { r#type: "button", class: "cursor-pointer px-1", onclick: move |_| error_msg.set(None), "×" }
                 }
             }
+            if let Some(ok) = proposal_status_msg() {
+                div { class: "shrink-0 px-4 py-2 bg-green/12 border-b border-green/35 text-green text-[12px] flex items-center justify-between",
+                    span { "{ok}" }
+                    button { r#type: "button", class: "cursor-pointer px-1", onclick: move |_| proposal_status_msg.set(None), "×" }
+                }
+            }
 
+            if teams_preview_on {
+                {
+                    let hsnap = hierarchy_snap.read().clone();
+                    let cur_primary_id = hsnap.primary_agent_id.clone().unwrap_or_default();
+                    let pending_proposals_count = hsnap.total_pending_proposals();
+                    let has_gate_warning = hsnap.roster_proposals.iter().any(|p| {
+                        p.card_view.risk.alters_review_gates
+                            || !p.card_view.review_gate_warnings.is_empty()
+                    });
+                    let eligible_primaries: Vec<super::hierarchy_api::HierarchyAgentDto> = hsnap
+                        .agents
+                        .iter()
+                        .filter(|a| a.status != "retired" && !a.is_private)
+                        .cloned()
+                        .collect();
+                    let eligible_lookup = eligible_primaries.clone();
+                    rsx! {
+                        div {
+                            class: "roster-mode-bar shrink-0 min-h-10 px-3 py-1.5 border-b border-line bg-panel/60 flex flex-wrap items-center justify-between gap-2 text-[12px]",
+                            // Segmented List | Tree | Mailboxes tabs + Pending Proposals review pill
+                            div { class: "flex items-center gap-2 flex-wrap",
+                                div { class: "inline-flex items-center gap-1 p-0.5 rounded-[7px] bg-bg border border-line2",
+                                    button {
+                                        r#type: "button",
+                                        class: if view_mode() == "list" {
+                                            "roster-mode-list-btn h-6 px-2.5 rounded-[5px] bg-blue/20 text-fg-strong font-semibold cursor-pointer"
+                                        } else {
+                                            "roster-mode-list-btn h-6 px-2.5 rounded-[5px] text-muted hover:text-fg font-medium cursor-pointer"
+                                        },
+                                        onclick: move |_| view_mode.set("list"),
+                                        "List ({active_count})"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if view_mode() == "tree" {
+                                            "roster-mode-tree-btn h-6 px-2.5 rounded-[5px] bg-blue/20 text-fg-strong font-semibold cursor-pointer"
+                                        } else {
+                                            "roster-mode-tree-btn h-6 px-2.5 rounded-[5px] text-muted hover:text-fg font-medium cursor-pointer"
+                                        },
+                                        onclick: move |_| view_mode.set("tree"),
+                                        "Tree"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if view_mode() == "mailboxes" {
+                                            "roster-mode-mailboxes-btn h-6 px-2.5 rounded-[5px] bg-blue/20 text-fg-strong font-semibold cursor-pointer"
+                                        } else {
+                                            "roster-mode-mailboxes-btn h-6 px-2.5 rounded-[5px] text-muted hover:text-fg font-medium cursor-pointer"
+                                        },
+                                        onclick: move |_| view_mode.set("mailboxes"),
+                                        "Mailboxes"
+                                    }
+                                }
+                                if pending_proposals_count > 0 {
+                                    button {
+                                        r#type: "button",
+                                        class: if has_gate_warning {
+                                            "roster-proposals-pill h-7 px-3 rounded-full border border-red/60 bg-red/15 text-red font-semibold text-[11.5px] cursor-pointer hover:bg-red/25 flex items-center gap-1.5"
+                                        } else {
+                                            "roster-proposals-pill h-7 px-3 rounded-full border border-yellow/60 bg-yellow/15 text-yellow font-semibold text-[11.5px] cursor-pointer hover:bg-yellow/25 flex items-center gap-1.5"
+                                        },
+                                        "data-pending-count": "{pending_proposals_count}",
+                                        onclick: move |_| proposals_open.set(true),
+                                        span {
+                                            class: if has_gate_warning {
+                                                "size-2 rounded-full bg-red shrink-0"
+                                            } else {
+                                                "size-2 rounded-full bg-yellow shrink-0"
+                                            },
+                                        }
+                                        span {
+                                            if pending_proposals_count == 1 {
+                                                "1 pending proposal"
+                                            } else {
+                                                "{pending_proposals_count} pending proposals"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Mandatory Primary Agent (Digital Twin) Header Picker (visible on both List and Tree)
+                            div { class: "roster-primary-picker flex items-center gap-2",
+                                span { class: "text-[11px] font-medium text-muted", "Primary Agent (Digital Twin):" }
+                                select {
+                                    class: "hierarchy-primary-select h-7 max-w-[240px] rounded-lg border border-purple/45 bg-bg px-2 text-[12px] text-fg-strong outline-none focus:border-purple",
+                                    value: "{cur_primary_id}",
+                                    onchange: move |e| {
+                                        let v = e.value();
+                                        if v.is_empty() {
+                                            pending_primary_pick.set(Some(None));
+                                        } else if let Some(ag) = eligible_lookup.iter().find(|a| a.agent_id == v) {
+                                            pending_primary_pick.set(Some(Some(ag.clone())));
+                                        }
+                                    },
+                                    option { value: "", "Choose your Primary Agent…" }
+                                    for ep in eligible_primaries.iter() {
+                                        option {
+                                            key: "{ep.agent_id}",
+                                            value: "{ep.agent_id}",
+                                            "{privacy.text(&ep.name)}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Explicit Primary Agent Confirmation Bar (always displays Agent ID + Harness + Folder)
+                        if let Some(pick_opt) = pending_primary_pick() {
+                            div { class: "hierarchy-primary-confirm shrink-0 px-4 py-2.5 bg-purple/10 border-b border-purple/40 flex flex-wrap items-center justify-between gap-3 text-[12px]",
+                                if let Some(ref ag) = pick_opt {
+                                    div { class: "flex flex-wrap items-center gap-2 text-fg-strong",
+                                        span { "Set Primary Agent to " strong { "{privacy.text(&ag.name)}" } }
+                                        span { class: "font-mono text-[11px] px-1.5 py-0.5 rounded bg-bg border border-line2", "{ag.agent_id}" }
+                                        span { class: "font-mono text-[11px] text-muted", "harness: {ag.default_provider.as_deref().unwrap_or(\"—\")}" }
+                                        span { class: "font-mono text-[11px] text-muted", "folder: {ag.folder.as_deref().map(short_folder_name).unwrap_or_else(|| \"—\".into())}" }
+                                    }
+                                } else {
+                                    span { class: "text-fg-strong", "Clear your designated Primary Agent (Digital Twin)?" }
+                                }
+                                div { class: "flex items-center gap-2 shrink-0",
+                                    button {
+                                        r#type: "button",
+                                        class: "h-7 px-3 rounded-lg bg-purple text-bg font-semibold text-[11.5px] cursor-pointer hover:brightness-110",
+                                        onclick: move |_| {
+                                            let next_id = pick_opt.as_ref().map(|a| a.agent_id.clone());
+                                            pending_primary_pick.set(None);
+                                            spawn(async move {
+                                                match super::hierarchy_api::set_primary_agent(next_id.as_deref()).await {
+                                                    Ok(_) => {
+                                                        reload_hierarchy();
+                                                        roll_ui.bump_refresh();
+                                                    }
+                                                    Err(e) => error_msg.set(Some(e.message)),
+                                                }
+                                            });
+                                        },
+                                        "Confirm"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "h-7 px-2.5 rounded-lg border border-line2 bg-panel text-fg text-[11.5px] cursor-pointer",
+                                        onclick: move |_| pending_primary_pick.set(None),
+                                        "Cancel"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if teams_preview_on && view_mode() == "tree" {
+                super::hierarchy_tree::HierarchyTreeView {
+                    snapshot: hierarchy_snap,
+                    on_reload: move |_| reload_hierarchy(),
+                    on_open_chat: move |sid: String| open_chat_beside(sid),
+                    on_open_proposals: move |_| proposals_open.set(true),
+                    initial_focus_agent: tree_focus_agent,
+                    initial_open_team_mgmt: tree_open_tm,
+                }
+            } else if teams_preview_on && view_mode() == "list" {
+                super::hierarchy_list::HierarchyListView {
+                    snapshot: hierarchy_snap,
+                    on_reload: move |_| reload_hierarchy(),
+                    on_open_chat: move |sid: String| open_chat_beside(sid),
+                    on_jump_tree: move |aid: String| {
+                        tree_focus_agent.set(Some(aid));
+                        view_mode.set("tree");
+                    },
+                    on_open_team_mgmt: move |aid: String| {
+                        tree_open_tm.set(Some(aid));
+                        view_mode.set("tree");
+                    },
+                    on_row_context_menu: move |(aid, cx, cy): (String, f64, f64)| {
+                        if rethink_on {
+                            if let Some(ag) = agents.read().iter().find(|a| a.agent_id == aid).cloned() {
+                                selected_id.set(Some(ag.agent_id.clone()));
+                                row_ctx_menu.set(Some((ag, cx, cy)));
+                            }
+                        }
+                    },
+                }
+            } else {
             div { class: "flex-1 flex flex-col @[620px]:flex-row min-h-0 min-w-0",
                 // Left high-density collapsible folder directory (Agent-first)
                 div { class: "roster-directory max-h-[42%] @[620px]:max-h-none @[620px]:w-[250px] @[820px]:w-[320px] @[1040px]:w-[360px] shrink-0 border-b @[620px]:border-b-0 @[620px]:border-r border-line bg-panel/40 flex flex-col min-h-0",
+                    if unified_on {
+                        {
+                            let stray_count = strays.read().total_strays;
+                            let on_agents = roster_tab() == "agents";
+                            rsx! {
+                                div { class: "roster-tab-switcher shrink-0 px-2.5 pt-2 pb-1.5 border-b border-line flex items-center gap-1",
+                                    button {
+                                        r#type: "button",
+                                        class: if on_agents {
+                                            "flex-1 h-7 rounded-[7px] bg-blue/20 text-fg-strong font-semibold text-[11.5px] border border-blue/40 cursor-pointer"
+                                        } else {
+                                            "flex-1 h-7 rounded-[7px] bg-bg text-muted hover:text-fg text-[11.5px] border border-line2 cursor-pointer"
+                                        },
+                                        onclick: move |_| roster_tab.set("agents"),
+                                        "Agents ({active_count})"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if !on_agents {
+                                            "roster-mailboxes-tab-btn flex-1 h-7 rounded-[7px] bg-blue/20 text-fg-strong font-semibold text-[11.5px] border border-blue/40 cursor-pointer"
+                                        } else {
+                                            "roster-mailboxes-tab-btn flex-1 h-7 rounded-[7px] bg-bg text-muted hover:text-fg text-[11.5px] border border-line2 cursor-pointer"
+                                        },
+                                        onclick: move |_| {
+                                            roster_tab.set("mailboxes");
+                                            adopt_confirm_open.set(false);
+                                            stray_action_msg.set(None);
+                                        },
+                                        if stray_count > 0 {
+                                            "Mailboxes ({stray_count} strays)"
+                                        } else {
+                                            "Mailboxes"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !unified_on || roster_tab() == "agents" {
                     // Directory toolbar
                     div { class: "shrink-0 p-2.5 border-b border-line flex flex-wrap items-center gap-1.5",
                         input {
@@ -274,6 +578,15 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                             placeholder: "Filter {active_count} agents, @mailbox, folder…",
                             value: "{search}",
                             oninput: move |e| search.set(e.value()),
+                        }
+                        if unified_on {
+                            button {
+                                r#type: "button",
+                                class: "roster-register-chat-btn h-7 shrink-0 px-2 rounded-[7px] border border-line2 bg-bg text-fg font-medium text-[11.5px] cursor-pointer hover:border-blue hover:text-blue",
+                                title: "Register an existing live or shut-down Pioneer chat as a Registered Agent",
+                                onclick: move |_| roll_ui.open_roster_modal(RosterModalKind::RegisterChat),
+                                "+ Register Chat"
+                            }
                         }
                         button {
                             r#type: "button",
@@ -348,6 +661,7 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                                                         let prov_kind = provider_kind_from(&all_providers, &prov);
                                                         let aid_click = ag.agent_id.clone();
                                                         let aid_roll = ag.agent_id.clone();
+                                                        let ag_ctx = ag.clone();
                                                         let row_cls = if is_sel {
                                                             "roster-agent-row h-[29px] px-2.5 pl-5 flex items-center gap-1.5 bg-blue/15 text-fg-strong cursor-pointer border-l-2 border-blue text-[12px]"
                                                         } else {
@@ -371,8 +685,24 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                                                                     show_all_sessions.set(false);
                                                                     more_menu_open.set(false);
                                                                 },
+                                                                oncontextmenu: move |e: MouseEvent| {
+                                                                    if rethink_on {
+                                                                        e.prevent_default();
+                                                                        e.stop_propagation();
+                                                                        selected_id.set(Some(ag_ctx.agent_id.clone()));
+                                                                        let c = e.client_coordinates();
+                                                                        row_ctx_menu.set(Some((ag_ctx.clone(), c.x, c.y)));
+                                                                    }
+                                                                },
                                                                 span { class: "{dot_cls}" }
                                                                 span { class: "truncate font-medium min-w-0 flex-1", "{privacy.text(&ag.name)}" }
+                                                                if unified_on && ag.instructions_stale && !is_retired {
+                                                                    span {
+                                                                        class: "roster-row-edited-badge shrink-0 px-1.5 py-0.2 rounded bg-yellow/15 text-yellow text-[10px] font-medium",
+                                                                        title: "Rules changed since last Roll",
+                                                                        "Edited"
+                                                                    }
+                                                                }
                                                                 if let Some(ref mb) = ag.mailbox {
                                                                     {
                                                                         let alias_cnt = all_mailboxes
@@ -474,11 +804,261 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                             }
                         }
                     }
+                    } else {
+                        // Mailboxes (Stray & Folder-on-Disk Inspector) left list
+                        {
+                            let sdata = strays.read().clone();
+                            rsx! {
+                                div { class: "roster-strays-list flex-1 overflow-y-auto p-2.5 flex flex-col gap-2 text-[12px]",
+                                    if sdata.total_strays == 0 {
+                                        div { class: "px-3 py-6 text-center text-muted",
+                                            "No stray mailboxes or unassigned folders on disk."
+                                        }
+                                    } else {
+                                        if !sdata.unassigned.is_empty() {
+                                            div { class: "text-[10.5px] font-semibold uppercase tracking-wide text-faint px-1",
+                                                "Unassigned mailboxes ({sdata.unassigned.len()})"
+                                            }
+                                            for u in sdata.unassigned {
+                                                {
+                                                    let uname = u.name.clone();
+                                                    let is_sel_s = selected_stray().as_ref().is_some_and(|(k, n)| k == "unassigned" && n == &uname);
+                                                    let uname_click = uname.clone();
+                                                    rsx! {
+                                                        button {
+                                                            key: "stray-u-{uname}",
+                                                            r#type: "button",
+                                                            class: if is_sel_s {
+                                                                "roster-stray-row w-full text-left px-2.5 py-2 rounded-[8px] border border-blue/50 bg-blue/15 flex flex-col gap-0.5 cursor-pointer"
+                                                            } else {
+                                                                "roster-stray-row w-full text-left px-2.5 py-2 rounded-[8px] border border-line bg-bg hover:border-line2 flex flex-col gap-0.5 cursor-pointer"
+                                                            },
+                                                            onclick: move |_| {
+                                                                selected_stray.set(Some(("unassigned".into(), uname_click.clone())));
+                                                                adopt_confirm_open.set(false);
+                                                                stray_action_msg.set(None);
+                                                            },
+                                                            div { class: "flex items-center justify-between gap-2",
+                                                                span { class: "font-mono text-fg-strong font-medium truncate", "@{privacy.text(&uname)}" }
+                                                                span { class: "px-1.5 py-0.2 rounded bg-yellow/15 text-yellow text-[10px] font-medium shrink-0", "Unassigned" }
+                                                            }
+                                                            div { class: "text-[11px] text-muted truncate",
+                                                                "{u.unread_count} unread · {u.done_count} archived"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !sdata.folders_on_disk.is_empty() {
+                                            div { class: "text-[10.5px] font-semibold uppercase tracking-wide text-faint px-1 pt-1",
+                                                "Folders on disk ({sdata.folders_on_disk.len()})"
+                                            }
+                                            for f in sdata.folders_on_disk {
+                                                {
+                                                    let fname = f.name.clone();
+                                                    let is_sel_s = selected_stray().as_ref().is_some_and(|(k, n)| k == "folder_on_disk" && n == &fname);
+                                                    let fname_click = fname.clone();
+                                                    rsx! {
+                                                        button {
+                                                            key: "stray-f-{fname}",
+                                                            r#type: "button",
+                                                            class: if is_sel_s {
+                                                                "roster-stray-row w-full text-left px-2.5 py-2 rounded-[8px] border border-blue/50 bg-blue/15 flex flex-col gap-0.5 cursor-pointer"
+                                                            } else {
+                                                                "roster-stray-row w-full text-left px-2.5 py-2 rounded-[8px] border border-line bg-bg hover:border-line2 flex flex-col gap-0.5 cursor-pointer"
+                                                            },
+                                                            onclick: move |_| {
+                                                                selected_stray.set(Some(("folder_on_disk".into(), fname_click.clone())));
+                                                                adopt_confirm_open.set(false);
+                                                                stray_action_msg.set(None);
+                                                            },
+                                                            div { class: "flex items-center justify-between gap-2",
+                                                                span { class: "font-mono text-fg-strong font-medium truncate", "to-{privacy.text(&fname)}/" }
+                                                                span { class: "px-1.5 py-0.2 rounded bg-raised border border-line text-muted text-[10px] font-medium shrink-0", "Folder on disk" }
+                                                            }
+                                                            div { class: "text-[11px] text-muted truncate",
+                                                                "{f.unread_count} unread · {f.done_count} archived"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Right tight, zero-bloat detail pane
                 div { class: "roster-detail flex-1 min-w-0 overflow-y-auto px-4 @[820px]:px-6 py-4 @[820px]:py-5",
-                    if let Some(ag) = selected {
+                    if unified_on && roster_tab() == "mailboxes" {
+                        {
+                            let sdata = strays.read().clone();
+                            let sel = selected_stray();
+                            let sel_u = sel.as_ref().and_then(|(k, n)| {
+                                (k == "unassigned").then(|| sdata.unassigned.iter().find(|x| &x.name == n).cloned()).flatten()
+                            });
+                            let sel_f = sel.as_ref().and_then(|(k, n)| {
+                                (k == "folder_on_disk").then(|| sdata.folders_on_disk.iter().find(|x| &x.name == n).cloned()).flatten()
+                            });
+                            rsx! {
+                                div { class: "max-w-[760px] flex flex-col gap-4",
+                                    if let Some(msg) = stray_action_msg() {
+                                        div { class: "px-3 py-2 rounded-[8px] border border-yellow/40 bg-yellow/10 text-yellow text-[12px]",
+                                            "{api::mask_error(&privacy, &msg)}"
+                                        }
+                                    }
+                                    if let Some(u) = sel_u {
+                                        {
+                                            let uname = u.name.clone();
+                                            let uname_arch = uname.clone();
+                                            let samples = u.sample_files.clone();
+                                            rsx! {
+                                                div { class: "flex items-center justify-between gap-3",
+                                                    div { class: "flex items-center gap-2",
+                                                        h1 { class: "text-[17px] font-semibold text-fg-strong font-mono", "@{privacy.text(&uname)}" }
+                                                        span { class: "px-2 py-0.5 rounded-full bg-yellow/15 text-yellow text-[11px] font-medium", "Unassigned" }
+                                                    }
+                                                    div { class: "flex items-center gap-2",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "stray-adopt-btn h-7 px-2.5 rounded-[7px] bg-blue text-accent-ink font-semibold text-[11.5px] cursor-pointer hover:brightness-110",
+                                                            onclick: move |_| adopt_confirm_open.set(true),
+                                                            "Adopt into Agent…"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "stray-archive-btn h-7 px-2.5 rounded-[7px] border border-line2 bg-panel text-fg text-[11.5px] cursor-pointer hover:border-yellow/60",
+                                                            disabled: stray_busy(),
+                                                            onclick: move |_| {
+                                                                let nm = uname_arch.clone();
+                                                                stray_busy.set(true);
+                                                                stray_action_msg.set(None);
+                                                                spawn(async move {
+                                                                    let res = api::post_feature(
+                                                                        wire::devflags::ROLL_AGENT_PREVIEW,
+                                                                        "mailboxes_archive_cleanup",
+                                                                        &json!({ "name": nm, "window": crate::link::window_id() }),
+                                                                    )
+                                                                    .await;
+                                                                    stray_busy.set(false);
+                                                                    match res {
+                                                                        Ok(v) => {
+                                                                            let cnt = v["archived_count"].as_u64().unwrap_or(0);
+                                                                            stray_action_msg.set(Some(format!("Archived {cnt} mail file(s) to done/ and cleaned up empty folder.")));
+                                                                            selected_stray.set(None);
+                                                                            roll_ui.bump_refresh();
+                                                                        }
+                                                                        Err(e) => stray_action_msg.set(Some(e.message)),
+                                                                    }
+                                                                });
+                                                            },
+                                                            "Archive & clean up"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "text-[12px] text-muted",
+                                                    "Last bound chat: {privacy.text(&u.chat_title)} · {u.unread_count} unread · {u.done_count} archived"
+                                                }
+                                                if adopt_confirm_open() {
+                                                    div { class: "p-3 rounded-[8px] border border-yellow/40 bg-yellow/10 flex flex-col gap-2 text-[12px]",
+                                                        div { class: "font-semibold text-yellow",
+                                                            "Confirm adoption: {u.unread_count} unread file(s) will become deliverable"
+                                                        }
+                                                        for sf in samples.iter() {
+                                                            div { class: "font-mono text-[11px] text-fg",
+                                                                "{sf.filename} — from: {sf.from_header}"
+                                                            }
+                                                        }
+                                                        div { class: "flex items-center gap-2 pt-1",
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "h-7 px-3 rounded-[7px] bg-blue text-accent-ink font-semibold text-[11.5px] cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    adopt_confirm_open.set(false);
+                                                                    roll_ui.open_roster_modal(RosterModalKind::MigrateLegacy);
+                                                                },
+                                                                "Choose Agent & Adopt…"
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "h-7 px-2.5 rounded-[7px] border border-line2 bg-panel text-muted text-[11.5px] cursor-pointer",
+                                                                onclick: move |_| adopt_confirm_open.set(false),
+                                                                "Cancel"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(f) = sel_f {
+                                        {
+                                            let fname = f.name.clone();
+                                            let fname_arch = fname.clone();
+                                            let samples = f.sample_files.clone();
+                                            rsx! {
+                                                div { class: "flex items-center justify-between gap-3",
+                                                    div { class: "flex items-center gap-2",
+                                                        h1 { class: "text-[17px] font-semibold text-fg-strong font-mono", "to-{privacy.text(&fname)}/" }
+                                                        span { class: "px-2 py-0.5 rounded-full bg-raised border border-line text-muted text-[11px] font-medium", "Folder on disk" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "stray-archive-btn h-7 px-2.5 rounded-[7px] border border-line2 bg-panel text-fg text-[11.5px] cursor-pointer hover:border-yellow/60",
+                                                        disabled: stray_busy(),
+                                                        onclick: move |_| {
+                                                            let nm = fname_arch.clone();
+                                                            stray_busy.set(true);
+                                                            stray_action_msg.set(None);
+                                                            spawn(async move {
+                                                                let res = api::post_feature(
+                                                                    wire::devflags::ROLL_AGENT_PREVIEW,
+                                                                    "mailboxes_archive_cleanup",
+                                                                    &json!({ "name": nm, "window": crate::link::window_id() }),
+                                                                )
+                                                                .await;
+                                                                stray_busy.set(false);
+                                                                match res {
+                                                                    Ok(v) => {
+                                                                        let cnt = v["archived_count"].as_u64().unwrap_or(0);
+                                                                        stray_action_msg.set(Some(format!("Archived {cnt} mail file(s) to done/ and removed empty folder.")));
+                                                                        selected_stray.set(None);
+                                                                        roll_ui.bump_refresh();
+                                                                    }
+                                                                    Err(e) => stray_action_msg.set(Some(e.message)),
+                                                                }
+                                                            });
+                                                        },
+                                                        "Archive & clean up"
+                                                    }
+                                                }
+                                                div { class: "text-[12px] text-muted",
+                                                    "Unregistered mailbox folder on disk: {f.unread_count} unread · {f.done_count} archived (zero mail files are ever deleted; Archive & clean up moves .md files into done/)."
+                                                }
+                                                if !samples.is_empty() {
+                                                    div { class: "p-3 rounded-[8px] border border-line bg-panel/60 flex flex-col gap-1",
+                                                        div { class: "text-[11px] font-semibold uppercase tracking-wide text-faint", "Sample unread files" }
+                                                        for sf in samples.iter() {
+                                                            div { class: "font-mono text-[11px] text-fg",
+                                                                "{sf.filename} — from: {sf.from_header}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "h-full grid place-items-center text-[13px] text-muted py-12",
+                                            "Select a stray mailbox or folder on disk on the left to inspect, adopt, or archive it."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ag) = selected {
                         {
                             let is_retired = ag.status == "retired";
                             let folder_short = ag
@@ -614,6 +1194,32 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                                         }
                                     }
 
+                                    if unified_on && ag.instructions_stale && !is_retired {
+                                        {
+                                            let aid_stale_roll = ag.agent_id.clone();
+                                            let fields_label = if ag.stale_fields.is_empty() {
+                                                "Role, Mission, or Standing Rules".to_owned()
+                                            } else {
+                                                ag.stale_fields.join(", ")
+                                            };
+                                            rsx! {
+                                                div { class: "roster-stale-rules-banner px-3.5 py-2.5 rounded-[9px] border border-yellow/45 bg-yellow/10 flex flex-wrap items-center justify-between gap-2 text-[12px]",
+                                                    div { class: "flex items-center gap-2 min-w-0",
+                                                        span { class: "size-2 rounded-full bg-yellow shrink-0" }
+                                                        span { class: "text-fg-strong font-medium", "Rules edited ({fields_label})" }
+                                                        span { class: "text-muted", "— the running chat still has the previous instructions." }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "roster-roll-to-apply-btn h-7 px-3 rounded-[7px] bg-yellow text-accent-ink font-semibold text-[11.5px] cursor-pointer hover:brightness-110",
+                                                        onclick: move |_| roll_ui.open_roll_agent(aid_stale_roll.clone()),
+                                                        "Roll to apply"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // Tight 1-line metadata strip (zero decorative stat boxes)
                                     div { class: "roster-meta-strip flex flex-wrap items-center justify-between gap-2 py-2 border-y border-line/70 text-[12px] text-muted",
                                         div { class: "flex flex-wrap items-center gap-x-2 gap-y-1",
@@ -658,6 +1264,11 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                                             if live_sid.is_some() {
                                                 span { class: "text-faint", "·" }
                                                 span { "Live: " span { class: "text-fg font-medium", "Session {live_index}" } }
+                                            }
+                                            if !visible_alias_chips.is_empty() && unified_on {
+                                                div { class: "w-full text-[11px] text-faint mt-0.5",
+                                                    "Peers mailing @old-handle continue reaching this agent automatically until you unlink the alias."
+                                                }
                                             }
                                         }
                                         div { class: "flex items-center gap-3 text-[11.5px]",
@@ -776,12 +1387,255 @@ pub fn AgentsRosterView(#[props(default)] pane: String) -> Element {
                                             }
                                         }
                                     }
+
+                                    if unified_on && (ag.mailbox.is_some() || !ag.merged_history_handles.is_empty()) {
+                                        {
+                                            let aid_hist = ag.agent_id.clone();
+                                            let hist_matches = history_for_agent().as_deref() == Some(aid_hist.as_str());
+                                            let cur_hist = if hist_matches { history_data() } else { None };
+                                            rsx! {
+                                                div { class: "roster-mail-history flex flex-col gap-2 pt-2 border-t border-line/70",
+                                                    div { class: "flex items-center justify-between gap-2",
+                                                        span { class: "text-[11px] font-semibold uppercase tracking-wide text-faint",
+                                                            "Aggregated Mail History"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "roster-load-mail-history-btn text-[11.5px] text-blue hover:underline cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let next_open = !history_open() || !hist_matches;
+                                                                history_open.set(next_open);
+                                                                if next_open {
+                                                                    let aid = aid_hist.clone();
+                                                                    history_loading.set(true);
+                                                                    history_for_agent.set(Some(aid.clone()));
+                                                                    spawn(async move {
+                                                                        let res = api::post_feature(
+                                                                            wire::devflags::ROLL_AGENT_PREVIEW,
+                                                                            "mailbox_history",
+                                                                            &json!({ "agent_id": aid, "limit": 50, "offset": 0, "window": crate::link::window_id() }),
+                                                                        )
+                                                                        .await;
+                                                                        history_loading.set(false);
+                                                                        if let Ok(v) = res {
+                                                                            history_data.set(serde_json::from_value(v).ok());
+                                                                        }
+                                                                    });
+                                                                }
+                                                            },
+                                                            if history_open() && hist_matches { "Hide history" } else { "Load mail history" }
+                                                        }
+                                                    }
+                                                    if history_open() && hist_matches {
+                                                        if history_loading() {
+                                                            div { class: "text-[12px] text-muted", "Loading mail history…" }
+                                                        } else if let Some(h) = cur_hist {
+                                                            if h.privacy_omitted {
+                                                                div { class: "text-[12px] text-muted italic", "Mail history hidden while Privacy Mode is active." }
+                                                            } else if h.items.is_empty() {
+                                                                div { class: "text-[12px] text-muted", "No mail messages recorded across this agent's handles yet." }
+                                                            } else {
+                                                                div { class: "flex flex-col gap-1.5 max-h-[260px] overflow-y-auto pr-1",
+                                                                    for item in h.items.iter() {
+                                                                        div {
+                                                                            key: "{item.file}",
+                                                                            class: "px-2.5 py-1.5 rounded-[7px] border border-line bg-panel/60 flex flex-col gap-0.5 text-[11.5px]",
+                                                                            div { class: "flex items-center justify-between gap-2",
+                                                                                div { class: "flex items-center gap-1.5 min-w-0",
+                                                                                    span { class: "font-mono text-fg-strong truncate", "from: {item.from}" }
+                                                                                    if item.sender_unverified {
+                                                                                        span {
+                                                                                            class: "px-1.5 py-0.2 rounded bg-yellow/15 text-yellow text-[10px] shrink-0",
+                                                                                            title: "Sender header is plain text and does not match any known mailbox handle",
+                                                                                            "stated · unknown handle"
+                                                                                        }
+                                                                                    } else {
+                                                                                        span {
+                                                                                            class: "px-1.5 py-0.2 rounded bg-raised text-muted text-[10px] shrink-0",
+                                                                                            title: "Sender header is plain text matching a known roster handle",
+                                                                                            "stated · matches roster"
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                span { class: "text-[10.5px] text-faint font-mono shrink-0", "{item.delivered_via}" }
+                                                                            }
+                                                                            if !item.subject.is_empty() {
+                                                                                div { class: "text-fg truncate", "{item.subject}" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else {
                         div { class: "h-full grid place-items-center text-[13px] text-muted",
                             "Select an Agent on the left or click + New Agent to register one."
+                        }
+                    }
+                }
+            }
+            }
+
+            if teams_preview_on {
+                super::hierarchy_tree::PendingProposalsModal {
+                    snapshot: hierarchy_snap,
+                    open: proposals_open,
+                    on_reload: move |_| reload_hierarchy(),
+                    on_status: move |msg: String| {
+                        error_msg.set(None);
+                        proposal_status_msg.set(Some(msg));
+                    },
+                    on_error: move |msg: String| {
+                        proposal_status_msg.set(None);
+                        error_msg.set(Some(msg));
+                    },
+                }
+            }
+
+            if let Some((ctx_ag, cx, cy)) = row_ctx_menu() {
+                {
+                    let is_retired = ctx_ag.status == "retired";
+                    let live_sid = ctx_ag.active_session_id.clone();
+                    let ag_edit = ctx_ag.clone();
+                    let ag_mb = ctx_ag.clone();
+                    let ag_retire = ctx_ag.clone();
+                    let ag_delete = ctx_ag.clone();
+                    let aid_roll = ctx_ag.agent_id.clone();
+                    let aid_restore = ctx_ag.agent_id.clone();
+                    let on_intent = pctx.on_intent;
+                    rsx! {
+                        div {
+                            class: "fixed inset-0 z-40",
+                            onclick: move |e| {
+                                e.stop_propagation();
+                                row_ctx_menu.set(None);
+                            },
+                            oncontextmenu: move |e| {
+                                e.prevent_default();
+                                row_ctx_menu.set(None);
+                            },
+                        }
+                        crate::components::MenuBox {
+                            class: "roster-row-menu fixed z-50 min-w-[210px] rounded-[9px] border border-line2 bg-panel p-1 shadow-[0_12px_30px_rgba(0,0,0,.5)] outline-none".to_owned(),
+                            style: Some(format!("left: {cx}px; top: {cy}px;")),
+                            dialog: Some("roster-row-menu".to_owned()),
+                            focus: true,
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Escape {
+                                    e.stop_propagation();
+                                    row_ctx_menu.set(None);
+                                }
+                            },
+                            // 1. Open live chat
+                            if let Some(sid) = live_sid {
+                                button {
+                                    r#type: "button",
+                                    class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-fg text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                    onclick: move |_| {
+                                        row_ctx_menu.set(None);
+                                        on_intent.call(ChatIntent::Open {
+                                            session_id: agent_client_protocol_schema::v1::SessionId::new(sid.clone()),
+                                        });
+                                    },
+                                    span { class: "text-muted", crate::components::Glyph { name: "chat" } }
+                                    span { "Open live chat" }
+                                }
+                            } else {
+                                div {
+                                    class: "menu-item menu-off flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-ghost cursor-default text-[12.5px]",
+                                    "data-off": "yes",
+                                    span { class: "opacity-60", crate::components::Glyph { name: "chat" } }
+                                    span { "Open live chat" }
+                                    span { class: "text-faint text-[11px] pl-2", "No active chat" }
+                                }
+                            }
+                            // 2. Edit agent…
+                            button {
+                                r#type: "button",
+                                class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-fg text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                onclick: move |_| {
+                                    row_ctx_menu.set(None);
+                                    roll_ui.open_roster_modal(RosterModalKind::Edit(ag_edit.clone()));
+                                },
+                                span { class: "text-muted", crate::components::Glyph { name: "rename" } }
+                                span { "Edit agent…" }
+                            }
+                            // 3. Roll agent… / Restore agent
+                            if !is_retired {
+                                button {
+                                    r#type: "button",
+                                    class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-fg text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                    onclick: move |_| {
+                                        row_ctx_menu.set(None);
+                                        roll_ui.open_roll_agent(aid_roll.clone());
+                                    },
+                                    span { class: "text-muted", crate::components::Glyph { name: "reload" } }
+                                    span { "Roll agent…" }
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-fg text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                    onclick: move |_| {
+                                        let aid = aid_restore.clone();
+                                        row_ctx_menu.set(None);
+                                        spawn(async move {
+                                            if api::post_feature(wire::devflags::ROLL_AGENT_PREVIEW, "agents_restore", &json!({ "agent_id": aid })).await.is_ok() {
+                                                roll_ui.bump_refresh();
+                                            }
+                                        });
+                                    },
+                                    span { class: "text-muted", crate::components::Glyph { name: "restore" } }
+                                    span { "Restore agent" }
+                                }
+                            }
+                            // 4. Manage mailbox & aliases…
+                            button {
+                                r#type: "button",
+                                class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-fg text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                onclick: move |_| {
+                                    row_ctx_menu.set(None);
+                                    if ag_mb.mailbox.is_some() {
+                                        roll_ui.open_roster_modal(RosterModalKind::MergeMailboxes(ag_mb.clone()));
+                                    } else {
+                                        roll_ui.open_roster_modal(RosterModalKind::Edit(ag_mb.clone()));
+                                    }
+                                },
+                                span { class: "text-muted", crate::components::Glyph { name: "layers" } }
+                                span { "Manage mailbox & aliases…" }
+                            }
+                            // 5. Retire agent / Delete agent…
+                            if !is_retired {
+                                button {
+                                    r#type: "button",
+                                    class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-red text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                    onclick: move |_| {
+                                        row_ctx_menu.set(None);
+                                        roll_ui.open_roster_modal(RosterModalKind::Retire(ag_retire.clone()));
+                                    },
+                                    span { crate::components::Glyph { name: "box" } }
+                                    span { "Retire agent" }
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "menu-item w-full flex items-center gap-2 h-8 px-2.5 rounded-[7px] text-red text-[12.5px] hover:bg-raised cursor-pointer text-left",
+                                    onclick: move |_| {
+                                        row_ctx_menu.set(None);
+                                        roll_ui.open_roster_modal(RosterModalKind::Delete(ag_delete.clone()));
+                                    },
+                                    span { crate::components::Glyph { name: "close" } }
+                                    span { "Delete agent…" }
+                                }
+                            }
                         }
                     }
                 }
@@ -927,6 +1781,68 @@ pub fn RosterModalHost() -> Element {
                 on_close: move |_| roll_ui.roster_modal.set(None),
             }
         },
+        RosterModalKind::RegisterChat => {
+            let eligible: Vec<SessionSummaryDto> = all_sessions
+                .into_iter()
+                .filter(|s| {
+                    !s.archived
+                        && !s.elsewhere
+                        && !roll_ui.is_session_attached(&s.session_id)
+                })
+                .collect();
+            rsx! {
+                div {
+                    class: "fixed inset-0 z-50 bg-bg/70 grid place-items-center p-4",
+                    onclick: move |_| roll_ui.roster_modal.set(None),
+                    div {
+                        class: "roster-register-chat-modal w-[520px] max-w-full rounded-[12px] border border-line2 bg-panel shadow-2xl p-4 flex flex-col gap-3 text-[12.5px]",
+                        "data-dialog": "register-chat",
+                        onclick: move |e| e.stop_propagation(),
+                        div { class: "flex items-center justify-between",
+                            span { class: "text-[14px] font-semibold text-fg-strong", "Register Existing Chat as Agent" }
+                            button { r#type: "button", class: "text-muted hover:text-fg cursor-pointer px-1", onclick: move |_| roll_ui.roster_modal.set(None), "×" }
+                        }
+                        div { class: "text-[12px] text-muted",
+                            "Pick any live or shut-down Pioneer chat below. Registration keeps the chat as-is with no Roll forced."
+                        }
+                        if eligible.is_empty() {
+                            div { class: "px-3 py-5 text-center text-muted border border-line rounded-[8px] bg-bg/60",
+                                "No unregistered live or shut-down Pioneer chats found."
+                            }
+                        } else {
+                            div { class: "max-h-[320px] overflow-y-auto flex flex-col gap-1.5",
+                                for s in eligible {
+                                    {
+                                        let sid = s.session_id.clone();
+                                        let is_closed = s.state == Some(wire::SessionState::Closed);
+                                        let title = privacy.text(&s.title);
+                                        let folder = privacy.folder_name(&s.folder, &s.folder_name);
+                                        rsx! {
+                                            button {
+                                                key: "reg-{sid}",
+                                                r#type: "button",
+                                                class: "roster-register-chat-row w-full text-left px-3 py-2 rounded-[8px] border border-line bg-bg hover:border-blue/60 flex items-center justify-between gap-2 cursor-pointer",
+                                                onclick: move |_| roll_ui.open_convert_session(sid.clone(), false),
+                                                div { class: "flex items-center gap-2 min-w-0",
+                                                    span { class: if is_closed { "size-2 rounded-full bg-muted shrink-0" } else { "size-2 rounded-full bg-green shrink-0" } }
+                                                    div { class: "min-w-0",
+                                                        div { class: "text-fg-strong font-medium truncate", "{title}" }
+                                                        div { class: "text-[11px] text-muted truncate", "{folder} · {s.agent}" }
+                                                    }
+                                                }
+                                                span { class: "text-[10.5px] px-1.5 py-0.5 rounded bg-raised text-muted shrink-0",
+                                                    if is_closed { "Shut down" } else { "Live" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

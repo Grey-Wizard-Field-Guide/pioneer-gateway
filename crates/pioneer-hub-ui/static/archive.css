@@ -1,0 +1,9 @@
+.doc-lifecycle { display:flex; align-items:center; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere }
+.doc-lifecycle button { min-height:36px }
+.doc-lifecycle button:focus-visible { outline:2px solid var(--cyan); outline-offset:2px }
+.archive-label { background:#342f2b; color:#f3c581; padding:8px; border-radius:6px }
+.archive-confirm { width:100%; padding:14px; background:#22293d; color:var(--text-bright); border:1px solid #506489; border-radius:8px }
+.archive-confirm p { margin:8px 0; line-height:1.5 }
+.archive-confirm button+button { margin-left:8px; color:#16161e; background:#81e4cb }
+.docs-rail .toggle-label { white-space:normal; line-height:1.4 }
+.docs-rail .doc-ver-mini { flex-shrink:0 }

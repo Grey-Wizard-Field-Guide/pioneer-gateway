@@ -4,6 +4,9 @@
 pub mod api;
 pub mod convert_modal;
 pub mod harness_modal;
+pub mod hierarchy_api;
+pub mod hierarchy_list;
+pub mod hierarchy_tree;
 pub mod roll_dialog;
 pub mod roster;
 
@@ -55,18 +58,29 @@ pub struct ConvertTarget {
     pub open_roll_after: bool,
 }
 
+/// Global revision counter bumped when the Gateway broadcasts `host/roster_changed`,
+/// causing any open Agent Roster / Hierarchy / Proposals view to refresh live with zero reload.
+pub(crate) static LIVE_ROSTER_TICK: GlobalSignal<u64> = Signal::global(|| 0u64);
+
+pub fn notify_roster_changed() {
+    let next = LIVE_ROSTER_TICK.peek().wrapping_add(1);
+    *LIVE_ROSTER_TICK.write() = next;
+}
+
 /// Shared UI context bridging the Agent Roster workspace pane, chat `⋯` menu, Convert modal,
 /// Roll dialog, and root-hoisted Agent Roster modals.
 #[derive(Clone, Copy)]
 pub struct RollUiCtx {
     pub roll_target: Signal<Option<RollTarget>>,
     pub convert_target: Signal<Option<ConvertTarget>>,
+    pub primary_confirm_session: Signal<Option<String>>,
     pub roster_modal: Signal<Option<RosterModalKind>>,
     pub roster_selected_id: Signal<Option<String>>,
     pub roster_sessions: Signal<Vec<api::SessionSummaryDto>>,
     pub roster_providers: Signal<Vec<api::ProviderDto>>,
     pub roster_legacy: Signal<Vec<api::LegacyMailboxDto>>,
     pub attached_sessions: Signal<HashSet<String>>,
+    pub stale_sessions: Signal<HashSet<String>>,
     pub refresh_tick: Signal<u64>,
 }
 
@@ -89,11 +103,23 @@ impl RollUiCtx {
     pub fn open_roster_modal(&mut self, kind: RosterModalKind) {
         self.roll_target.set(None);
         self.convert_target.set(None);
+        self.primary_confirm_session.set(None);
         self.roster_modal.set(Some(kind));
+    }
+
+    pub fn open_set_primary_session(&mut self, session_id: String) {
+        self.roll_target.set(None);
+        self.convert_target.set(None);
+        self.roster_modal.set(None);
+        self.primary_confirm_session.set(Some(session_id));
     }
 
     pub fn is_session_attached(&self, session_id: &str) -> bool {
         self.attached_sessions.read().contains(session_id)
+    }
+
+    pub fn is_session_stale(&self, session_id: &str) -> bool {
+        self.stale_sessions.read().contains(session_id)
     }
 
     pub fn open_roll_session(&mut self, session_id: String) {
@@ -114,40 +140,165 @@ impl RollUiCtx {
 pub fn use_provide_roll_ui() -> RollUiCtx {
     let roll_target = use_signal(|| None);
     let convert_target = use_signal(|| None);
+    let primary_confirm_session = use_signal(|| None);
     let roster_modal = use_signal(|| None);
     let roster_selected_id = use_signal(|| None);
     let roster_sessions = use_signal(Vec::<api::SessionSummaryDto>::new);
     let roster_providers = use_signal(Vec::<api::ProviderDto>::new);
     let roster_legacy = use_signal(Vec::<api::LegacyMailboxDto>::new);
     let attached_sessions = use_signal(HashSet::<String>::new);
+    let stale_sessions = use_signal(HashSet::<String>::new);
     let refresh_tick = use_signal(|| 0u64);
     let ctx = RollUiCtx {
         roll_target,
         convert_target,
+        primary_confirm_session,
         roster_modal,
         roster_selected_id,
         roster_sessions,
         roster_providers,
         roster_legacy,
         attached_sessions,
+        stale_sessions,
         refresh_tick,
     };
     use_context_provider(|| ctx);
     ctx
 }
 
-/// Inject `Convert to Agent...` (for eligible unregistered sessions) and `Roll…` into a chat's
-/// `⋯` / context menu strictly while `roll-agent-preview` is enabled. Keeps core `chat_actions.rs`
-/// within the tiny core-diff budget.
+fn find_chat_session_id(items: &[crate::components::MenuItem]) -> Option<agent_client_protocol_schema::v1::SessionId> {
+    use crate::components::MenuAction;
+    use crate::model::ChatIntent;
+    for m in items {
+        match &m.intent {
+            MenuAction::Intent(ChatIntent::ArchiveChat { session_id, .. })
+            | MenuAction::Intent(ChatIntent::RestoreChat { session_id, .. })
+            | MenuAction::Intent(ChatIntent::ShutdownChat { session_id, .. })
+            | MenuAction::Intent(ChatIntent::StartChat { session_id, .. })
+            | MenuAction::Intent(ChatIntent::PickIcon { session_id, .. }) => return Some(session_id.clone()),
+            MenuAction::Submenu(children) => {
+                if let Some(sid) = find_chat_session_id(children) {
+                    return Some(sid);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Build the `Register as Agent…` menu entry with fail-closed session eligibility:
+/// when `session_info` is `None`, render dimmed/disabled rather than enabling registration with
+/// missing session context.
+fn register_agent_menu_item(
+    sid: agent_client_protocol_schema::v1::SessionId,
+    session_info: Option<(bool, bool)>,
+) -> crate::components::MenuItem {
+    use crate::components::{MenuAction, MenuItem};
+    match session_info {
+        None => MenuItem {
+            label: "Register as Agent…",
+            key: "",
+            icon: "plus",
+            intent: MenuAction::Off("Session context unavailable".into()),
+        },
+        Some((true, _)) => MenuItem {
+            label: "Register as Agent…",
+            key: "",
+            icon: "plus",
+            intent: MenuAction::Off("Archived chats cannot be registered".into()),
+        },
+        Some((_, true)) => MenuItem {
+            label: "Register as Agent…",
+            key: "",
+            icon: "plus",
+            intent: MenuAction::Off("External chats cannot be registered".into()),
+        },
+        Some((false, false)) => MenuItem {
+            label: "Register as Agent…",
+            key: "",
+            icon: "plus",
+            intent: MenuAction::ConvertToAgent(sid),
+        },
+    }
+}
+
+/// Inject `Convert to Agent...` / `Register as Agent…` and `Roll…` into a chat's
+/// `⋯` / context menu strictly while `roll-agent-preview` is enabled.
 pub fn inject_chat_menu_items(items: &mut Vec<crate::components::MenuItem>) {
     use crate::components::{MenuAction, MenuItem};
-    use crate::model::ChatIntent;
+    use crate::model::{ChatIntent, PageAction};
 
-    let roll_on = try_consume_context::<crate::components::open_box::OpenCtx>()
-        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::ROLL_AGENT_PREVIEW));
+    let (roll_on, unified_on, rethink_on) = try_consume_context::<crate::components::open_box::OpenCtx>()
+        .map(|o| {
+            let flags = &o.registry.read().dev_flags;
+            (
+                flags.on(wire::devflags::ROLL_AGENT_PREVIEW),
+                flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY),
+                flags.on(wire::devflags::CONTEXT_MENU_RETHINK),
+            )
+        })
+        .unwrap_or((false, false, false));
     if !roll_on {
         return;
     }
+
+    if rethink_on {
+        let Some(sid) = find_chat_session_id(items) else {
+            return;
+        };
+        let sid_str = sid.0.as_ref();
+        let session_info = try_consume_context::<crate::components::PaneCtx>().and_then(|pctx| {
+            pctx.sessions
+                .read()
+                .sessions
+                .iter()
+                .find(|s| s.session_id.0.as_ref() == sid_str)
+                .map(|s| (s.archived_at.is_some(), s.elsewhere.is_some()))
+        });
+        let already_attached =
+            try_consume_context::<RollUiCtx>().is_some_and(|r| r.is_session_attached(sid_str));
+        let is_stale = unified_on
+            && try_consume_context::<RollUiCtx>().is_some_and(|r| r.is_session_stale(sid_str));
+
+        // Insert right after the "Agent & Chat" heading (pane menu), or right after "Open beside"
+        // (sidebar chat row), or at index 0 for archived sidebar chats.
+        let insert_at = if let Some(hpos) = items
+            .iter()
+            .position(|m| m.intent == MenuAction::Heading && (m.label == "Agent & Chat" || m.label == "Chat"))
+        {
+            hpos + 1
+        } else if items.first().is_some_and(|m| m.label == "Open beside") {
+            1
+        } else {
+            0
+        };
+
+        if already_attached {
+            items.insert(
+                insert_at,
+                MenuItem {
+                    label: "Open in Agent Roster",
+                    key: "",
+                    icon: "users",
+                    intent: MenuAction::Intent(ChatIntent::Act(PageAction::OpenAgentRoster)),
+                },
+            );
+            items.insert(
+                insert_at,
+                MenuItem {
+                    label: if is_stale { "Roll agent (Rules edited)…" } else { "Roll agent…" },
+                    key: "",
+                    icon: "reload",
+                    intent: MenuAction::Roll(sid),
+                },
+            );
+        } else {
+            items.insert(insert_at, register_agent_menu_item(sid, session_info));
+        }
+        return;
+    }
+
     let Some(pos) = items
         .iter()
         .position(|m| matches!(m.intent, MenuAction::Intent(ChatIntent::ArchiveChat { .. })))
@@ -160,22 +311,80 @@ pub fn inject_chat_menu_items(items: &mut Vec<crate::components::MenuItem>) {
     let sid = session_id.clone();
     let sid_str = sid.0.as_ref();
 
-    // Check eligibility: top-level live session, not archived, not shut down, not external/read-only,
-    // and not attached to ANY Active or Retired Registered Agent.
-    let session_eligible = try_consume_context::<crate::components::PaneCtx>().is_some_and(|pctx| {
-        pctx.sessions.read().sessions.iter().any(|s| {
-            s.session_id.0.as_ref() == sid_str
-                && s.archived_at.is_none()
-                && s.state != wire::SessionState::Closed
-                && s.elsewhere.is_none()
-        })
+    let sess_meta = try_consume_context::<crate::components::PaneCtx>().and_then(|pctx| {
+        pctx.sessions
+            .read()
+            .sessions
+            .iter()
+            .find(|s| s.session_id.0.as_ref() == sid_str)
+            .map(|s| (s.archived_at.is_some(), s.state == wire::SessionState::Closed, s.elsewhere.is_some()))
     });
     let already_attached =
         try_consume_context::<RollUiCtx>().is_some_and(|r| r.is_session_attached(sid_str));
+    let is_stale =
+        unified_on && try_consume_context::<RollUiCtx>().is_some_and(|r| r.is_session_stale(sid_str));
 
-    // Show `Roll…` for eligible unregistered chats (which opens Convert -> Roll) and for chats
-    // already attached to a Registered Agent; hide both `Convert to Agent...` and `Roll…` on
-    // shut-down, archived, or external unregistered chats so users never hit an ineligible refusal.
+    if unified_on {
+        if already_attached {
+            items.insert(
+                pos,
+                MenuItem {
+                    label: if is_stale { "Roll agent (Rules edited)…" } else { "Roll agents" },
+                    key: "",
+                    icon: "reload",
+                    intent: MenuAction::Roll(sid.clone()),
+                },
+            );
+        } else if let Some((archived, closed, external)) = sess_meta {
+            if !archived && !external {
+                if !closed {
+                    items.insert(
+                        pos,
+                        MenuItem {
+                            label: "Roll agents",
+                            key: "",
+                            icon: "reload",
+                            intent: MenuAction::Roll(sid.clone()),
+                        },
+                    );
+                }
+                items.insert(
+                    pos,
+                    MenuItem {
+                        label: "Register as Agent...",
+                        key: "",
+                        icon: "plus",
+                        intent: MenuAction::ConvertToAgent(sid),
+                    },
+                );
+            } else if archived {
+                items.insert(
+                    pos,
+                    MenuItem {
+                        label: "Register as Agent...",
+                        key: "",
+                        icon: "plus",
+                        intent: MenuAction::Off("Restore this chat first to register as an Agent".into()),
+                    },
+                );
+            } else if external {
+                items.insert(
+                    pos,
+                    MenuItem {
+                        label: "Register as Agent...",
+                        key: "",
+                        icon: "plus",
+                        intent: MenuAction::Off("Read-only external chat; use Roll from Harness".into()),
+                    },
+                );
+            }
+        }
+        return;
+    }
+
+    // Legacy `0.1.1` / `0.1.2` behavior when `unified-agent-identity` is OFF.
+    let session_eligible = sess_meta.is_some_and(|(archived, closed, external)| !archived && !closed && !external);
+
     if session_eligible || already_attached {
         items.insert(
             pos,
@@ -184,6 +393,19 @@ pub fn inject_chat_menu_items(items: &mut Vec<crate::components::MenuItem>) {
                 key: "",
                 icon: "reload",
                 intent: MenuAction::Roll(sid.clone()),
+            },
+        );
+    }
+    let teams_on = try_consume_context::<crate::components::open_box::OpenCtx>()
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::AGENT_TEAMS_PREVIEW));
+    if teams_on && already_attached {
+        items.insert(
+            pos,
+            MenuItem {
+                label: "Set as Primary Agent (Digital Twin)",
+                key: "",
+                icon: "star",
+                intent: MenuAction::SetPrimaryAgent(sid.clone()),
             },
         );
     }
@@ -497,5 +719,33 @@ pub fn PrototypeInlineSettings(flag: String) -> Element {
                 div { class: "text-[11px] text-faint", "Saving…" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::MenuAction;
+    use agent_client_protocol_schema::v1::SessionId;
+
+    #[test]
+    fn register_as_agent_fails_closed_when_session_info_is_missing() {
+        let sid = SessionId::new("pio_missing");
+        let missing = register_agent_menu_item(sid.clone(), None);
+        assert_eq!(missing.label, "Register as Agent…");
+        assert!(
+            matches!(missing.intent, MenuAction::Off(_)),
+            "missing session_info must fail closed (dimmed/disabled), got {:?}",
+            missing.intent
+        );
+
+        let archived = register_agent_menu_item(sid.clone(), Some((true, false)));
+        assert_eq!(archived.intent, MenuAction::Off("Archived chats cannot be registered".into()));
+
+        let external = register_agent_menu_item(sid.clone(), Some((false, true)));
+        assert_eq!(external.intent, MenuAction::Off("External chats cannot be registered".into()));
+
+        let eligible = register_agent_menu_item(sid.clone(), Some((false, false)));
+        assert_eq!(eligible.intent, MenuAction::ConvertToAgent(sid));
     }
 }

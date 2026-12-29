@@ -42,7 +42,7 @@ From then on, these commands are available:
 
 ```
  Pioneer
- 0.1.2 · nothing on this machine yet
+ 0.1.3 · nothing on this machine yet
 
  ▸ Install   Editor, Memory store, Memory builder, or all
    Settings  ports, model services, keys, colours
@@ -130,9 +130,9 @@ To install only the Gateway, without the menu, download its archive for your mac
 file from the release's files. You also need `zstd`. In the folder you saved them to:
 
 ```sh
-sha256sum -c gateway-0.1.2-x86_64.tar.zst.sha256
+sha256sum -c gateway-0.1.3-x86_64.tar.zst.sha256
 mkdir -p ~/.pioneer/bin ~/.config/systemd/user
-tar -I zstd -xf gateway-0.1.2-x86_64.tar.zst -C ~/.pioneer/bin
+tar -I zstd -xf gateway-0.1.3-x86_64.tar.zst -C ~/.pioneer/bin
 cp ~/.pioneer/bin/gateway/systemd/pioneer-gateway.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now pioneer-gateway
@@ -206,7 +206,7 @@ ssh -L 8799:127.0.0.1:8700 <your-server>
 Then open `http://localhost:8700/` (or `http://localhost:8799/`) in your browser. Pioneer checks `Host`, exact
 same-origin `Origin`, `Sec-Fetch-Site`, and strict CSP headers so external websites cannot connect to your Gateway.
 
-> **Security note for Pioneer 0.1.2:** Pioneer has no login (share only over a private network you trust, like
+> **Security note for Pioneer 0.1.3:** Pioneer has no login (share only over a private network you trust, like
 > Tailscale); OS file protection guards against stray file writes outside your project, not hostile local processes.
 
 The **System Health dot** in the top bar is **green** when the Editor is connected to the Gateway and Memory is healthy

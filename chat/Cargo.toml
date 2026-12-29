@@ -17,6 +17,7 @@ wire = { path = "../wire" }
 feature-slots = { path = "../feature-slots" }
 feat-zoom = { path = "../feat-zoom" }
 feat-roundtable = { path = "../feat-roundtable" }
+feat-hub = { path = "../feat-hub" }
 dioxus-flow = "=0.1.3"
 agent-client-protocol-schema = { workspace = true }
 serde = { workspace = true }

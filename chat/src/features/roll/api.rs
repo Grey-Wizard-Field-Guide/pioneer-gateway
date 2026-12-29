@@ -248,6 +248,8 @@ pub struct AgentRecordDto {
     pub agent_id: String,
     pub name: String,
     #[serde(default)]
+    pub icon: Option<wire::icon::Icon>,
+    #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
     pub core_mission: String,
@@ -261,6 +263,8 @@ pub struct AgentRecordDto {
     pub folder: Option<String>,
     #[serde(default)]
     pub mailbox: Option<String>,
+    #[serde(default)]
+    pub merged_history_handles: Vec<String>,
     #[serde(default)]
     pub default_provider: Option<String>,
     #[serde(default)]
@@ -277,6 +281,10 @@ pub struct AgentRecordDto {
     pub updated_at: String,
     #[serde(default)]
     pub changed: Option<ChangedDto>,
+    #[serde(default)]
+    pub instructions_stale: bool,
+    #[serde(default)]
+    pub stale_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -291,9 +299,95 @@ pub struct SessionSummaryDto {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub state: Option<wire::SessionState>,
+    #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub elsewhere: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StraySampleFileDto {
+    pub filename: String,
+    #[serde(default)]
+    pub from_header: String,
+    #[serde(default)]
+    pub modified_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UnassignedMailboxStrayDto {
+    pub name: String,
+    #[serde(default)]
+    pub chat: String,
+    #[serde(default)]
+    pub chat_title: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub done_count: usize,
+    #[serde(default)]
+    pub sample_files: Vec<StraySampleFileDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FolderOnDiskStrayDto {
+    pub name: String,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub done_count: usize,
+    #[serde(default)]
+    pub latest_at: Option<String>,
+    #[serde(default)]
+    pub sample_files: Vec<StraySampleFileDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MailboxesStraysDto {
+    #[serde(default)]
+    pub unassigned: Vec<UnassignedMailboxStrayDto>,
+    #[serde(default)]
+    pub folders_on_disk: Vec<FolderOnDiskStrayDto>,
+    #[serde(default)]
+    pub total_strays: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MailboxHistoryItemDto {
+    pub file: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub sender_matched_agent_id: Option<String>,
+    #[serde(default)]
+    pub sender_unverified: bool,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub delivered_via: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MailboxHistoryDto {
+    #[serde(default)]
+    pub handles: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<MailboxHistoryItemDto>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub privacy_omitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -83,7 +83,7 @@ Pick another branch to switch the folder to it.
 A worktree is a second copy of a repository's files, on its own branch, in its own folder. Edits made there don't
 change the files in your main folder, and the copies share one Git repository. A worktree isolates Git files and
 branches, and turning on **OS file protection** in **Settings › Permissions** (optional and off by default in Pioneer
-0.1.2; see [What agents do](05-what-agents-do.md#os-file-protection) and [Settings](11-settings.md#permissions)) adds
+0.1.3; see [What agents do](05-what-agents-do.md#os-file-protection) and [Settings](11-settings.md#permissions)) adds
 a Linux kernel file boundary around that worktree and any folder exceptions you grant. All four built-in agents work in
 worktrees. When the work is done, you merge its branch back and remove the copy.
 

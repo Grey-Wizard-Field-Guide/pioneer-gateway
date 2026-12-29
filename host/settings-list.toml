@@ -407,6 +407,31 @@ about = "Debug info level for agent Rust dev/test builds (lean line-tables-only 
 [[setting]]
 key = "governance.use_mold"
 type = "bool"
-default = false
+default = true
 readers = "the Gateway Service, the Editor"
 about = "Use the mold linker for agent Rust builds when mold is installed on PATH"
+
+[[setting]]
+key = "governance.rust_project_sccache_enabled"
+type = "bool"
+default = true
+readers = "the Gateway Service, the Editor"
+about = "Share compiled Rust crates across sibling worktrees of a project via a kernel-confined per-project sccache daemon (active when rust-project-sccache prototype, sccache, and OS confinement are available)"
+
+[[setting]]
+key = "governance.sccache_project_cap_gb"
+type = "integer"
+min = 2
+max = 16
+default = 4
+readers = "the Gateway Service, the Editor"
+about = "Per-project shared sccache disk cap in GB (2 to 16)"
+
+[[setting]]
+key = "governance.sccache_global_cap_gb"
+type = "integer"
+min = 8
+max = 32
+default = 16
+readers = "the Gateway Service, the Editor"
+about = "Total shared sccache disk cap across all projects in GB (8 to 32)"

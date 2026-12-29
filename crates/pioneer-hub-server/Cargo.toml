@@ -1,0 +1,57 @@
+[package]
+name = "pioneer-hub-server"
+description = "HTTP/JSON API server, Liminal event log, disposable SQLite projection, and live machine probes for Pioneer Hub."
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "pioneer-hub-server"
+path = "src/main.rs"
+
+[dependencies]
+libsqlite3-sys = { version = "0.41", features = ["bundled"] }
+subtle = { version = "2.6", optional = true }
+base64 = { version = "0.22", optional = true }
+quick-xml = { version = "0.39", optional = true }
+png = { version = "0.18", optional = true }
+tempfile = "3"
+pioneer-hub-contract = { path = "../pioneer-hub-contract" }
+axum = "0.8"
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.152"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[features]
+epic-filter = []
+hub_copyable_ids = []
+
+start_here = []
+project_setup = []
+skeptic_gate = []
+diagrams = ["dep:base64", "dep:quick-xml", "dep:png"]
+component_setup = []
+release_setup = []
+deep_links = []
+task_edit = ["pioneer-hub-contract/task_edit"]
+doc_archive = ["start_here"]
+priority_ranking = ["dep:subtle"]
+hub_workflow_clarity = ["priority_ranking", "skeptic_gate", "doc_archive", "tokio/time"]
+
+release_completion = ["release_setup", "priority_ranking"]

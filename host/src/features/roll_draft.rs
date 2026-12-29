@@ -170,6 +170,8 @@ struct ConvertFromSessionParams {
     #[serde(default)]
     new_mailbox: Option<String>,
     #[serde(default)]
+    confirm_retired_reuse: bool,
+    #[serde(default)]
     ai_drafted_fields: Option<AiDraftedFields>,
 }
 
@@ -257,20 +259,24 @@ async fn validate_convertible_session(
             message: format!("session '{sid}' not found"),
         })?;
 
-    if entry.archived_at.is_some() {
-        return Err(FeatureError::InvalidInput {
-            message: "archived sessions cannot be converted into Registered Agents".into(),
-        });
-    }
-    if entry.state == SessionState::Closed {
-        return Err(FeatureError::InvalidInput {
-            message: "shut-down sessions cannot be converted into Registered Agents".into(),
-        });
-    }
-    if entry.elsewhere.is_some() {
-        return Err(FeatureError::InvalidInput {
-            message: "read-only or external sessions cannot be converted into Registered Agents".into(),
-        });
+    if super::unified_identity::is_enabled(state) {
+        super::unified_identity::validate_session_for_registration(&entry)?;
+    } else {
+        if entry.archived_at.is_some() {
+            return Err(FeatureError::InvalidInput {
+                message: "archived sessions cannot be converted into Registered Agents".into(),
+            });
+        }
+        if entry.state == SessionState::Closed {
+            return Err(FeatureError::InvalidInput {
+                message: "shut-down sessions cannot be converted into Registered Agents".into(),
+            });
+        }
+        if entry.elsewhere.is_some() {
+            return Err(FeatureError::InvalidInput {
+                message: "read-only or external sessions cannot be converted into Registered Agents".into(),
+            });
+        }
     }
 
     let store = load_roll_store(&state.state_dir)?;
@@ -800,6 +806,7 @@ async fn assemble_hybrid_turns(
         title: entry.shown_name(),
         attached_at: String::new(),
         rolled_from_session_id: None,
+        session_role: Some("operations".into()),
     };
 
     if let Some(mid) = resolve_memory_id_for_session(state, &sref).await {
@@ -1075,6 +1082,10 @@ pub async fn handle_agents_convert_from_session(
         .role
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let unified_on = super::unified_identity::is_enabled(state);
+    if unified_on {
+        feat_roll::validate_agent_display_name(&req.name)?;
+    }
     validate_agent_fields(
         &req.name,
         clean_role.as_deref(),
@@ -1094,15 +1105,29 @@ pub async fn handle_agents_convert_from_session(
         }
     }
 
-    // Verify live session eligibility (not subagent, not archived, not shut down, not external).
+    // Verify session eligibility (when unified-agent-identity is ON, allows shut-down chats and
+    // enforces archived/external/moved-or-symlinked-folder guards).
     let entry = validate_convertible_session(state, &req.session_id).await?;
     let sid = entry.session_id.0.to_string();
-    let sess_folder = canonical_folder_str(&entry.folder.path);
+    let sess_folder = if unified_on {
+        super::unified_identity::validate_session_for_registration(&entry)?
+    } else {
+        canonical_folder_str(&entry.folder.path)
+    };
     let sess_provider = entry.agent.0.clone();
     let sess_title = entry.shown_name();
     let now = crate::now_rfc3339();
     let empty_hash = sha256_hex(b"");
     let ai_drafted_hint = req.ai_drafted_fields.filter(|f| f.any());
+    let new_agent_id = mint_agent_id();
+    let durable_icon = if unified_on {
+        entry
+            .icon
+            .as_ref()
+            .and_then(|ic| super::unified_identity::copy_session_icon_to_agent(state, &new_agent_id, ic))
+    } else {
+        None
+    };
 
     // Global lock order: mail_lock -> HostState.mail -> FEATURE_STORE_LOCK.
     let (created, mailbox_adopted, mail_dirty) = {
@@ -1139,14 +1164,18 @@ pub async fn handle_agents_convert_from_session(
                     message: format!("mailbox '{new_mb}' is already in use"),
                 });
             }
+            if unified_on {
+                super::unified_identity::check_orphan_mailbox_files(&state.mail_cfg.folder, new_mb)?;
+            }
             (Some(new_mb.clone()), false)
         } else {
             (None, false)
         };
 
         let record = AgentRecord {
-            agent_id: mint_agent_id(),
+            agent_id: new_agent_id,
             name: req.name.trim().to_owned(),
+            icon: durable_icon,
             role: clean_role,
             core_mission: req.core_mission,
             additional_instructions: req.additional_instructions,
@@ -1158,9 +1187,12 @@ pub async fn handle_agents_convert_from_session(
             ai_drafted_fields: ai_drafted_hint,
             folder: Some(sess_folder.clone()),
             mailbox: final_mailbox.clone(),
+            merged_history_handles: Vec::new(),
             default_provider: Some(sess_provider.clone()),
             status: AgentStatus::Active,
             active_session_id: Some(sid.clone()),
+            team_mgmt_session_id: None,
+            reports_to: feat_roll::ReportsTo::Unplaced,
             sessions: vec![AgentSessionRef {
                 session_id: sid.clone(),
                 folder: sess_folder,
@@ -1169,8 +1201,15 @@ pub async fn handle_agents_convert_from_session(
                 title: sess_title,
                 attached_at: now.clone(),
                 rolled_from_session_id: None,
+                session_role: Some("operations".into()),
             }],
             imported_from: None,
+            is_supervisor: false,
+            is_independent_reviewer: false,
+            team_id: None,
+            owns_summary: String::new(),
+            consult_me_for: String::new(),
+            canvas_stage: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -1185,6 +1224,25 @@ pub async fn handle_agents_convert_from_session(
                     code: Some("SESSION_ALREADY_ATTACHED".into()),
                     message: format!("session '{sid}' is already attached to a Registered Agent"),
                 });
+            }
+            if unified_on {
+                super::unified_identity::check_duplicate_agent_name(
+                    state,
+                    &store.agents,
+                    None,
+                    record.folder.as_deref(),
+                    &record.name,
+                )?;
+                if !adopting {
+                    if let Some(ref mb) = record.mailbox {
+                        super::unified_identity::check_retired_handle_hold(
+                            &store.retired_handles,
+                            mb,
+                            None,
+                            req.confirm_retired_reuse,
+                        )?;
+                    }
+                }
             }
             if let Some(ref mb) = record.mailbox {
                 if store.agents.iter().any(|a| a.mailbox.as_deref() == Some(mb.as_str())) {
@@ -1238,9 +1296,29 @@ pub async fn handle_agents_convert_from_session(
         state.mail_changed();
     }
 
+    if unified_on {
+        let sid_typed = agent_client_protocol_schema::v1::SessionId::new(sid.clone());
+        state
+            .sync_session_entry_name(&sid_typed, Some(created.name.clone()))
+            .await;
+        if let Some(ref ic) = created.icon {
+            state
+                .sync_session_entry_icon(&sid_typed, Some(super::unified_identity::to_wire_icon(ic)))
+                .await;
+        }
+    }
+
     let changed = compute_changed_flags(&created);
+    let mut agent_val = serde_json::to_value(&created).unwrap_or_else(|_| json!({}));
+    if unified_on {
+        let (stale, stale_fields) = feat_roll::compute_instructions_stale(&created);
+        if let Some(obj) = agent_val.as_object_mut() {
+            obj.insert("instructions_stale".into(), json!(stale));
+            obj.insert("stale_fields".into(), json!(stale_fields));
+        }
+    }
     Ok(json!({
-        "agent": created,
+        "agent": agent_val,
         "changed": changed,
         "mailbox_adopted": mailbox_adopted,
         "mailbox": created.mailbox,

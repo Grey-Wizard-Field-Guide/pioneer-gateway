@@ -327,12 +327,19 @@ fn AnythingBox(on_close: EventHandler<()>) -> Element {
         .map(|(a, label, key, _)| Item::Action(*a, key, (*label).to_owned()))
         .collect();
     let roll_on = reg.dev_flags.on(wire::devflags::ROLL_AGENT_PREVIEW);
+    let hub_on = reg.dev_flags.on(wire::devflags::PIONEER_HUB_PREVIEW);
     if roll_on && words_match(&q, &["Agent Roster", "Agents", "Roll"]) {
         actions.push(Item::Action(PageAction::OpenAgentRoster, "", "Agent Roster".to_owned()));
+    }
+    if hub_on && words_match(&q, &["Pioneer Hub", "Hub", "Board", "Priorities"]) {
+        actions.push(Item::Action(PageAction::OpenPioneerHub, "", "Pioneer Hub".to_owned()));
     }
     // Each section of Settings by name.
     for s in crate::model::Section::listed() {
         if s == crate::model::Section::Agents && !roll_on {
+            continue;
+        }
+        if s == crate::model::Section::Hub && !hub_on {
             continue;
         }
         let label = format!("Settings: {}", s.name());

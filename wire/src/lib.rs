@@ -185,6 +185,8 @@ pub mod method {
     pub const HOST_DISMISS_CHANGE: &str = "host/dismiss_change";
     /// Isolated prototype feature RPC router (fail-closed with `-32004` when the flag is OFF).
     pub const HOST_FEATURE_RPC: &str = "host/feature_rpc";
+    /// Agent Roster / Hierarchy / Proposals state changed; open Roster views reload immediately.
+    pub const HOST_ROSTER_CHANGED: &str = "host/roster_changed";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1796,8 +1798,31 @@ pub struct GovernanceSettings {
     pub jobs_per_build: Option<u32>,
     /// Agent Rust dev/test debug info mode: `"lean"` (line-tables-only, default) or `"project"`.
     pub rust_debug: String,
-    /// Optional `mold` linker opt-in (only shown and applied when `mold` is detected on `PATH`).
+    /// Optional `mold` linker (auto-ON by default whenever `mold` is detected on `PATH`).
+    #[serde(default = "default_true_flag")]
     pub use_mold: bool,
+    /// Shared per-project kernel-confined `sccache` (auto-ON when `rust-project-sccache` flag is
+    /// enabled and `sccache` + host confinement are supported; user may still toggle OFF).
+    #[serde(default = "default_true_flag")]
+    pub rust_project_sccache_enabled: bool,
+    /// Per-project `sccache` disk cap in GB (`2`, `4`, `8`, or `16`; default `4`).
+    #[serde(default = "default_sccache_project_cap_gb")]
+    pub sccache_project_cap_gb: u32,
+    /// Global `sccache` disk cap across all projects in GB (`8`, `16`, or `32`; default `16`).
+    #[serde(default = "default_sccache_global_cap_gb")]
+    pub sccache_global_cap_gb: u32,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_sccache_project_cap_gb() -> u32 {
+    4
+}
+
+fn default_sccache_global_cap_gb() -> u32 {
+    16
 }
 
 impl Default for GovernanceSettings {
@@ -1809,7 +1834,10 @@ impl Default for GovernanceSettings {
             build_slots: None,
             jobs_per_build: None,
             rust_debug: "lean".to_owned(),
-            use_mold: false,
+            use_mold: true,
+            rust_project_sccache_enabled: true,
+            sccache_project_cap_gb: 4,
+            sccache_global_cap_gb: 16,
         }
     }
 }
@@ -1835,6 +1863,8 @@ pub struct GovernanceAbout {
     pub effective_build_slots: u32,
     pub effective_jobs_per_build: u32,
     pub max_jobs_allowed: u32,
+    /// Detected machine total RAM in GiB (used for RAM-scaled default build slots).
+    pub total_ram_gb: u32,
     /// Whether `cargo` was detected on this machine (`PATH` or `~/.cargo/bin/cargo`).
     pub rust_detected: bool,
     /// Compact detected Rust version (e.g. `"1.95.0"`), if available.
@@ -1842,6 +1872,13 @@ pub struct GovernanceAbout {
     pub rust_version: Option<String>,
     /// Whether `mold` was detected on `PATH`.
     pub mold_detected: bool,
+    /// Whether `sccache` was detected on trusted `PATH` / `~/.cargo/bin`.
+    pub sccache_detected: bool,
+    /// Whether this host supports full OS confinement for shared per-project `sccache` daemons.
+    pub sccache_confinement_ready: bool,
+    /// Calm plain-English reason when shared per-project `sccache` cannot run on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sccache_unavailable_reason: Option<String>,
     /// Whether the Gateway's read-only `cargo` shim is active and ready.
     pub shim_ready: bool,
     /// Always-ON probe: whether a local `sccache` server answered on `127.0.0.1:4226`.
@@ -1852,6 +1889,40 @@ pub struct GovernanceAbout {
     pub nice_increment: i32,
     /// Disk I/O priority label for Technical details (`"ionice -c 2 -n 7"` or `"not available"`).
     pub ionice_summary: String,
+}
+
+/// Bounded numeric stats for one per-project confined `sccache` cache instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSccacheStats {
+    pub project_key: String,
+    pub project_label: String,
+    pub running: bool,
+    pub attached_sessions: usize,
+    pub compile_requests: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_writes: u64,
+    pub cache_size_bytes: u64,
+}
+
+/// Live summary returned by `GET /api/sccache/status` (bounded counters only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SccacheStatusSnapshot {
+    pub enabled: bool,
+    pub sccache_detected: bool,
+    pub confinement_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub total_hits: u64,
+    pub total_misses: u64,
+    pub total_writes: u64,
+    pub total_cache_bytes: u64,
+    pub project_cap_gb: u32,
+    pub global_cap_gb: u32,
+    pub active_daemons: usize,
+    pub projects: Vec<ProjectSccacheStats>,
 }
 
 /// Live local Rust build queue snapshot returned by `GET /api/build-queue/status`.
@@ -4016,6 +4087,8 @@ pub enum HostToPage {
     Permissions(perms::Permissions),
     /// `host/pioneer_answered`: a call the Editor answered itself under B.
     PioneerAnswered(perms::PioneerAnswered),
+    /// `host/roster_changed`: Agent Roster, Hierarchy, or pending proposals changed on the host.
+    RosterChanged,
     /// The response to a page request (`session/prompt` → ACP `PromptResponse`;
     /// `host/start_session` → [`SessionEntry`]). The page knows which by the id it sent.
     Response { id: RequestId, outcome: Result<Value, AcpError> },
@@ -4240,6 +4313,7 @@ impl HostToPage {
             Self::SafeShare(x) => notification(method::HOST_SAFE_SHARE, x),
             Self::Permissions(x) => notification(method::HOST_PERMISSIONS, x),
             Self::PioneerAnswered(x) => notification(method::HOST_PIONEER_ANSWERED, x),
+            Self::RosterChanged => notification(method::HOST_ROSTER_CHANGED, json!({})),
             Self::Response { id, outcome } => response(id, outcome.as_ref().map(Clone::clone)),
         }
     }
@@ -4270,6 +4344,7 @@ impl HostToPage {
             (Some(method::HOST_SAFE_SHARE), None) => Ok(Self::SafeShare(params(&f)?)),
             (Some(method::HOST_PERMISSIONS), None) => Ok(Self::Permissions(params(&f)?)),
             (Some(method::HOST_PIONEER_ANSWERED), None) => Ok(Self::PioneerAnswered(params(&f)?)),
+            (Some(method::HOST_ROSTER_CHANGED), None) => Ok(Self::RosterChanged),
             (None, Some(id)) => {
                 let outcome = match (f.result, f.error) {
                     (Some(r), None) => Ok(r),
@@ -5026,5 +5101,8 @@ mod tests {
         let changes = settings_changes(&old, &next);
         assert!(changes.iter().any(|c| c.key == "dictation.hotkey"));
         assert!(changes.iter().any(|c| c.key == "dictation.instant_unfocused_space" && c.value == Some(json!(false))));
+
+        let roster_frame = HostToPage::RosterChanged.to_frame();
+        assert_eq!(HostToPage::from_frame(&roster_frame).unwrap(), HostToPage::RosterChanged);
     }
 }

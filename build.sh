@@ -50,6 +50,11 @@ for f in chat/dist/public/assets/*.wasm chat/dist/public/assets/*.js chat/dist/p
     if command -v brotli >/dev/null; then brotli -q 11 -k -f "$f"; fi
 done
 
+if [[ -x crates/pioneer-hub-ui/build-ui.sh ]]; then
+    echo "== hub-ui (pioneer-hub-ui wasm bundle)"
+    ./crates/pioneer-hub-ui/build-ui.sh
+fi
+
 if [[ $page_only == 1 ]]; then
     echo "== built: page chat/dist/public (page-only)"
 else

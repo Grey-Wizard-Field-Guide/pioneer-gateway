@@ -226,6 +226,9 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
 
     let privacy_on = crate::safeshare::on();
     let privacy = crate::features::privacy_hooks();
+    let unified_on = open_ctx
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY));
+    let modal_title = if unified_on { "Register as Agent" } else { "Convert to Agent" };
     if privacy_on {
         return rsx! {
             div {
@@ -238,7 +241,7 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                     "data-privacy-blocked": "yes",
                     onclick: move |e| e.stop_propagation(),
                     div { class: "flex items-center justify-between gap-2",
-                        span { class: "text-[14.5px] font-semibold text-fg-strong", "Convert to Agent" }
+                        span { class: "text-[14.5px] font-semibold text-fg-strong", "{modal_title}" }
                         button {
                             r#type: "button",
                             class: "size-7 grid place-items-center rounded-[7px] text-muted hover:text-fg hover:bg-raised cursor-pointer shrink-0",
@@ -316,7 +319,7 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                 div { class: "shrink-0 px-4 py-3 border-b border-line flex items-center justify-between gap-2 min-w-0",
                     div { class: "flex flex-col gap-0.5 min-w-0",
                         div { class: "flex items-center gap-2 min-w-0",
-                            span { class: "text-[14.5px] font-semibold text-fg-strong truncate", "Convert to Agent" }
+                            span { class: "text-[14.5px] font-semibold text-fg-strong truncate", "{modal_title}" }
                             if !folder_short.is_empty() {
                                 span { class: "px-2 py-0.5 rounded-full bg-raised border border-line text-[11px] text-muted truncate max-w-[200px]",
                                     "{folder_short}"
@@ -672,7 +675,13 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                             checked: open_roll_after(),
                             onchange: move |e| open_roll_after.set(e.checked()),
                         }
-                        span { "Open Roll dialog after converting" }
+                        span {
+                            if unified_on {
+                                "Open Roll dialog after registering"
+                            } else {
+                                "Open Roll dialog after converting"
+                            }
+                        }
                     }
                     div { class: "flex items-center gap-2 shrink-0",
                         button {
@@ -730,6 +739,9 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                                         Ok(v) => {
                                             submitting.set(false);
                                             roll_ui.attached_sessions.write().insert(sid.clone());
+                                            if v["agent"]["instructions_stale"].as_bool().unwrap_or(false) {
+                                                roll_ui.stale_sessions.write().insert(sid.clone());
+                                            }
                                             roll_ui.bump_refresh();
                                             let new_aid = v["agent"]["agent_id"].as_str().map(str::to_owned);
                                             on_close.call(());
@@ -746,7 +758,11 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                                     }
                                 });
                             },
-                            if submitting() { "Converting..." } else { "Convert to Agent" }
+                            if submitting() {
+                                if unified_on { "Registering..." } else { "Converting..." }
+                            } else {
+                                "{modal_title}"
+                            }
                         }
                     }
                 }

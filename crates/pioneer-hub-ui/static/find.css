@@ -1,0 +1,108 @@
+/* The desktop board can use a single toolbar line. In narrow panes let
+   controls wrap instead of creating a second horizontal scroll area. */
+.board-toolbar.hub-tools {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 42px;
+  padding: 6px 12px;
+  gap: 6px;
+  overflow: visible;
+}
+.hub-tools :is(.toggle-btn,select,.link-inline) { min-height: 30px; font-size: 12px; }
+.hub-tools .select-pill, .hub-tools #epicSelect { min-width: 0; max-width: min(210px, 100%) !important; }
+.hub-tools .toggle-btn { border-color: #717da4; }
+.hub-tools #moreFilters[aria-expanded="false"] ~ .toggle-btn,
+.hub-tools #moreFilters[aria-expanded="false"] ~ .jump-stage { display: none; }
+.hub-tools #moreFilters[aria-expanded="true"] { background: var(--surface-elev); }
+.hub-tools #btnClearTrace { min-height: 0; }
+.hub-tools #epicSelect { flex-shrink: 1 !important; }
+.hub-tools .jump-stage { max-width: 126px; }
+#singleRelease, .hub-release-choice {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#singleRelease { font-weight: 600; color: var(--text); }
+.hub-search {
+  display: flex;
+  flex: 1 1 215px;
+  gap: 6px;
+  align-items: center;
+  min-width: min(200px, 100%);
+  max-width: 540px;
+}
+.hub-search input {
+  min-width: 0;
+  min-height: 32px;
+  width: 100%;
+  font: inherit;
+  color: var(--text-bright);
+  background: var(--bg-col);
+  border: 1px solid #717da4;
+  border-radius: 6px;
+  padding: 5px 9px;
+}
+.hub-search input::-webkit-search-cancel-button { display: none; }
+.hub-search input::placeholder { color: var(--text-dim); }
+.hub-results {
+  overflow: auto;
+  padding: 4px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  width: 100%;
+  min-height: 0;
+}
+.hub-results article {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  max-width: 800px;
+  background: var(--surface);
+}
+.hub-results h3 { margin: 5px 0; color: var(--text-bright); font-size: 16px; }
+.hub-results .match-hidden { margin-top: 8px; color: var(--amber); }
+.hub-results .match-ref { font: 13px var(--mono); color: var(--cyan); }
+.hub-results button { min-height: 32px; margin: 10px 8px 0 0; border-color: #8291bd; }
+.hub-results button:first-of-type { color: var(--bg-dark); background: #9ac3ff; }
+.kanban-grid.hub-lanes { min-width: 100%; display: flex; }
+.hub-lanes .kanban-col { flex: 1 0 226px; min-width: 0; }
+.hub-lanes .kanban-col[data-empty] { flex: 0 0 112px; }
+.hub-lanes .kanban-col[data-empty]:is(:focus,:hover) { flex-basis: 176px; }
+.hub-lanes [data-empty] .kanban-col-head { flex-wrap: wrap; }
+.hub-lanes [data-empty] .col-empty { display: none; }
+.hub-lanes .kanban-col:focus-visible { outline-offset: -3px; }
+.hub-compact.hub-ticket button:is([data-copy-ref],[data-copy-link]) {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 2px 4px;
+  gap: 4px;
+  color: var(--cyan);
+  background: transparent;
+  border: 0;
+}
+.hub-compact.hub-ticket button:is([data-copy-ref],[data-copy-link]):hover { background: var(--surface-hover); }
+.hub-compact.hub-ticket [data-copy-link] { width: 108px; max-width: 100%; }
+.hub-compact.hub-ticket svg { flex: none; }
+.hub-compact .hub-ticket-id { font-size: 12px; min-width: 0; }
+.hub-compact .hub-ticket-action { color: var(--cyan); }
+.hub-compact .copy-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.hub-compact button:focus-visible,
+.hub-tools :focus-visible,
+.hub-results :focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .hub-compact.hub-ticket button:is([data-copy-ref],[data-copy-link]) { min-height: 44px; min-width: 44px; }
+  .hub-results button { min-height: 44px; }
+}

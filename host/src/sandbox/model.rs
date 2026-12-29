@@ -1679,6 +1679,8 @@ impl SessionAccessModel {
             read_write_paths,
             hidden_paths: self.hidden_paths.clone(),
             dbus_proxy_socket: None,
+            resolve_unix_only_dirs: Vec::new(),
+            deny_network: false,
         }
     }
 }

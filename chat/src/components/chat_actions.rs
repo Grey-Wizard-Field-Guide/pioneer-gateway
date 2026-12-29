@@ -60,7 +60,7 @@ pub(crate) fn fit_in_window(el: &web_sys::Element) {
     }
     let r = el.get_bounding_client_rect();
     // The page's text size zooms it (`zoom` on the page's root, chat_page): the box's rectangle and the window are in
-    // the window's pixels, but what is set below is in the box's own CSS pixels, which the zoom scales again. At any
+    // the window's pixels, but what is set below is in the box's own CSS pixels, which scales it again. At any
     // size but the usual, a translate or max-height in window pixels missed by the zoom, and a tall ⋯ menu ran past
     // the window's foot, Fork and the items under it out of reach (3rd Party Manager on test).
     let z = css_zoom(el);
@@ -191,7 +191,7 @@ pub fn MenuBox(
 }
 
 /// One entry in a menu.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct MenuItem {
     pub label: &'static str,
     pub key: &'static str,
@@ -219,6 +219,10 @@ pub enum MenuAction {
     Roll(SessionId),
     /// Open the Convert-to-Agent modal for an unregistered session (`roll-agent-preview` ON only).
     ConvertToAgent(SessionId),
+    /// Confirm setting this Registered Agent chat as Primary Agent (`agent-teams-preview` ON only).
+    SetPrimaryAgent(SessionId),
+    /// Nested flyout submenu (`context-menu-rethink` ON only).
+    Submenu(Vec<MenuItem>),
 }
 
 /// A header part in the menu: what it shows beside its name, and what choosing it does.
@@ -248,11 +252,19 @@ pub enum HeaderAct {
     Folder,
 }
 
+fn menu_contains_label(items: &[MenuItem], label: &str) -> bool {
+    items.iter().any(|m| match &m.intent {
+        MenuAction::Heading => false,
+        MenuAction::Submenu(children) => m.label == label || menu_contains_label(children, label),
+        _ => m.label == label,
+    })
+}
+
 /// The pane menu's "Header · didn't fit" group, at the top of ⋯ and the right-click menu, only while a
 /// part of the header is out of it. An entry the menu already holds elsewhere is not listed twice (Float and Lock
 /// never come here: they are in the Pane group; Review changes is in the chat's own group when it is offered there).
 pub fn header_group(entries: Vec<MenuItem>, rest: &[MenuItem]) -> Vec<MenuItem> {
-    let fresh: Vec<MenuItem> = entries.into_iter().filter(|e| !rest.iter().any(|m| m.intent != MenuAction::Heading && m.label == e.label)).collect();
+    let fresh: Vec<MenuItem> = entries.into_iter().filter(|e| !menu_contains_label(rest, e.label)).collect();
     if fresh.is_empty() {
         return fresh;
     }
@@ -332,6 +344,210 @@ pub fn chat_items(e: &SessionEntry, project: Option<&wire::Project>) -> Vec<Menu
         intent: MenuAction::Intent(ChatIntent::OpenIn { session_id: sid.clone(), dir: Some(wire::SplitDir::Row) }) });
     v.push(MenuItem { label: "Open below", key: "", icon: "split-down",
         intent: MenuAction::Intent(ChatIntent::OpenIn { session_id: sid, dir: Some(wire::SplitDir::Column) }) });
+    v
+}
+
+/// Compact contextual chat menu items (`context-menu-rethink` ON):
+/// - Pane context menu (`include_open_beside == false`): up to 5 base rows (`Rename`, `Fork`,
+///   `Shut down`/`Start`, `Archive`/`Restore`, `More chat actions >`), leaving room for `Roll agent…`
+///   + `Open in Agent Roster` (or `Register as Agent…`) so the entire chat pane menu stays <= 10 rows.
+/// - Sidebar chat row (`include_open_beside == true`): leads with `Open beside`, removes the misplaced
+///   `Add folder…`, and folds secondary actions into `More >`.
+pub fn chat_items_compact(
+    e: &SessionEntry,
+    project: Option<&wire::Project>,
+    pane: Option<String>,
+    include_open_beside: bool,
+    include_review: bool,
+) -> Vec<MenuItem> {
+    let sid = e.session_id.clone();
+    let mut v = Vec::new();
+    let mut more = Vec::new();
+
+    if include_open_beside && e.archived_at.is_none() {
+        v.push(MenuItem {
+            label: "Open beside",
+            key: "",
+            icon: "split-right",
+            intent: MenuAction::Intent(ChatIntent::OpenIn { session_id: sid.clone(), dir: Some(wire::SplitDir::Row) }),
+        });
+    }
+
+    v.push(MenuItem { label: "Rename", key: "F2", icon: "rename", intent: MenuAction::Rename });
+    more.push(MenuItem {
+        label: "Icon…",
+        key: "",
+        icon: "smile",
+        intent: MenuAction::Intent(ChatIntent::PickIcon { session_id: sid.clone(), pane }),
+    });
+
+    if e.archived_at.is_some() {
+        v.push(MenuItem {
+            label: "Restore",
+            key: "",
+            icon: "restore",
+            intent: MenuAction::Intent(ChatIntent::RestoreChat { session_id: sid }),
+        });
+        v.push(MenuItem {
+            label: if include_open_beside { "More" } else { "More chat actions" },
+            key: "",
+            icon: "layers",
+            intent: MenuAction::Submenu(more),
+        });
+        return v;
+    }
+
+    v.push(fork_item(e, crate::agents::fork_line(&e.agent.0)));
+
+    if e.state == SessionState::Closed && e.elsewhere.is_none() {
+        v.push(MenuItem {
+            label: "Start",
+            key: "",
+            icon: "play",
+            intent: MenuAction::Intent(ChatIntent::StartChat { session_id: sid.clone() }),
+        });
+    } else if e.state != SessionState::Closed {
+        v.push(MenuItem {
+            label: "Shut down",
+            key: "Alt S",
+            icon: "power",
+            intent: MenuAction::Intent(ChatIntent::ShutdownChat { session_id: sid.clone(), confirmed: false }),
+        });
+    }
+
+    v.push(MenuItem {
+        label: "Archive",
+        key: "Alt A",
+        icon: "box",
+        intent: MenuAction::Intent(ChatIntent::ArchiveChat { session_id: sid.clone(), confirmed: false }),
+    });
+
+    more.push(MenuItem {
+        label: "Keep running",
+        key: "",
+        icon: if e.keep_running { "tick-on" } else { "tick-off" },
+        intent: MenuAction::Intent(ChatIntent::KeepRunning { session_id: sid.clone(), on: !e.keep_running }),
+    });
+    if include_review {
+        more.push(MenuItem {
+            label: "Review changes",
+            key: "Alt R",
+            icon: "rename",
+            intent: MenuAction::Intent(ChatIntent::OpenReview { session_id: sid.clone() }),
+        });
+    }
+    if include_open_beside {
+        more.push(MenuItem {
+            label: "Open below",
+            key: "",
+            icon: "split-down",
+            intent: MenuAction::Intent(ChatIntent::OpenIn { session_id: sid.clone(), dir: Some(wire::SplitDir::Column) }),
+        });
+    }
+    if let Some(p) = project.filter(|p| crate::workspace::chat_in_view(Some(p), e)) {
+        more.push(MenuItem {
+            label: "Remove from this project",
+            key: "",
+            icon: "minus",
+            intent: MenuAction::Intent(ChatIntent::RemoveFromProject { session_id: sid, project: p.id.clone() }),
+        });
+    }
+
+    v.push(MenuItem {
+        label: if include_open_beside { "More" } else { "More chat actions" },
+        key: "",
+        icon: "layers",
+        intent: MenuAction::Submenu(more),
+    });
+    v
+}
+
+/// Compact pane layout menu (`context-menu-rethink` ON): at most 3 top-level rows (`Split pane >`,
+/// `Change view >`, `Move pane…`). `Float`, `Lock`, and `Close` live in the pane header bar (and
+/// resurface in `Header · didn't fit` whenever a narrow pane crunches them out).
+pub fn pane_items_compact(
+    pane: &str,
+    now: &str,
+    content: bool,
+    locked: bool,
+    floating: bool,
+    explicit: bool,
+) -> Vec<MenuItem> {
+    let views: Vec<(&'static str, &'static str, &'static str)> = super::registry::registry()
+        .into_iter()
+        .filter(|d| d.id != now)
+        .map(|d| (d.id, d.change_label, d.glyph))
+        .collect();
+    let another = now == "chat" || super::registry::def_of(now).is_some_and(|d| d.needs_folder);
+    pane_items_compact_with_views(pane, &views, content, another, locked, floating, explicit)
+}
+
+fn pane_items_compact_with_views(
+    pane: &str,
+    views: &[(&'static str, &'static str, &'static str)],
+    content: bool,
+    another: bool,
+    locked: bool,
+    floating: bool,
+    explicit: bool,
+) -> Vec<MenuItem> {
+    let p = || pane.to_owned();
+    let split_children = vec![
+        MenuItem {
+            label: "Split right",
+            key: "Alt \\",
+            icon: "split-right",
+            intent: MenuAction::Intent(ChatIntent::PaneSplit { pane: p(), dir: wire::SplitDir::Row }),
+        },
+        MenuItem {
+            label: "Split down",
+            key: "Alt -",
+            icon: "split-down",
+            intent: MenuAction::Intent(ChatIntent::PaneSplit { pane: p(), dir: wire::SplitDir::Column }),
+        },
+    ];
+    let mut view_children = Vec::new();
+    for &(id, change_label, glyph) in views {
+        let intent = ChatIntent::ChangePane { pane: p(), to: id.to_owned() };
+        let act = if locked && !crate::panelock::explicit_choice(&intent, pane, explicit, None) {
+            MenuAction::Off("unlock the pane to change what it shows".into())
+        } else {
+            MenuAction::Intent(intent)
+        };
+        view_children.push(MenuItem { label: change_label, key: "", icon: glyph, intent: act });
+    }
+    if content && another {
+        let intent = ChatIntent::ShowAnother { pane: p() };
+        let act = if locked && !crate::panelock::explicit_choice(&intent, pane, explicit, None) {
+            MenuAction::Off("unlock the pane to change what it shows".into())
+        } else {
+            MenuAction::Intent(intent)
+        };
+        view_children.push(MenuItem { label: "Show another…", key: "", icon: "search", intent: act });
+    }
+    if content {
+        let intent = ChatIntent::ClearView { pane: p() };
+        let act = if locked && !crate::panelock::explicit_choice(&intent, pane, explicit, None) {
+            MenuAction::Off("unlock the pane to change what it shows".into())
+        } else {
+            MenuAction::Intent(intent)
+        };
+        view_children.push(MenuItem { label: "Clear view", key: "", icon: "clear", intent: act });
+    }
+
+    let mut v = vec![
+        heading("Pane", "layout"),
+        MenuItem { label: "Split pane", key: "", icon: "split-right", intent: MenuAction::Submenu(split_children) },
+        MenuItem { label: "Change view", key: "", icon: "grid", intent: MenuAction::Submenu(view_children) },
+    ];
+    if !floating {
+        v.push(MenuItem {
+            label: "Move pane…",
+            key: "",
+            icon: "move",
+            intent: MenuAction::Intent(ChatIntent::MovePane { pane: p() }),
+        });
+    }
     v
 }
 
@@ -501,39 +717,89 @@ pub fn ActionMenu(
         let f = selectable.first().copied().unwrap_or(0);
         move || f
     });
+    let mut open_sub = use_signal(|| Option::<usize>::None);
+    let mut sub_on = use_signal(|| 0usize);
+    let mut sub_style = use_signal(|| Option::<String>::None);
+    let root_el: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
     let sel_keys = selectable.clone();
     let headed = items.first().is_some_and(|m| m.intent == MenuAction::Heading);
-    let pick = {
-        let items = items.clone();
-        move |i: usize| {
-            if matches!(items.get(i).map(|m| &m.intent), Some(MenuAction::Off(_))) {
+    let position_sub = {
+        let root_el = root_el.clone();
+        move |idx: usize| {
+            let computed = root_el.borrow().as_ref().zip(web_sys::window()).map(|(el, w)| {
+                let menu_box = el.parent_element().unwrap_or_else(|| el.clone());
+                let z = css_zoom(&menu_box);
+                let vw = w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1200.0);
+                let mr = menu_box.get_bounding_client_rect();
+                let rr = menu_box
+                    .query_selector(&format!("[data-submenu-idx=\"{idx}\"]"))
+                    .ok()
+                    .flatten()
+                    .map(|row| row.get_bounding_client_rect())
+                    .unwrap_or_else(|| mr.clone());
+                compute_submenu_fixed_style(mr.left(), mr.right(), rr.top(), vw, z)
+            });
+            sub_style.set(computed);
+        }
+    };
+    let run_action = {
+        move |act: MenuAction| {
+            if matches!(act, MenuAction::Off(_) | MenuAction::Heading | MenuAction::Submenu(_)) {
                 return;
             }
-            if matches!(items.get(i).map(|m| &m.intent), Some(MenuAction::Header(h)) if h.act == HeaderAct::Shows) {
+            if matches!(&act, MenuAction::Header(h) if h.act == HeaderAct::Shows) {
                 return;
             }
+            open_sub.set(None);
             on_close.call(());
-            match items.get(i).map(|m| m.intent.clone()) {
-                Some(MenuAction::Intent(x)) => on_intent.call(x),
-                Some(MenuAction::Rename) => on_rename.call(()),
-                Some(MenuAction::Copy(t)) => {
+            match act {
+                MenuAction::Intent(x) => on_intent.call(x),
+                MenuAction::Rename => on_rename.call(()),
+                MenuAction::Copy(t) => {
                     if let Some(w) = web_sys::window() {
                         let _ = w.navigator().clipboard().write_text(&crate::safeshare::copy_text(t));
                     }
                 }
-                Some(MenuAction::OpenUrl(u)) => {
+                MenuAction::OpenUrl(u) => {
                     if let Some(w) = web_sys::window() {
                         let _ = w.open_with_url_and_target(&u, "_blank");
                     }
                 }
-                Some(MenuAction::Header(h)) => on_header.call(h.act),
-                Some(MenuAction::Roll(sid)) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_roll_session(sid.0.to_string()); },
-                Some(MenuAction::ConvertToAgent(sid)) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_convert_session(sid.0.to_string(), false); },
-                Some(MenuAction::Heading) | Some(MenuAction::Off(_)) | None => {}
+                MenuAction::Header(h) => on_header.call(h.act),
+                MenuAction::Roll(sid) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_roll_session(sid.0.to_string()); },
+                MenuAction::ConvertToAgent(sid) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_convert_session(sid.0.to_string(), false); },
+                MenuAction::SetPrimaryAgent(sid) => if let Some(mut r) = try_consume_context::<crate::features::roll::RollUiCtx>() { r.open_set_primary_session(sid.0.to_string()); },
+                MenuAction::Heading | MenuAction::Off(_) | MenuAction::Submenu(_) => {}
             }
         }
     };
-    let pick_keys = pick.clone();
+    let first_selectable_child = |children: &[MenuItem]| -> usize {
+        children
+            .iter()
+            .position(|c| c.intent != MenuAction::Heading && !matches!(c.intent, MenuAction::Off(_)))
+            .unwrap_or(0)
+    };
+    let pick = {
+        let items = items.clone();
+        let mut run_action = run_action.clone();
+        let mut position_sub = position_sub.clone();
+        move |i: usize| {
+            let Some(m) = items.get(i) else { return };
+            if let MenuAction::Submenu(ref children) = m.intent {
+                position_sub(i);
+                sub_on.set(first_selectable_child(children));
+                open_sub.set(Some(i));
+                return;
+            }
+            run_action(m.intent.clone());
+        }
+    };
+    let mut pick_keys = pick.clone();
+    let items_keys = items.clone();
+    let items_sub = items.clone();
+    let mut run_sub_keys = run_action.clone();
+    let mut position_sub_keys = position_sub.clone();
+    let run_sub_sibling = run_action.clone();
     rsx! {
         // A click anywhere else closes it.
         div { class: "fixed inset-0 z-30", onclick: move |e| { e.stop_propagation(); on_close.call(()) },
@@ -549,6 +815,41 @@ pub fn ActionMenu(
             focus: true,
             onkeydown: move |e: KeyboardEvent| {
                 e.stop_propagation();
+                if let Some(si) = open_sub() {
+                    if let Some(MenuAction::Submenu(children)) = items_keys.get(si).map(|m| &m.intent) {
+                        let csel: Vec<usize> = children
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.intent != MenuAction::Heading && !matches!(c.intent, MenuAction::Off(_)))
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        match e.key() {
+                            Key::ArrowDown | Key::ArrowUp => {
+                                e.prevent_default();
+                                if !csel.is_empty() {
+                                    let m = csel.len();
+                                    let at = csel.iter().position(|x| *x == sub_on()).unwrap_or(0);
+                                    let next = if e.key() == Key::ArrowDown { (at + 1) % m } else { (at + m - 1) % m };
+                                    if let Some(x) = csel.get(next) { sub_on.set(*x); }
+                                }
+                                return;
+                            }
+                            Key::ArrowLeft | Key::Escape => {
+                                e.prevent_default();
+                                open_sub.set(None);
+                                return;
+                            }
+                            Key::Enter => {
+                                e.prevent_default();
+                                if let Some(child) = children.get(sub_on()) {
+                                    run_sub_keys(child.intent.clone());
+                                }
+                                return;
+                            }
+                            _ => return,
+                        }
+                    }
+                }
                 match e.key() {
                     Key::ArrowDown | Key::ArrowUp => {
                         e.prevent_default();
@@ -557,11 +858,30 @@ pub fn ActionMenu(
                         let next = if e.key() == Key::ArrowDown { (at + 1) % m } else { (at + m - 1) % m };
                         if let Some(x) = sel_keys.get(next) { on.set(*x); }
                     }
+                    Key::ArrowRight => {
+                        if let Some(MenuAction::Submenu(children)) = items_keys.get(on()).map(|m| &m.intent) {
+                            e.prevent_default();
+                            position_sub_keys(on());
+                            sub_on.set(first_selectable_child(children));
+                            open_sub.set(Some(on()));
+                        }
+                    }
                     Key::Enter => { e.prevent_default(); pick_keys(on()); }
                     Key::Escape => { e.prevent_default(); on_close.call(()); }
                     _ => {}
                 }
             },
+            div {
+                class: "contents",
+                onmounted: {
+                    let root_el = root_el.clone();
+                    move |e: MountedEvent| {
+                        if let Some(el) = e.data().downcast::<web_sys::Element>() {
+                            *root_el.borrow_mut() = el.parent_element().or_else(|| Some(el.clone()));
+                        }
+                    }
+                },
+            }
             if let Some((t, sub)) = title.clone() {
                 div { class: "menu-title flex items-center gap-2 pl-2.5 pt-1 pb-1 text-faint text-[10.5px] font-bold tracking-[.12em] uppercase",
                     span { class: "truncate", title: "{t}", "{t}" }
@@ -571,7 +891,7 @@ pub fn ActionMenu(
             }
             for (i, m) in items.iter().enumerate() {
                 {
-                    let pick = pick.clone();
+                    let mut pick = pick.clone();
                     if m.intent == MenuAction::Heading {
                         rsx! {
                             div { key: "h-{m.label}", class: if i == 0 { "menu-heading flex items-center gap-2 pl-2.5 pt-1 pb-0.5 text-faint text-[10.5px] font-bold tracking-[.12em] uppercase" } else { "menu-heading flex items-center gap-2 pl-2.5 pt-2 pb-0.5 mt-1 border-t border-line text-faint text-[10.5px] font-bold tracking-[.12em] uppercase" },
@@ -626,12 +946,42 @@ pub fn ActionMenu(
                             }
                         }
                     }
+                    } else if let MenuAction::Submenu(children) = &m.intent {
+                    let is_open = open_sub() == Some(i);
+                    let children_hover = children.clone();
+                    let mut pos_hover = position_sub.clone();
+                    rsx! {
+                        div { key: "sub-{m.label}",
+                            class: "relative",
+                            "data-submenu-parent": "{m.label}",
+                            "data-submenu-idx": "{i}",
+                            onmouseenter: move |_| {
+                                on.set(i);
+                                pos_hover(i);
+                                sub_on.set(first_selectable_child(&children_hover));
+                                open_sub.set(Some(i));
+                            },
+                            div {
+                                class: if on() == i || is_open { "menu-item menu-submenu-trigger flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] bg-raised text-fg-strong cursor-pointer text-[12.5px]" } else { "menu-item menu-submenu-trigger flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] text-fg cursor-pointer text-[12.5px] hover:bg-raised" },
+                                "aria-haspopup": "menu",
+                                "aria-expanded": if is_open { "true" } else { "false" },
+                                onclick: move |e| {
+                                    e.stop_propagation();
+                                    pick(i);
+                                },
+                                span { class: "text-muted", Glyph { name: m.icon } }
+                                span { class: "menu-label", "{m.label}" }
+                                span { class: "ml-auto pl-4 text-faint text-[13px] leading-none", "›" }
+                            }
+                        }
+                    }
                     } else if let MenuAction::Off(why) = &m.intent {
                     rsx! {
                         div { key: "{m.label}",
                             class: "menu-item menu-off flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] text-ghost cursor-default text-[12.5px]",
                             "data-off": "yes",
                             title: "{why}",
+                            onmouseenter: move |_| open_sub.set(None),
                             onclick: move |e| e.stop_propagation(),
                             span { class: "opacity-60", Glyph { name: m.icon } }
                             span { class: "menu-label", "{m.label}" }
@@ -642,7 +992,10 @@ pub fn ActionMenu(
                     rsx! {
                         div { key: "{m.label}",
                             class: if on() == i { "menu-item flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] bg-raised text-fg-strong cursor-pointer text-[12.5px]" } else { "menu-item flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] text-fg cursor-pointer text-[12.5px] hover:bg-raised" },
-                            onmouseenter: move |_| on.set(i),
+                            onmouseenter: move |_| {
+                                on.set(i);
+                                open_sub.set(None);
+                            },
                             onclick: move |_| pick(i),
                             span { class: "text-muted", Glyph { name: m.icon } }
                             span { class: "menu-label", "{m.label}" }
@@ -656,6 +1009,71 @@ pub fn ActionMenu(
                 div { class: "menu-footer mt-1 pt-1.5 pb-0.5 px-2.5 border-t border-line text-faint text-[11px] whitespace-nowrap", "{f}" }
             }
         }
+        // Render any open flyout submenu as a viewport-fixed sibling outside the parent MenuBox
+        // so it escapes both overflow-y-auto sidebar containers and parent MenuBox transforms.
+        if let Some(si) = open_sub() {
+            if let Some(MenuAction::Submenu(children_render)) = items_sub.get(si).map(|m| &m.intent) {
+                MenuBox {
+                    class: "menu-submenu fixed z-50 min-w-[190px] rounded-[9px] border border-line2 bg-panel p-1 shadow-[0_12px_30px_rgba(0,0,0,.5)]".to_owned(),
+                    style: sub_style(),
+                    dialog: Some("pane-submenu".to_owned()),
+                    for (ci, cm) in children_render.iter().enumerate() {
+                        {
+                            let mut run_c = run_sub_sibling.clone();
+                            let c_intent = cm.intent.clone();
+                            if let MenuAction::Off(why) = &cm.intent {
+                                rsx! {
+                                    div { key: "sc-{cm.label}",
+                                        class: "menu-item menu-off flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] text-ghost cursor-default text-[12.5px]",
+                                        "data-off": "yes",
+                                        title: "{why}",
+                                        onclick: move |e| e.stop_propagation(),
+                                        span { class: "opacity-60", Glyph { name: cm.icon } }
+                                        span { class: "menu-label", "{cm.label}" }
+                                        span { class: "menu-why min-w-0 truncate text-faint text-[11px] pl-3", "{why}" }
+                                    }
+                                }
+                            } else {
+                                rsx! {
+                                    div { key: "sc-{cm.label}",
+                                        class: if sub_on() == ci { "menu-item flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] bg-raised text-fg-strong cursor-pointer text-[12.5px]" } else { "menu-item flex items-center gap-2 h-8 px-2.5 whitespace-nowrap rounded-[7px] text-fg cursor-pointer text-[12.5px] hover:bg-raised" },
+                                        onmouseenter: move |_| sub_on.set(ci),
+                                        onclick: move |e| {
+                                            e.stop_propagation();
+                                            run_c(c_intent.clone());
+                                        },
+                                        span { class: "text-muted", Glyph { name: cm.icon } }
+                                        span { class: "menu-label", "{cm.label}" }
+                                        if !cm.key.is_empty() { span { class: "kbd", "{cm.key}" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compute viewport-fixed inline positioning for a flyout submenu anchored beside its parent menu
+/// row, flipping to the left edge when the right side would clip off screen.
+fn compute_submenu_fixed_style(
+    menu_left: f64,
+    menu_right: f64,
+    row_top: f64,
+    viewport_w: f64,
+    scale: f64,
+) -> String {
+    let z = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let flip_left = menu_right + 220.0 > viewport_w - 8.0 && menu_left > 220.0;
+    let top_px = ((row_top - 4.0).max(8.0)) / z;
+    if flip_left {
+        let right_px = ((viewport_w - menu_left + 4.0).max(8.0)) / z;
+        format!("right: {right_px:.1}px; top: {top_px:.1}px;")
+    } else {
+        let left_px = ((menu_right + 4.0).max(8.0)) / z;
+        format!("left: {left_px:.1}px; top: {top_px:.1}px;")
     }
 }
 
@@ -869,4 +1287,43 @@ mod tests {
         assert_eq!(labels(&archived), ["Rename", "Icon…", "Restore"]);
     }
 
+    #[test]
+    fn compact_menus_cap_top_level_rows_and_group_secondary_actions_in_submenus() {
+        let live = entry("idle");
+        let chat_pane = chat_items_compact(&live, None, Some("p1".into()), false, true);
+        let sample_views = &[("code", "Change to Code", "code"), ("git", "Change to Git", "git")];
+        let pane_part = pane_items_compact_with_views("p1", sample_views, true, true, false, false, true);
+        // 5 base chat items (+ up to 2 injected agent rows = 7) + 3 pane rows = <= 10 top-level rows.
+        let chat_non_headings: Vec<_> = chat_pane.iter().filter(|m| m.intent != MenuAction::Heading).collect();
+        let pane_non_headings: Vec<_> = pane_part.iter().filter(|m| m.intent != MenuAction::Heading).collect();
+        assert_eq!(chat_non_headings.len(), 5);
+        assert_eq!(pane_non_headings.len(), 3);
+        assert!(chat_non_headings.len() + 2 + pane_non_headings.len() <= 10);
+        // Float, Lock, Close are not duplicated in the compact pane group.
+        for forbidden in ["Float pane", "Put back", "Lock pane", "Unlock pane", "Close pane"] {
+            assert!(!pane_non_headings.iter().any(|m| m.label == forbidden), "unexpected duplicate {forbidden}");
+        }
+        // Floating pane omits Move pane…
+        let float_pane = pane_items_compact_with_views("p1", sample_views, true, true, false, true, true);
+        assert!(!float_pane.iter().any(|m| m.label == "Move pane…"));
+        // Sidebar compact menu has Open beside and zero Add folder…
+        let sidebar = chat_items_compact(&live, None, None, true, false);
+        assert_eq!(sidebar[0].label, "Open beside");
+        assert!(!sidebar.iter().any(|m| m.label == "Add folder…"));
+        assert!(matches!(sidebar.last().map(|m| &m.intent), Some(MenuAction::Submenu(_))));
+    }
+
+    #[test]
+    fn submenu_fixed_style_escapes_sidebar_and_flips_near_right_edge() {
+        // Sidebar chat menu near left edge opens submenu to the right of menu_right.
+        assert_eq!(
+            compute_submenu_fixed_style(60.0, 250.0, 390.0, 1440.0, 1.0),
+            "left: 254.0px; top: 386.0px;"
+        );
+        // Right-side pane menu flips submenu to the left of menu_left.
+        assert_eq!(
+            compute_submenu_fixed_style(1200.0, 1420.0, 200.0, 1440.0, 1.0),
+            "right: 244.0px; top: 196.0px;"
+        );
+    }
 }

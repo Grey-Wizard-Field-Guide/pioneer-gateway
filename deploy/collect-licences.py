@@ -45,10 +45,15 @@ def copy_licence_files(src_dir: Path, dest: Path) -> list[str]:
 
 def cargo_linked_crates(repo: Path, target: str) -> dict[tuple[str, str], dict]:
     out: dict[tuple[str, str], dict] = {}
-    for triple, root in ((target, "host"), ("wasm32-unknown-unknown", "chat")):
+    roots = (
+        (repo, target, "host"),
+        (repo, "wasm32-unknown-unknown", "chat"),
+        (repo / "crates" / "pioneer-hub-ui", "wasm32-unknown-unknown", "pioneer-hub-ui"),
+    )
+    for workdir, triple, root in roots:
         raw = subprocess.run(
             ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", triple],
-            cwd=repo,
+            cwd=workdir,
             check=True,
             capture_output=True,
             text=True,
@@ -176,7 +181,7 @@ def collect(repo: Path, target: str, out_dir: Path, licence_texts_dir: Path | No
     # 3. THIRD-PARTY-RUST.md
     rows = [
         "# Third-party Rust crates in the Gateway Service and the Editor page\n",
-        "Every crate linked into `bin/agent-chat-host` (for this machine type) and the page (`page/`, WebAssembly),",
+        "Every crate linked into `bin/agent-chat-host` (for this machine type), the page (`page/`, WebAssembly), and the embedded Pioneer Hub UI (`hub-ui/`, WebAssembly),",
         "by name, version and the licence it declares. Each crate's licence text is in `licences/<crate>-<version>/`.",
         "Non-crate page assets and ONNX Runtime 1.28.0 (MIT, Microsoft) are listed in `THIRD-PARTY-PAGE.md`",
         "with their licence texts under `licences/`.\n",

@@ -971,6 +971,21 @@ pub fn SessionRail(
                         }
                     }
                 }
+                if crate::agents::on(wire::devflags::PIONEER_HUB_PREVIEW) {
+                    div { class: "px-1 pt-1",
+                        button {
+                            r#type: "button",
+                            class: "rail-pioneer-hub-btn w-full h-7 px-2.5 inline-flex items-center justify-between gap-2 rounded-[7px] border border-line2 bg-card text-fg text-[12px] font-medium cursor-pointer hover:border-blue/60 hover:bg-raised",
+                            title: "Open Pioneer Hub workspace pane",
+                            onclick: move |_| on_intent.call(ChatIntent::Act(crate::model::PageAction::OpenPioneerHub)),
+                            span { class: "inline-flex items-center gap-2 min-w-0",
+                                span { class: "text-blue flex", Glyph { name: "grid" } }
+                                span { class: "truncate", "Pioneer Hub" }
+                            }
+                            span { class: "px-1.5 py-0.5 rounded-full text-[9.5px] border border-blue/30 bg-blue/10 text-blue shrink-0", "Preview" }
+                        }
+                    }
+                }
                 super::agent_guidance::RailNotice { on_intent }
             }
             div { class: "border-t border-line px-2.5 pt-2.5 pb-0.5 flex flex-col gap-1.5 text-faint text-[11.5px]",
@@ -1122,11 +1137,18 @@ fn SessionRow(
     #[props(default)] project: Option<wire::Project>,
     on_intent: EventHandler<ChatIntent>,
 ) -> Element {
+    let open_ctx_opt = try_use_context::<crate::components::open_box::OpenCtx>();
+    let roll_ui_opt = try_use_context::<crate::features::roll::RollUiCtx>();
+    let rethink_on = open_ctx_opt
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::CONTEXT_MENU_RETHINK));
     let mut menu = menu;
     let mut renaming = renaming;
     let s = session;
     let bring = ChatIntent::BringIn { source: "chat".into(), id: s.session_id.0.to_string(), folder: s.folder.path.clone() };
     let id = s.session_id.clone();
+    let unified_attached = open_ctx_opt
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY))
+        && roll_ui_opt.is_some_and(|r| r.attached_sessions.read().contains(id.0.as_ref()));
     let title = s.shown_name();
     let agent = s.agent.0.rsplit('/').next().unwrap_or(&s.agent.0).to_owned();
     let age = crate::clock::parse_rfc3339(&s.updated_at).map(|t| crate::clock::ago(t, now)).unwrap_or_default();
@@ -1164,7 +1186,9 @@ fn SessionRow(
     };
     let is_renaming = renaming().as_ref().is_some_and(|(r, in_rail)| *r == id && *in_rail);
     let open_menu = menu().as_ref().map(|m| match m {
-        RowMenu::Actions(x) if *x == id => Some({
+        RowMenu::Actions(x) if *x == id => Some(if rethink_on {
+            super::chat_actions::chat_items_compact(&s, project.as_ref(), None, true, false)
+        } else {
             let mut v = chat_items(&s, project.as_ref());
             // The list's own action, in its own group.
             v.push(super::chat_actions::MenuItem { label: "Add folder…", key: "", icon: "restore",
@@ -1222,7 +1246,15 @@ fn SessionRow(
                                 renaming.set(None);
                                 if let Some(name) = r {
                                     on_intent.call(ChatIntent::RenameChat { session_id: did.clone(), name });
+                                    if let Some(mut rui) = roll_ui_opt {
+                                        rui.bump_refresh();
+                                    }
                                 }
+                            }
+                        }
+                        if unified_attached {
+                            div { class: "rename-agent-sync-hint text-[10.5px] text-muted mt-0.5 truncate",
+                                "Renames agent and active chat"
                             }
                         }
                     } else {

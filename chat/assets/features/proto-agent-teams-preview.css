@@ -1,0 +1,21 @@
+/* Scoped styles for the agent-teams-preview Agent Hierarchy Tree (Tokyo Night). */
+
+[data-proto-agent-teams-preview] .hierarchy-canvas-stage {
+    background-color: #1a1b26;
+    background-image: radial-gradient(circle, #292e42 1.15px, transparent 1.15px);
+    background-size: 24px 24px;
+}
+
+[data-proto-agent-teams-preview] .hierarchy-node-card {
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    transition: border-color 0.14s ease, opacity 0.16s ease, box-shadow 0.14s ease;
+}
+
+[data-proto-agent-teams-preview] .hierarchy-node-card:hover {
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+[data-proto-agent-teams-preview] .hierarchy-tm-drawer,
+[data-proto-agent-teams-preview] .hierarchy-inspector {
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.4);
+}

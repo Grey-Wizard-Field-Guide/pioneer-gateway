@@ -493,9 +493,41 @@ fn is_cargo_run_launch_line(line: &str) -> bool {
     true
 }
 
+fn sccache_uds_reachable(uds: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(uds).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = uds;
+        false
+    }
+}
+
+/// Probe `SCCACHE_SERVER_UDS` connectability before invoking `cargo` (non-blocking fallback)
+/// and scope `TMPDIR = PIONEER_SCCACHE_TMPDIR` strictly to `cargo` while the daemon is live,
+/// keeping the agent session's own `TMPDIR` untouched for all other tools.
+fn maybe_strip_unreachable_sccache(cmd: &mut Command) {
+    let Some(uds) = env::var_os("SCCACHE_SERVER_UDS").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if sccache_uds_reachable(&uds) {
+        if let Some(scc_tmp) = env::var_os("PIONEER_SCCACHE_TMPDIR").filter(|v| !v.is_empty()) {
+            cmd.env("TMPDIR", scc_tmp);
+        }
+    } else {
+        cmd.env_remove("RUSTC_WRAPPER");
+        cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+        cmd.env_remove("SCCACHE_SERVER_UDS");
+        cmd.env_remove("PIONEER_SCCACHE_TMPDIR");
+    }
+}
+
 fn exec_direct(real_cargo: &Path, args: &[String], next_skip: Option<&std::ffi::OsStr>) -> ExitCode {
     let mut cmd = Command::new(real_cargo);
     cmd.args(args);
+    maybe_strip_unreachable_sccache(&mut cmd);
     if let Some(skip) = next_skip {
         cmd.env(CARGO_SHIM_SKIP_ENV, skip);
     }
@@ -532,6 +564,7 @@ fn spawn_and_wait(
 
     let mut cmd = Command::new(real_cargo);
     cmd.args(args);
+    maybe_strip_unreachable_sccache(&mut cmd);
     cmd.env(BUILD_SLOT_HELD_ENV, "1");
     if let Some(skip) = next_skip {
         cmd.env(CARGO_SHIM_SKIP_ENV, skip);
@@ -874,6 +907,29 @@ mod tests {
             Some(skip_after_c.as_os_str()),
         );
         assert_eq!(step2, Some(real_bin));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sccache_uds_reachability_probe_distinguishes_live_and_dead_sockets() {
+        use std::os::unix::net::UnixListener;
+        let base = env::temp_dir().join(format!("pioneer-shim-uds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("s.sock");
+
+        // Non-existent socket -> unreachable (triggers B5 wrapper stripping).
+        assert!(!sccache_uds_reachable(sock.as_os_str()));
+
+        // Live listening socket -> reachable (preserves sccache wrapper).
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert!(sccache_uds_reachable(sock.as_os_str()));
+
+        // Listener dropped & stale socket file left behind -> unreachable (zero wedge!).
+        drop(listener);
+        assert!(!sccache_uds_reachable(sock.as_os_str()));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -47,6 +47,7 @@ pub fn RollDialogHost() -> Element {
         if !roll_on {
             roll_ui.attached_sessions.write().clear();
             roll_ui.convert_target.set(None);
+            roll_ui.primary_confirm_session.set(None);
             roll_ui.roll_target.set(None);
             roll_ui.roster_modal.set(None);
             return;
@@ -74,13 +75,144 @@ pub fn RollDialogHost() -> Element {
     }
 
     let target = roll_ui.roll_target.read().clone();
+    let primary_sid = roll_ui.primary_confirm_session.read().clone();
     rsx! {
         super::convert_modal::ConvertAgentDialogHost {}
         super::roster::RosterModalHost {}
+        if let Some(sid) = primary_sid {
+            PrimaryAgentSidebarConfirmDialog {
+                key: "{sid}",
+                sid,
+            }
+        }
         if let Some(target) = target {
             RollDialog {
                 target,
                 on_close: move |_| roll_ui.roll_target.set(None),
+            }
+        }
+    }
+}
+
+/// Root-mounted confirmation dialog for sidebar `Set as Primary Agent (Digital Twin)` action.
+/// Always displays target Agent ID, Harness, and Folder (never display name alone) and refuses
+/// unregistered, retired, or Private Project agents.
+#[component]
+fn PrimaryAgentSidebarConfirmDialog(sid: String) -> Element {
+    let mut roll_ui = use_context::<RollUiCtx>();
+    let mut candidate = use_signal(|| Option::<super::hierarchy_api::HierarchyAgentDto>::None);
+    let mut loading = use_signal(|| true);
+    let mut error_msg = use_signal(|| Option::<String>::None);
+
+    {
+        let sid_load = sid.clone();
+        use_effect(move || {
+            let sid_q = sid_load.clone();
+            spawn(async move {
+                loading.set(true);
+                error_msg.set(None);
+                match super::hierarchy_api::fetch_hierarchy_snapshot().await {
+                    Ok(snap) => {
+                        let found = snap.agents.into_iter().find(|a| {
+                            a.active_session_id.as_deref() == Some(sid_q.as_str())
+                                || a.team_mgmt_session_id.as_deref() == Some(sid_q.as_str())
+                        });
+                        match found {
+                            Some(a) if a.status == "retired" => {
+                                error_msg.set(Some("Retired agents cannot be set as Primary Agent.".into()));
+                                candidate.set(None);
+                            }
+                            Some(a) if a.is_private => {
+                                error_msg.set(Some("Agents in Private Projects cannot be set as Primary Agent while that project is Private.".into()));
+                                candidate.set(None);
+                            }
+                            Some(a) => candidate.set(Some(a)),
+                            None => {
+                                error_msg.set(Some("Only active Registered Agents can be set as your Primary Agent.".into()));
+                                candidate.set(None);
+                            }
+                        }
+                    }
+                    Err(e) => error_msg.set(Some(e.message)),
+                }
+                loading.set(false);
+            });
+        });
+    }
+
+    rsx! {
+        div {
+            class: "fixed inset-0 z-50 bg-bg/70 backdrop-blur-[1px] grid place-items-center p-6",
+            onclick: move |_| roll_ui.primary_confirm_session.set(None),
+            div {
+                class: "w-full max-w-[440px] rounded-2xl border border-line2 bg-panel p-5 shadow-2xl text-[12px] text-fg flex flex-col gap-3",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "flex items-center justify-between",
+                    span { class: "text-[14px] font-semibold text-fg-strong", "Set Primary Agent (Digital Twin)" }
+                    button {
+                        r#type: "button",
+                        class: "h-6 w-6 rounded hover:bg-raised text-muted hover:text-fg cursor-pointer",
+                        onclick: move |_| roll_ui.primary_confirm_session.set(None),
+                        "×"
+                    }
+                }
+                if loading() {
+                    div { class: "text-muted py-2", "Checking agent identity…" }
+                } else if let Some(err) = error_msg() {
+                    div { class: "rounded-lg border border-red/40 bg-red/10 p-3 text-red", "{err}" }
+                    div { class: "flex justify-end",
+                        button {
+                            r#type: "button",
+                            class: "h-7 px-3 rounded-lg border border-line2 bg-bg text-fg cursor-pointer",
+                            onclick: move |_| roll_ui.primary_confirm_session.set(None),
+                            "Close"
+                        }
+                    }
+                } else if let Some(ag) = candidate() {
+                    {
+                        let aid_go = ag.agent_id.clone();
+                        rsx! {
+                            div { class: "text-fg-dim",
+                                "Confirm setting this Registered Agent as your Primary Agent directly under Owner (You):"
+                            }
+                            div { class: "rounded-xl border border-line bg-bg/70 p-3 grid grid-cols-[72px_1fr] gap-y-1.5 text-[11.5px]",
+                                span { class: "text-muted", "Name" }
+                                span { class: "font-semibold text-fg-strong", "{ag.name}" }
+                                span { class: "text-muted", "Agent ID" }
+                                span { class: "font-mono text-fg", "{ag.agent_id}" }
+                                span { class: "text-muted", "Harness" }
+                                span { class: "font-mono text-fg", "{ag.default_provider.as_deref().unwrap_or(\"—\")}" }
+                                span { class: "text-muted", "Folder" }
+                                span { class: "font-mono text-fg break-all", "{ag.folder.as_deref().unwrap_or(\"—\")}" }
+                            }
+                            div { class: "flex items-center justify-end gap-2 pt-1",
+                                button {
+                                    r#type: "button",
+                                    class: "h-7 px-3 rounded-lg border border-line2 bg-bg text-fg cursor-pointer",
+                                    onclick: move |_| roll_ui.primary_confirm_session.set(None),
+                                    "Cancel"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "h-7 px-3.5 rounded-lg bg-blue text-accent-ink font-semibold cursor-pointer hover:brightness-110",
+                                    onclick: move |_| {
+                                        let aid = aid_go.clone();
+                                        spawn(async move {
+                                            match super::hierarchy_api::set_primary_agent(Some(&aid)).await {
+                                                Ok(_) => {
+                                                    roll_ui.primary_confirm_session.set(None);
+                                                    roll_ui.bump_refresh();
+                                                }
+                                                Err(e) => error_msg.set(Some(e.message)),
+                                            }
+                                        });
+                                    },
+                                    "Confirm Primary Agent"
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

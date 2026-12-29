@@ -974,6 +974,55 @@ pub fn readme_rename(folder: &Path, old: &str, new: &str, chat: &str) {
     let _ = write_atomic_beneath(root_fd.as_raw_fd(), "README.md", &s, true);
 }
 
+/// Update the display name shown on an existing mailbox line in `README.md` without changing the handle.
+pub fn readme_update_name(folder: &Path, name: &str, chat: &str) {
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return };
+    let Some(text) = read_text_beneath(folder, "README.md") else { return };
+    let needle = format!("`to-{name}/`");
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((head, end)) = mailboxes_section(&lines).filter(|&(h, e)| (h + 1..e).any(|i| lines[i].contains(&needle))) else {
+        return;
+    };
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if i > head && i < end && l.contains(&needle) {
+            out.push(format!("- `to-{name}/`: messages for the chat \"{chat}\" in the Editor (the Gateway Service delivers them)."));
+        } else {
+            out.push((*l).to_owned());
+        }
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    let _ = write_atomic_beneath(root_fd.as_raw_fd(), "README.md", &s, true);
+}
+
+/// Remove a mailbox entry from the `## Mailboxes` section of `README.md` (used after empty-dir cleanup).
+pub fn readme_remove(folder: &Path, name: &str) {
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return };
+    let Some(text) = read_text_beneath(folder, "README.md") else { return };
+    let needle = format!("`to-{name}/`");
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((head, end)) = mailboxes_section(&lines).filter(|&(h, e)| (h + 1..e).any(|i| lines[i].contains(&needle))) else {
+        return;
+    };
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if i > head && i < end && l.contains(&needle) {
+            continue;
+        }
+        out.push((*l).to_owned());
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    let _ = write_atomic_beneath(root_fd.as_raw_fd(), "README.md", &s, true);
+}
+
 /// The short mail back to a sender whose message was refused, in its mailbox. Answers its key.
 pub fn write_refusal(folder: &Path, sender: &str, receiver: &str, refused_file: &str) -> Option<String> {
     use std::os::fd::AsRawFd;
@@ -1113,6 +1162,199 @@ pub fn boxes(folder: &Path) -> Vec<String> {
     unsafe { libc::closedir(dirp) };
     v.sort();
     v
+}
+
+/// Count regular non-hidden `.md` files strictly beneath `folder/dir_rel` using
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and `fstatat(AT_SYMLINK_NOFOLLOW)`.
+/// Never opens any message file and never reads filenames/headers/bodies out of the directory.
+pub(crate) fn count_unread_md_beneath(folder: &Path, dir_rel: &str) -> usize {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::AsRawFd;
+    let Ok(root_fd) = open_mail_root(folder) else { return 0 };
+    let Ok(sub_fd) = openat2_beneath(
+        root_fd.as_raw_fd(),
+        dir_rel,
+        (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        0,
+    ) else {
+        return 0;
+    };
+    let dup_fd = unsafe { libc::fcntl(sub_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return 0;
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return 0;
+    }
+    let mut count = 0usize;
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if name.starts_with('.') || !name.ends_with(".md") {
+            continue;
+        }
+        let Ok(cname) = CString::new(name.as_str()) else {
+            continue;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                sub_fd.as_raw_fd(),
+                cname.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            count += 1;
+        }
+    }
+    unsafe { libc::closedir(dirp) };
+    count
+}
+
+/// Check whether `rel` strictly beneath `folder` is a real directory with zero symlinks along
+/// the path (`Ok(true)` = real dir exists, `Ok(false)` = not found, `Err` = symlink or non-dir).
+pub(crate) fn check_dir_real_beneath(folder: &Path, rel: &str) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let root_fd = match open_mail_root(folder) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match openat2_beneath(
+        root_fd.as_raw_fd(),
+        rel,
+        (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        0,
+    ) {
+        Ok(_fd) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensure single-component directory `dir_name` exists strictly beneath `folder` with no symlinks.
+pub(crate) fn ensure_dir_beneath_root(folder: &Path, dir_name: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let root_fd = open_mail_root(folder)?;
+    let _ = ensure_dir_beneath(root_fd.as_raw_fd(), dir_name)?;
+    Ok(())
+}
+
+/// Move single-component directory `from_dir` under `folder` into `folder/archive/<dest_name>`
+/// using no-symlinks-anywhere dirfd handles and `renameat2(..., RENAME_NOREPLACE)`.
+pub(crate) fn move_dir_to_archive_beneath(
+    folder: &Path,
+    from_dir: &str,
+    dest_name: &str,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    if from_dir.is_empty()
+        || from_dir.contains('/')
+        || from_dir == "."
+        || from_dir == ".."
+        || dest_name.is_empty()
+        || dest_name.contains('/')
+        || dest_name == "."
+        || dest_name == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid directory name for archive move",
+        ));
+    }
+    let root_fd = open_mail_root(folder)?;
+    let archive_fd = ensure_dir_beneath(root_fd.as_raw_fd(), "archive")?;
+    let from_c = CString::new(from_dir)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid source dir"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            root_fd.as_raw_fd(),
+            from_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "source mailbox path is not a real directory",
+        ));
+    }
+    let dest_c = CString::new(dest_name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dest dir"))?;
+    renameat2_noreplace(root_fd.as_raw_fd(), &from_c, archive_fd.as_raw_fd(), &dest_c)
+}
+
+/// Undo an archive move by moving `folder/archive/<dest_name>` back to `folder/<from_dir>`
+/// strictly via no-symlinks dirfd handles and `renameat2(..., RENAME_NOREPLACE)`.
+pub(crate) fn restore_dir_from_archive_beneath(
+    folder: &Path,
+    dest_name: &str,
+    from_dir: &str,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    if from_dir.is_empty()
+        || from_dir.contains('/')
+        || from_dir == "."
+        || from_dir == ".."
+        || dest_name.is_empty()
+        || dest_name.contains('/')
+        || dest_name == "."
+        || dest_name == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid directory name for archive restore",
+        ));
+    }
+    let root_fd = open_mail_root(folder)?;
+    let archive_fd = openat2_beneath(
+        root_fd.as_raw_fd(),
+        "archive",
+        (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        0,
+    )?;
+    let dest_c = CString::new(dest_name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dest dir"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            archive_fd.as_raw_fd(),
+            dest_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "archived mailbox path is not a real directory",
+        ));
+    }
+    let from_c = CString::new(from_dir)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid source dir"))?;
+    renameat2_noreplace(archive_fd.as_raw_fd(), &dest_c, root_fd.as_raw_fd(), &from_c)
 }
 
 #[cfg(test)]

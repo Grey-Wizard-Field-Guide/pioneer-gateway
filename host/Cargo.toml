@@ -20,6 +20,9 @@ feat-slot-diagnostics = { path = "../feat-slot-diagnostics" }
 feat-roll = { path = "../feat-roll" }
 feat-zoom = { path = "../feat-zoom" }
 feat-roundtable = { path = "../feat-roundtable" }
+feat-hub = { path = "../feat-hub" }
+pioneer-hub-server = { path = "../crates/pioneer-hub-server", features = ["epic-filter", "hub_copyable_ids", "start_here", "project_setup", "skeptic_gate", "diagrams", "component_setup", "release_setup", "deep_links", "task_edit", "doc_archive", "priority_ranking", "hub_workflow_clarity", "release_completion"] }
+tower = { version = "=0.5.3", features = ["util"] }
 # The agents: the interface, and the list of agents generated from the agent crates (`agents/generate.py`); the
 # Gateway names no agent crate.
 agent-slots = { path = "../agent-slots" }

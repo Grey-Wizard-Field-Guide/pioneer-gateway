@@ -217,12 +217,16 @@ fn by_clean_core(
                 &worktrees,
                 true,
             );
+            let strict_comms = crate::features::teams_comms::session_in_strict_comms_team(
+                &host.state_dir,
+                chat,
+            );
             owned_model = crate::sandbox::SessionAccessModel::for_session_with_devices(
                 folder_path,
                 &worktrees,
                 sb_ctx.footprint_rw,
                 sb_ctx.footprint_ro,
-                Some(&host.mail_cfg.folder),
+                (!strict_comms).then_some(host.mail_cfg.folder.as_path()),
                 &state.disk_grants,
                 &state.projects,
                 &home,
@@ -740,6 +744,20 @@ impl AgentConnection {
         open: Open,
         alias: Option<Alias>,
     ) -> Result<(Self, SessionEntry), AgentError> {
+        Self::start_with_strict_comms(spec, folder, host, open, alias, false).await
+    }
+
+    /// Start the agent with an optional strict-Team communication isolation override (used when
+    /// launching a brand-new Roll session for an agent belonging to a `strict_comms: true` Team
+    /// so Landlock omits the shared mailbox folder on the very first spawn).
+    pub async fn start_with_strict_comms(
+        spec: &AgentSpec,
+        folder: &Folder,
+        host: Arc<HostState>,
+        open: Open,
+        alias: Option<Alias>,
+        strict_comms_override: bool,
+    ) -> Result<(Self, SessionEntry), AgentError> {
         // The person's own agent missing or too old: it is never started (its adapter would start its
         // bundled copy instead).
         if let Some(why) = spec.entry.availability.install_words() {
@@ -1009,7 +1027,7 @@ impl AgentConnection {
             }
         };
 
-        // `agent-build-governance` (0.1.2, ON in Test, OFF in Prod):
+        // `agent-build-governance`:
         // Mount `<data>/cache/shims` READ_EXEC, prepend it to PATH, mint a narrow per-session
         // build-slot token, apply lean dev/test debug info & optional mold linker, and compute
         // dynamic active-agent fallback jobs. Flag OFF preserves 100% legacy spawn parity.
@@ -1022,6 +1040,8 @@ impl AgentConnection {
             SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let mut build_token_guard: Option<Arc<BuildSessionGuard>> = None;
+        let mut sccache_lease: Option<crate::sccache_pool::SccacheSessionLease> = None;
+        let mut sccache_u_dir: Option<std::path::PathBuf> = None;
         if gov_on {
             {
                 let gov_mgr = Arc::clone(&host.governance);
@@ -1035,6 +1055,87 @@ impl AgentConnection {
             if gov_settings.use_mold {
                 if let Some(mold_abs) = host.governance.mold_path() {
                     crate::governance::apply_mold_rustflags(&mut launch_envs, mold_abs);
+                }
+            }
+            // Wave 2 (`rust-project-sccache`): attach session to kernel-confined per-project
+            // `sccache` daemon when enabled & host confinement is verified. Fails closed cleanly
+            // to Wave 1 per-session isolation on any error or non-git folder.
+            if host.flag_on(wire::devflags::RUST_PROJECT_SCCACHE)
+                && gov_settings.rust_project_sccache_enabled
+                && host.governance.sccache_confinement_ready
+                && !folder.path.trim().is_empty()
+            {
+                let pool = Arc::clone(&host.sccache_pool);
+                let gov_mgr = Arc::clone(&host.governance);
+                let gov_cfg = gov_settings.clone();
+                let pkey = provisional_key.clone();
+                let wt = std::path::PathBuf::from(&folder.path);
+                // Collect authorized folders belonging to the SAME registered Pioneer project
+                // as `wt` so cross-project worktree attachment is impossible.
+                let canon_wt = crate::sandbox::resolve_path_strict(&wt);
+                let mut authorized_roots = vec![canon_wt.clone()];
+                if let Ok(ws) = host.workspace.lock() {
+                    for proj in &ws.store.projects {
+                        let proj_canons: Vec<std::path::PathBuf> = proj
+                            .folders
+                            .iter()
+                            .filter(|f| !f.is_empty())
+                            .map(|f| crate::sandbox::resolve_path_strict(std::path::Path::new(f)))
+                            .collect();
+                        if proj_canons
+                            .iter()
+                            .any(|r| canon_wt == *r || canon_wt.starts_with(r))
+                        {
+                            for r in proj_canons {
+                                if !authorized_roots.contains(&r) {
+                                    authorized_roots.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+                match tokio::task::spawn_blocking(move || {
+                    pool.attach_session(&pkey, &wt, &authorized_roots, &gov_mgr, &gov_cfg)
+                })
+                .await
+                {
+                    Ok(Ok(Some(lease))) => {
+                        let scc_str = lease.sccache_bin.display().to_string();
+                        launch_envs.insert("RUSTC_WRAPPER".to_owned(), scc_str.clone());
+                        launch_envs.insert("CARGO_BUILD_RUSTC_WRAPPER".to_owned(), scc_str);
+                        launch_envs.insert(
+                            "SCCACHE_SERVER_UDS".to_owned(),
+                            lease.socket_path.display().to_string(),
+                        );
+                        launch_envs.insert(
+                            "SCCACHE_CONF".to_owned(),
+                            lease.empty_conf.display().to_string(),
+                        );
+                        // Keep each session's own `TMPDIR` untouched for all non-Cargo tools;
+                        // `pioneer-cargo-shim` scopes `TMPDIR = PIONEER_SCCACHE_TMPDIR` (a private
+                        // per-session subdir under `p/<hash8>/tmp/<session_key>/`) strictly to
+                        // `cargo` invocations while `SCCACHE_SERVER_UDS` is reachable, so sibling
+                        // sessions never share temp files and both daemon-cached `lib` crates and
+                        // client-compiled `bin` crates work cleanly.
+                        launch_envs.insert(
+                            "PIONEER_SCCACHE_TMPDIR".to_owned(),
+                            lease.tmp_dir.display().to_string(),
+                        );
+                        launch_envs.insert("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+                        launch_envs.remove("SCCACHE_DIR");
+                        if !fp.rw_paths.contains(&lease.tmp_dir) {
+                            fp.rw_paths.push(lease.tmp_dir.clone());
+                        }
+                        sccache_u_dir = Some(lease.socket_dir.clone());
+                        sccache_lease = Some(lease);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("sccache_pool: degrading session to Wave 1 isolation ({e})");
+                    }
+                    Err(e) => {
+                        eprintln!("sccache_pool: attach join error ({e}); degrading to Wave 1");
+                    }
                 }
             }
             let shim_active = host.governance.rust_detected
@@ -1087,6 +1188,7 @@ impl AgentConnection {
                     Some(token),
                     Arc::clone(&host.governance),
                     provisional_key.clone(),
+                    sccache_lease.take(),
                 )));
             } else {
                 // Shim unavailable or Rust not detected: leave PATH untouched and apply dynamic fallback jobs.
@@ -1108,6 +1210,7 @@ impl AgentConnection {
                     None,
                     Arc::clone(&host.governance),
                     provisional_key.clone(),
+                    sccache_lease.take(),
                 )));
             }
         }
@@ -1127,12 +1230,24 @@ impl AgentConnection {
                     crate::perms::effective_devices_for_folder(s, folder_path, &worktrees, true),
                 )
             };
+            let mut strict_candidates: Vec<&str> = Vec::new();
+            if let Some(ref al) = alias {
+                strict_candidates.push(al.chat.0.as_ref());
+            }
+            if let Open::Load(ref sid) = open {
+                strict_candidates.push(sid.0.as_ref());
+            }
+            let strict_comms = strict_comms_override
+                || crate::features::teams_comms::any_session_in_strict_comms_team(
+                    &host.state_dir,
+                    &strict_candidates,
+                );
             let access_model = crate::sandbox::SessionAccessModel::for_session_with_devices(
                 folder_path,
                 &worktrees,
                 &fp.rw_paths,
                 &fp.ro_paths,
-                Some(&host.mail_cfg.folder),
+                (!strict_comms).then_some(host.mail_cfg.folder.as_path()),
                 &disk_grants,
                 &projects,
                 &home,
@@ -1174,6 +1289,9 @@ impl AgentConnection {
                 }
             }
             profile.dbus_proxy_socket = host.sandbox.dbus_proxy_socket();
+            if let Some(ref u_dir) = sccache_u_dir {
+                profile.resolve_unix_only_dirs.push(u_dir.clone());
+            }
             match host.sandbox.wrap_command(&profile, &host.state_dir, std::path::Path::new(program), &launch_args) {
                 Ok((wrapped_prog, wrapped_args)) => {
                     if host.sandbox.info.kind != wire::perms::SandboxKind::None {
@@ -1856,6 +1974,7 @@ struct BuildSessionGuard {
     governance: Arc<crate::governance::GovernanceManager>,
     provisional_key: String,
     bound_session: Mutex<Option<String>>,
+    _sccache_lease: Option<crate::sccache_pool::SccacheSessionLease>,
 }
 
 impl BuildSessionGuard {
@@ -1864,6 +1983,7 @@ impl BuildSessionGuard {
         token: Option<String>,
         governance: Arc<crate::governance::GovernanceManager>,
         provisional_key: String,
+        sccache_lease: Option<crate::sccache_pool::SccacheSessionLease>,
     ) -> Self {
         Self {
             pool,
@@ -1871,6 +1991,7 @@ impl BuildSessionGuard {
             governance,
             provisional_key,
             bound_session: Mutex::new(None),
+            _sccache_lease: sccache_lease,
         }
     }
 

@@ -1,0 +1,14 @@
+[package]
+name = "pioneer-hub-contract"
+description = "Pure Rust domain model, event records, API views, query filters, and structural invariant validator for Pioneer Hub."
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+
+[features]
+task_edit = []

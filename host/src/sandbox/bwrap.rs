@@ -38,12 +38,20 @@ pub fn wrap_command(
         "--tmpfs".to_owned(),
         "/run".to_owned(),
     ];
-    if Path::new("/run/systemd/resolve").exists() {
+    if profile.deny_network {
+        out.push("--unshare-net".to_owned());
+        out.extend(["--unsetenv".to_owned(), "XDG_RUNTIME_DIR".to_owned()]);
+    }
+    if !profile.deny_network && Path::new("/run/systemd/resolve").exists() {
         out.extend([
             "--ro-bind".to_owned(),
             "/run/systemd/resolve".to_owned(),
             "/run/systemd/resolve".to_owned(),
         ]);
+    }
+    for u_dir in &profile.resolve_unix_only_dirs {
+        let s = u_dir.display().to_string();
+        out.extend(["--ro-bind".to_owned(), s.clone(), s]);
     }
     let is_excluded_compiler_cache = |p: &Path| -> bool {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -172,6 +180,8 @@ mod tests {
             read_write_paths: Vec::new(),
             hidden_paths: Vec::new(),
             dbus_proxy_socket: None,
+            resolve_unix_only_dirs: Vec::new(),
+            deny_network: false,
         };
         let (_, args1) = wrap_command(Path::new("/usr/bin/bwrap"), &profile_rules, Path::new("/bin/true"), &[]);
         assert!(
@@ -195,6 +205,8 @@ mod tests {
             ],
             hidden_paths: Vec::new(),
             dbus_proxy_socket: None,
+            resolve_unix_only_dirs: Vec::new(),
+            deny_network: false,
         };
         let (_, args2) = wrap_command(Path::new("/usr/bin/bwrap"), &profile_fallback, Path::new("/bin/true"), &[]);
         assert!(
@@ -234,6 +246,8 @@ mod tests {
             read_write_paths: Vec::new(),
             hidden_paths: Vec::new(),
             dbus_proxy_socket: Some(proxy_sock.clone()),
+            resolve_unix_only_dirs: Vec::new(),
+            deny_network: false,
         };
         let (_, args_ok) = wrap_command(Path::new("/usr/bin/bwrap"), &prof_ok, Path::new("/bin/true"), &[]);
         let sock_s = proxy_sock.display().to_string();
@@ -268,6 +282,8 @@ mod tests {
                 read_write_paths: Vec::new(),
                 hidden_paths: Vec::new(),
                 dbus_proxy_socket: bad.clone(),
+                resolve_unix_only_dirs: Vec::new(),
+                deny_network: false,
             };
             let (_, args_bad) =
                 wrap_command(Path::new("/usr/bin/bwrap"), &prof_bad, Path::new("/bin/true"), &[]);
@@ -292,6 +308,8 @@ mod tests {
             read_write_paths: Vec::new(),
             hidden_paths: Vec::new(),
             dbus_proxy_socket: None,
+            resolve_unix_only_dirs: Vec::new(),
+            deny_network: false,
         };
         let (_, args) = wrap_command(Path::new("/usr/bin/bwrap"), &prof, Path::new("/bin/true"), &[]);
         assert!(args.iter().any(|a| a == "--unshare-pid"), "missing --unshare-pid: {args:?}");

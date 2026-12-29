@@ -52,7 +52,7 @@ changing them.
 
 ## Opening the Editor over SSH or from another machine
 
-Pioneer 0.1.2 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
+Pioneer 0.1.3 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
 same-origin browser headers so external websites cannot connect.
 
 | What you see | Cause | Fix |
@@ -110,7 +110,7 @@ If an agent is installed outside your login shell's `PATH`, see
 
 ## OS file protection and Permission denied
 
-OS file protection is optional and off by default in Pioneer 0.1.2. When OS file protection is enabled in
+OS file protection is optional and off by default in Pioneer 0.1.3. When OS file protection is enabled in
 [Settings › Permissions](11-settings.md#permissions), Pioneer confines enabled agents and project services with Linux
 Landlock and a filtered `xdg-dbus-proxy` session bus.
 

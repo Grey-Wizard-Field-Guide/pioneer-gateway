@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod display_host;
+pub mod hub;
 pub mod input_bus;
 pub mod keymap;
 pub mod roll;
@@ -23,6 +24,7 @@ pub fn registered_feature_panes() -> &'static [&'static display_host::FeaturePan
     &[
         &roundtable::ROUND_TABLE_PANE,
         &roll::AGENT_ROSTER_PANE,
+        &hub::PIONEER_HUB_PANE,
     ]
 }
 

@@ -166,6 +166,24 @@ pub const PROJECT_FIRST_WORKSPACES: &str = "project-first-workspaces";
 /// Gateway-managed Linux agent resource limits, Rust build queueing, and Settings throttle controls.
 pub const AGENT_BUILD_GOVERNANCE: &str = "agent-build-governance";
 
+/// Opt-in Agent Teams, Interactive 2D Org & Workflow Canvas, and Crew Request prototype
+/// (off by default).
+pub const AGENT_TEAMS_PREVIEW: &str = "agent-teams-preview";
+
+/// Unified Agent Identity: two-way Agent/chat rename & icon sync, stale-rules alerts,
+/// first-class mailbox history & stray cleanup, and shut-down chat registration.
+pub const UNIFIED_AGENT_IDENTITY: &str = "unified-agent-identity";
+
+/// Opt-in kernel-confined per-project shared Rust compile cache (`sccache`) across sibling worktrees.
+pub const RUST_PROJECT_SCCACHE: &str = "rust-project-sccache";
+
+/// Opt-in Pioneer Hub embedded workspace pane prototype (off by default).
+pub const PIONEER_HUB_PREVIEW: &str = "pioneer-hub-preview";
+
+/// Focused contextual right-click menus with keyboard/viewport-aware flyout submenus,
+/// never-silent chat registration, and Agent Roster row context menus.
+pub const CONTEXT_MENU_RETHINK: &str = "context-menu-rethink";
+
 /// Every shared flag known to this build (one entry per line to keep parallel merges conflict-free).
 pub const KNOWN: &[FlagSpec] = &[
     FlagSpec { name: MAIL_SIGNED_BY_ITS_MAILBOX, label: "Mail signed by its mailbox", summary: "Every delivered mail tells its chat the mailbox it holds, unheld mail returns to its sender once, and unsigned mail is listed until dismissed.", tier: FlagTier::Graduated, owner_story: "core-0.1.0", surface: &[UiSurface::Background], conflicts_with: &[] },
@@ -190,6 +208,11 @@ pub const KNOWN: &[FlagSpec] = &[
     FlagSpec { name: MEMORY_BACKUP_UI, label: "Memory Backup & Storage Health", summary: "One-click and automatic daily local Memory snapshots, storage health alerts, and a guided offline CLI restore drawer in Settings › Memory.", tier: FlagTier::Graduated, owner_story: "memory-backup-ui", surface: &[UiSurface::Settings], conflicts_with: &[] },
     FlagSpec { name: PROJECT_FIRST_WORKSPACES, label: "Project-first workspaces", summary: "Retires the Everything tab in favor of a normal editable Default project, adds Safe-Share zero-tab empty state and quiet hidden-approval eye indicator, and enables cross-project scope controls.", tier: FlagTier::Graduated, owner_story: "project-first-workspaces", surface: &[UiSurface::TopBar, UiSurface::Sidebar, UiSurface::WorkspacePane, UiSurface::Overlay], conflicts_with: &[] },
     FlagSpec { name: AGENT_BUILD_GOVERNANCE, label: "Agent build resource limits", summary: "Keeps heavy agent builds from slowing down your desktop using Linux CPU, memory, and swap caps, automatic Rust build queueing, and Quiet / Balanced / Fast presets in Settings.", tier: FlagTier::Prototype, owner_story: "agent-build-governance", surface: &[UiSurface::Settings, UiSurface::Background], conflicts_with: &[] },
+    FlagSpec { name: AGENT_TEAMS_PREVIEW, label: "Agent Teams & Org Canvas", summary: "Per-project Delegate Teams, flat cross-project Consultants, an interactive 2D Org & Workflow Canvas inside Agent Roster, Blueprint stencils, and owner-approved supervisor team-edit proposals.", tier: FlagTier::Prototype, owner_story: "agent-teams-preview", surface: &[UiSurface::WorkspacePane, UiSurface::Overlay, UiSurface::Background], conflicts_with: &[] },
+    FlagSpec { name: UNIFIED_AGENT_IDENTITY, label: "Unified Agent Identity", summary: "Keeps Agent name, icon, active chat, mailbox history, stray cleanup, and Rules edited alerts unified under one durable Registered Agent record.", tier: FlagTier::Prototype, owner_story: "unified-agent-identity", surface: &[UiSurface::WorkspacePane, UiSurface::Sidebar, UiSurface::Overlay], conflicts_with: &[] },
+    FlagSpec { name: RUST_PROJECT_SCCACHE, label: "Shared project Rust cache", summary: "Shares compiled Rust crates across sibling worktrees of the same project using a kernel-confined per-project sccache daemon.", tier: FlagTier::Prototype, owner_story: "rust-project-sccache", surface: &[UiSurface::Settings, UiSurface::Background], conflicts_with: &[] },
+    FlagSpec { name: PIONEER_HUB_PREVIEW, label: "Pioneer Hub", summary: "Open an existing Pioneer Hub planning board in a workspace pane. It cannot create a new board, so it is only useful if you already have a Hub folder.", tier: FlagTier::Prototype, owner_story: "pioneer-hub-preview", surface: &[UiSurface::WorkspacePane, UiSurface::Sidebar, UiSurface::Settings], conflicts_with: &[] },
+    FlagSpec { name: CONTEXT_MENU_RETHINK, label: "Contextual right-click menus", summary: "Collapses chat and pane right-click menus into 10 focused rows with keyboard and viewport-aware flyout submenus, enables Register as Agent on shut-down chats, removes misplaced sidebar clutter, and adds right-click menus to Agent Roster rows.", tier: FlagTier::Prototype, owner_story: "context-menu-rethink", surface: &[UiSurface::Sidebar, UiSurface::WorkspacePane, UiSurface::Overlay], conflicts_with: &[] },
 ];
 
 /// Shared graduated flags enabled by default on clean installs (when `PIONEER_CHAT_DEV_FLAGS` is unset

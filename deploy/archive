@@ -7,6 +7,7 @@
 #   gateway-<version>-<arch>.tar.zst   per machine type; unpacks to gateway/ (the install puts it in ~/.pioneer/bin/):
 #       bin/agent-chat-host            the Gateway Service (cargo --release --locked), built against glibc 2.39
 #       page/                          the Editor's page (dx bundle, web; the same for every machine type)
+#       hub-ui/                        the embedded Pioneer Hub interface (wasm bundle; the same for every machine type)
 #       agents.toml                    the ACP adapters this release runs and each agent's minimum (agents/agents.toml, generated)
 #       settings-list.toml             the Gateway Service's settings list (host/settings-list.toml)
 #       systemd/pioneer-gateway.service  the service file, used as shipped
@@ -185,6 +186,8 @@ for arch in "${ARCHS[@]}"; do
     install -m 755 "$shim" "$G/shims/cargo"
     strip --strip-debug "$G/shims/cargo" 2>/dev/null || true
     cp -a chat/dist/public "$G/page"
+    [[ -f crates/pioneer-hub-ui/dist/index.html ]] || die "archive: crates/pioneer-hub-ui/dist/index.html is missing (build.sh did not produce hub-ui)"
+    cp -a crates/pioneer-hub-ui/dist "$G/hub-ui"
     install -m 644 agents/agents.toml "$G/agents.toml"
     install -m 644 host/settings-list.toml "$G/settings-list.toml"
     install -m 644 deploy/systemd/pioneer-gateway.service "$G/systemd/pioneer-gateway.service"

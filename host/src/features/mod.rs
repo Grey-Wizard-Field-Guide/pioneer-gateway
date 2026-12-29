@@ -5,10 +5,16 @@
 //! dedicated mutex with atomic temp-file + `fs::rename` persistence, constructs narrow read-only
 //! [`feature_slots::HostDoors`] snapshots, and routes isolated prototype handlers cleanly.
 
+pub mod hierarchy_adapter;
+pub mod hub_adapter;
 pub mod roll_adapter;
 pub mod roll_draft;
 pub mod roll_harness;
+pub mod roster_proposal_adapter;
 pub mod roundtable_adapter;
+pub mod teams_adapter;
+pub mod teams_comms;
+pub(crate) mod unified_identity;
 
 use std::{
     collections::BTreeMap,
@@ -95,6 +101,7 @@ impl HostDoors for ScopedHostDoors {
 static SLOT_DIAGNOSTICS: feat_slot_diagnostics::SlotDiagnosticsFeature =
     feat_slot_diagnostics::SlotDiagnosticsFeature;
 static ROLL_FEATURE: feat_roll::RollFeature = feat_roll::RollFeature;
+static HUB_FEATURE: feat_hub::HubFeature = feat_hub::HubFeature;
 
 fn handler_for(flag: &str) -> Option<&'static dyn FeatureHandler> {
     match flag {
@@ -102,22 +109,29 @@ fn handler_for(flag: &str) -> Option<&'static dyn FeatureHandler> {
         wire::devflags::ROLL_AGENT_PREVIEW => Some(&ROLL_FEATURE),
         wire::devflags::WORKSPACE_ZOOM => Some(feat_zoom::handler()),
         wire::devflags::ROUND_TABLE_2D => Some(feat_roundtable::handler()),
+        wire::devflags::PIONEER_HUB_PREVIEW => Some(&HUB_FEATURE),
         _ => None,
     }
 }
 
 /// Feature-owned HTTP sub-routes merged into the Gateway router.
 pub(crate) fn feature_routes() -> axum::Router<Arc<HostState>> {
-    roundtable_adapter::routes()
+    roundtable_adapter::routes().merge(hub_adapter::routes())
 }
 
 /// Notify feature adapters whenever live prototype flags change.
-pub(crate) fn on_prototype_flags_changed(keys: &[String]) {
+pub(crate) fn on_prototype_flags_changed(state: &HostState, keys: &[String]) {
     if keys
         .iter()
         .any(|k| k == "prototype.round-table-2d")
     {
         roundtable_adapter::on_settings_or_flag_changed();
+    }
+    if keys
+        .iter()
+        .any(|k| k == "prototype.pioneer-hub-preview")
+    {
+        hub_adapter::on_flag_changed(state);
     }
 }
 
@@ -156,6 +170,12 @@ pub async fn dispatch_call(
     // 2. Host-coordinated prototype adapters (strictly gated by require_flag above).
     if req.flag == wire::devflags::ROLL_AGENT_PREVIEW {
         return roll_adapter::dispatch(state, req).await;
+    }
+    if req.flag == wire::devflags::AGENT_TEAMS_PREVIEW {
+        return teams_adapter::dispatch(state, req).await;
+    }
+    if req.flag == wire::devflags::PIONEER_HUB_PREVIEW {
+        return hub_adapter::dispatch(state, req).await;
     }
 
     let handler = handler_for(&req.flag).ok_or_else(|| FeatureError::UnknownFeature {

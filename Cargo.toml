@@ -13,7 +13,18 @@
 #   feat-*        — one crate per prototype feature, depending only on feature-slots
 [workspace]
 resolver = "3"
-members = ["wire", "host", "chat", "agents", "agent-*", "feature-slots", "feat-*"]
+members = [
+    "wire",
+    "host",
+    "chat",
+    "agents",
+    "agent-*",
+    "feature-slots",
+    "feat-*",
+    "crates/pioneer-hub-contract",
+    "crates/pioneer-hub-server",
+]
+exclude = ["crates/pioneer-hub-ui"]
 
 [workspace.dependencies]
 agent-client-protocol-schema = { version = "=1.24.0", default-features = false, features = ["unstable_end_turn_token_usage", "unstable_session_fork", "unstable_session_options", "unstable_session_status", "unstable_quota", "unstable_llm_providers"] }

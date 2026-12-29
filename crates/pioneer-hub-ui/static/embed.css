@@ -1,0 +1,18 @@
+/* Boot error fallback and ?embed=1 presentation inside Pioneer Editor. */
+.boot-error {
+  padding: 24px;
+  color: #f7768e;
+  font-family: monospace;
+}
+
+.hub-embed .topbar .brand,
+.hub-embed #projectSelect {
+  display: none;
+}
+
+.hub-embed .topbar {
+  min-height: 38px;
+  height: auto;
+  padding: 4px 10px;
+  gap: 6px;
+}

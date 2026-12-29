@@ -71,15 +71,16 @@ pub enum Section {
     Keyboard,
     Memory,
     Messaging,
+    Hub,
     Gateway,
     Prototypes,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 17] = [
+    pub const ALL: [Section; 18] = [
         Section::Harnesses, Section::Agents, Section::Folders, Section::Approvals, Section::Permissions, Section::Appearance, Section::Folding, Section::Chat, Section::SafeShare,
-        Section::Dictation, Section::Notifications, Section::Keyboard, Section::Memory, Section::Messaging, Section::Gateway, Section::Prototypes,
+        Section::Dictation, Section::Notifications, Section::Keyboard, Section::Memory, Section::Messaging, Section::Hub, Section::Gateway, Section::Prototypes,
         Section::About,
     ];
 
@@ -100,6 +101,7 @@ impl Section {
             Section::Keyboard => "keyboard",
             Section::Memory => "memory",
             Section::Messaging => "messaging",
+            Section::Hub => "hub",
             Section::Gateway => "gateway",
             Section::Prototypes => "prototypes",
             Section::About => "about",
@@ -122,6 +124,7 @@ impl Section {
             Section::Keyboard => "Keyboard",
             Section::Memory => "Memory",
             Section::Messaging => "Messaging",
+            Section::Hub => "Pioneer Hub",
             Section::Gateway => "Remote access",
             Section::Prototypes => "Prototypes",
             Section::About => "About",
@@ -174,6 +177,8 @@ pub enum PageAction {
     SettingsAt(Section),
     /// Open or focus the Agent Roster workspace pane (strictly while `roll-agent-preview` is on).
     OpenAgentRoster,
+    /// Open or focus the Pioneer Hub workspace pane (strictly while `pioneer-hub-preview` is on).
+    OpenPioneerHub,
     /// Text sizes, all three together: `Ctrl +`, `Ctrl −`, `Ctrl 0`.
     TextBigger,
     TextSmaller,

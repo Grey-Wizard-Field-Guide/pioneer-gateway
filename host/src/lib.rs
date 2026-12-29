@@ -31,6 +31,7 @@ pub mod title;
 pub mod frame;
 pub mod git;
 pub mod governance;
+pub mod sccache_pool;
 pub mod heat;
 pub mod links;
 pub mod guard;

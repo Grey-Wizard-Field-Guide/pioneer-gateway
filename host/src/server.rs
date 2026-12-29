@@ -310,6 +310,8 @@ pub struct HostState {
     /// Sessions whose agent is loading them (`session/load`, transcript or not): what it replays is
     /// history, so an agent it says finished is never counted as finished unseen.
     loading: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Per-Gateway anti-spam & refusal-pause tracker for `crew_request` / `propose_team_edit`.
+    pub(crate) team_requests: std::sync::Mutex<crate::features::teams_comms::TeamRequestTracker>,
     /// The chats each connected page shows now, by its connection (`host/showing_chats`).
     showing: std::sync::Mutex<HashMap<u64, std::collections::HashSet<String>>>,
     page_ids: AtomicU64,
@@ -389,6 +391,8 @@ pub struct HostState {
     pub build_queue: Arc<crate::build_queue::LocalBuildPool>,
     /// Gateway-managed Linux resource slice, per-agent scopes, and Rust/mold/sccache detection.
     pub governance: Arc<crate::governance::GovernanceManager>,
+    /// Gateway-managed kernel-confined per-project `sccache` daemon pool (`rust-project-sccache`).
+    pub sccache_pool: Arc<crate::sccache_pool::ProjectSccachePool>,
     /// Option B runtime `<data>/cache/shims` directory populated by `sync_cache_shims` at startup
     /// (`None` when running from a working tree or when `shims/cargo` is absent/unverified).
     pub cache_shims_dir: Option<PathBuf>,
@@ -412,6 +416,8 @@ pub struct HostState {
     pub infra_ports: crate::bootstrap::InfraPorts,
     /// Whether this Gateway was started with `--dev`.
     pub dev_mode: bool,
+    /// Lazily mounted in-process Pioneer Hub instance (`pioneer-hub-preview`).
+    pub(crate) hub_mount: crate::features::hub_adapter::HubMountSlot,
     /// Lock-order invariant: acquire `mail_lock.lock().await` -> `HostState.mail` -> `FEATURE_STORE_LOCK` -> `ROLLING_AGENTS`.
     pub(crate) mail: std::sync::Mutex<crate::mail::Records>,
     pub(crate) mail_lock: tokio::sync::Mutex<()>,
@@ -908,6 +914,14 @@ impl HostState {
 
     pub fn new(cfg: &HostConfig) -> Arc<Self> {
         crate::sandbox::register_gateway_state_dir(&cfg.state_dir);
+        // Reconcile any incomplete crash-safe Agent Roster disk-move journal before loading
+        // RollStore or mail::Records so disk and stores always start consistent.
+        if let Err(e) = crate::features::roster_proposal_adapter::reconcile_roster_apply_journal(
+            &cfg.state_dir,
+            &cfg.mail.folder,
+        ) {
+            eprintln!("roster-apply-journal: startup reconciliation warning: {e}");
+        }
         // Clean up any vestigial icon-pending queue from older installs (icons stay strictly local).
         let _ = std::fs::remove_file(cfg.state_dir.join("memory-icons-pending.json"));
         let (to_page, _) = broadcast::channel(1024);
@@ -929,6 +943,17 @@ impl HostState {
             &cfg.config_home,
             &initial_gov_settings,
             initial_gov_on,
+        ));
+        let sccache_pool = Arc::new(crate::sccache_pool::ProjectSccachePool::new(
+            &cfg.state_dir,
+            &cfg.config_home,
+            governance.sccache_path.clone(),
+            governance.mold_path.clone(),
+            crate::sccache_pool::ConfinementProbe {
+                ready: governance.sccache_confinement_ready,
+                bwrap_unshare_net: governance.sccache_bwrap_net,
+                reason: governance.sccache_unavailable_reason.clone(),
+            },
         ));
         let initial_limits = governance.effective_limits(&initial_gov_settings);
         let dev_flags = Arc::new(std::sync::RwLock::new(initial_flags));
@@ -995,6 +1020,7 @@ impl HostState {
             search_ids: AtomicU64::new(1),
             replaying: std::sync::Mutex::new(Default::default()),
             loading: std::sync::Mutex::new(Default::default()),
+            team_requests: std::sync::Mutex::new(Default::default()),
             showing: std::sync::Mutex::new(HashMap::new()),
             page_ids: AtomicU64::new(1),
             sessions_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -1043,6 +1069,7 @@ impl HostState {
                 initial_limits.jobs_per_build as usize,
             ),
             governance,
+            sccache_pool,
             cache_shims_dir: crate::agent::sync_cache_shims(&cfg.root, &cfg.state_dir),
             vis: crate::vis::Vis::default(),
             mail_cfg: cfg.mail.clone(),
@@ -1052,6 +1079,7 @@ impl HostState {
                 .map(|b| b.infra_ports)
                 .unwrap_or_default(),
             dev_mode: cfg.dev,
+            hub_mount: crate::features::hub_adapter::HubMountSlot::new(cfg.page_dir.clone(), cfg.addr.port()),
             mail: std::sync::Mutex::new(crate::mail::Records::load(&cfg.state_dir)),
             mail_lock: tokio::sync::Mutex::new(()),
             steer_mail: std::sync::Mutex::new(HashMap::new()),
@@ -3021,6 +3049,27 @@ impl HostState {
         window.is_some_and(|w| self.workspace.lock().unwrap().store.safe_share_on(w))
     }
 
+    /// True if any currently connected live Editor window has Privacy Mode enabled
+    /// (ignores closed/historical window records persisted in `workspace.json`).
+    pub(crate) fn any_live_window_safe_share(&self) -> bool {
+        let live: Vec<String> = self.open_windows.lock().unwrap().keys().cloned().collect();
+        if live.is_empty() {
+            return false;
+        }
+        let w = self.workspace.lock().unwrap();
+        live.iter().any(|id| w.store.safe_share_on(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_open_window(&self, window: &str, open: bool) {
+        let mut ow = self.open_windows.lock().unwrap();
+        if open {
+            ow.insert(window.to_owned(), 1);
+        } else {
+            ow.remove(window);
+        }
+    }
+
     /// If a direct symlink `home/<entry_name>` points to `<prefix><home>/<entry_name>` (e.g.
     /// `/home/alice/Projects -> /srv/vol/home/alice/Projects`), return `<prefix><home>`.
     /// Returns `None` for unrelated symlink targets like `/home/alice/work -> /opt/work`.
@@ -4199,22 +4248,34 @@ impl HostState {
         let pfw_changed = keys.iter().any(|k| k == &pfw_key);
         if keys.iter().any(|k| k.starts_with("prototype.")) {
             self.sync_prototype_flags(keys);
-            crate::features::on_prototype_flags_changed(keys);
+            crate::features::on_prototype_flags_changed(self, keys);
             broadcast_registry = true;
+        }
+        // Check updated Prototype flag AFTER `sync_prototype_flags` so toggling
+        // `prototype.rust-project-sccache` ON -> OFF immediately tears down running daemons.
+        if keys.iter().any(|k| k == "prototype.rust-project-sccache")
+            && !self.flag_on(wire::devflags::RUST_PROJECT_SCCACHE)
+        {
+            self.sccache_pool.stop_all_daemons();
         }
         if pfw_changed && self.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
             self.seed_default_project_async().await;
         }
         let gov_flag_key = format!("prototype.{}", wire::devflags::AGENT_BUILD_GOVERNANCE);
         let gov_changed = keys.iter().any(|k| k.starts_with("governance.") || k == &gov_flag_key);
-        if gov_changed && self.flag_on(wire::devflags::AGENT_BUILD_GOVERNANCE) {
-            use crate::build_queue::BuildScheduler;
+        if gov_changed {
             let gov_settings = self.settings.lock().unwrap().get().governance;
-            let limits = self.governance.effective_limits(&gov_settings);
-            self.build_queue
-                .set_limits(limits.build_slots as usize, limits.jobs_per_build as usize);
-            let gov_mgr = Arc::clone(&self.governance);
-            let _ = tokio::task::spawn_blocking(move || gov_mgr.apply_live_limits(&gov_settings)).await;
+            if !gov_settings.rust_project_sccache_enabled {
+                self.sccache_pool.stop_all_daemons();
+            }
+            if self.flag_on(wire::devflags::AGENT_BUILD_GOVERNANCE) {
+                use crate::build_queue::BuildScheduler;
+                let limits = self.governance.effective_limits(&gov_settings);
+                self.build_queue
+                    .set_limits(limits.build_slots as usize, limits.jobs_per_build as usize);
+                let gov_mgr = Arc::clone(&self.governance);
+                let _ = tokio::task::spawn_blocking(move || gov_mgr.apply_live_limits(&gov_settings)).await;
+            }
         }
         let _ = self.to_page.send(self.settings_msg());
         if keys.iter().any(|k| k.starts_with("folders.")) {
@@ -4234,6 +4295,12 @@ impl HostState {
             // workspace for the new project-first mode.
             let _ = self.to_page.send(HostToPage::Workspace(wire::Workspace::default()));
         }
+    }
+
+    /// Notify connected pages that Agent Roster, Hierarchy, or pending proposals changed so open
+    /// Roster views refresh immediately without a browser reload.
+    pub(crate) fn roster_changed(&self) {
+        let _ = self.to_page.send(HostToPage::RosterChanged);
     }
 
     /// Run one-shot idempotent Default project seeding asynchronously (resolving worktree main
@@ -4855,6 +4922,12 @@ impl HostState {
     /// A name given goes to the memory too, in the background.
     pub async fn rename(self: &Arc<Self>, session: &SessionId, name: Option<String>) {
         let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let name = crate::features::unified_identity::sync_chat_rename_to_agent(
+            self,
+            session.0.as_ref(),
+            name,
+        )
+        .await;
         let given = name.is_some();
         self.update_entry(session, |e| e.name = name).await;
         if given {
@@ -4862,6 +4935,22 @@ impl HostState {
             let s = session.clone();
             tokio::spawn(async move { me.send_name(&s).await });
         }
+    }
+
+    /// Sync a Registered Agent's display name directly onto its bound active chat without re-entering
+    /// the chat-to-agent hook (caller must NOT hold any sync locks).
+    pub(crate) async fn sync_session_entry_name(&self, session: &SessionId, name: Option<String>) {
+        self.update_entry(session, |e| e.name = name).await;
+    }
+
+    /// Sync a Registered Agent's icon directly onto its bound active chat without re-entering
+    /// the chat-to-agent hook (caller must NOT hold any sync locks).
+    pub(crate) async fn sync_session_entry_icon(
+        &self,
+        session: &SessionId,
+        icon: Option<wire::icon::Icon>,
+    ) {
+        self.update_entry(session, |e| e.icon = icon).await;
     }
 
     /// The icon the person chose for a chat: one emoji of the bundled list, or a
@@ -4892,6 +4981,12 @@ impl HostState {
                 Some(Icon::Picture(kept.file))
             }
         };
+        let icon = crate::features::unified_identity::sync_chat_icon_to_agent(
+            self,
+            session.0.as_ref(),
+            icon.as_ref(),
+        )
+        .await;
         self.update_entry(session, |e| e.icon = icon).await;
         Ok(())
     }
@@ -5595,6 +5690,7 @@ pub fn router(state: Arc<HostState>, page_dir: PathBuf) -> Router {
         .route("/files/{session}/{*path}", get(serve_file))
         .route("/folder-files/t/{token}/{folder}/{*path}", get(serve_folder_file_token))
         .route("/folder-files/{folder}/{*path}", get(serve_folder_file))
+        .route("/images/agents/{agent_id}/{file}", get(serve_agent_image))
         .route("/images/{session}/{file}", get(serve_image))
         .route("/visualize/{session}", get(serve_vis))
         .route(crate::webmedia::PATH, get(serve_web_media))
@@ -5610,6 +5706,9 @@ pub fn router(state: Arc<HostState>, page_dir: PathBuf) -> Router {
         // status accepts both GET for Bearer CLI/tests and POST for same-origin browser fetch with Origin header).
         .route("/api/build-queue/status", get(build_queue_status).post(build_queue_status))
         .route("/api/build-queue/release", axum::routing::post(build_queue_release))
+        // Shared per-project kernel-confined Rust `sccache` status & clear endpoints (fail-closed 404 when OFF).
+        .route("/api/sccache/status", get(sccache_status).post(sccache_status))
+        .route("/api/sccache/clear", axum::routing::post(sccache_clear))
         // The settings calls: authenticated via Bearer `<settings-key>` (CLI) or exact same-origin browser request.
         .route("/settings", get(settings_all))
         .route("/settings/events", get(settings_events))
@@ -6392,6 +6491,49 @@ async fn build_queue_status(
     no_store_json(StatusCode::OK, serde_json::to_value(snap).unwrap_or_default())
 }
 
+async fn sccache_status(
+    State(state): State<Arc<HostState>>,
+    axum::Extension(PeerLoopback(peer_loopback)): axum::Extension<PeerLoopback>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Err(e) = state.guard.check_settings_auth_for_peer(&uri, &headers, peer_loopback) {
+        return settings_auth_error(e);
+    }
+    if state.require_flag(wire::devflags::RUST_PROJECT_SCCACHE).is_err() {
+        return no_store_json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not_found" }));
+    }
+    let gov_settings = state.settings.lock().unwrap().get().governance;
+    let pool = Arc::clone(&state.sccache_pool);
+    let snap = tokio::task::spawn_blocking(move || {
+        pool.sweep_idle_and_enforce_caps(gov_settings.sccache_global_cap_gb);
+        pool.status_snapshot(&gov_settings)
+    })
+    .await
+    .unwrap_or_default();
+    no_store_json(StatusCode::OK, serde_json::to_value(snap).unwrap_or_default())
+}
+
+async fn sccache_clear(
+    State(state): State<Arc<HostState>>,
+    axum::Extension(PeerLoopback(peer_loopback)): axum::Extension<PeerLoopback>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Err(e) = state.guard.check_settings_auth_for_peer(&uri, &headers, peer_loopback) {
+        return settings_auth_error(e);
+    }
+    if state.require_flag(wire::devflags::RUST_PROJECT_SCCACHE).is_err() {
+        return no_store_json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not_found" }));
+    }
+    let gov_settings = state.settings.lock().unwrap().get().governance;
+    let pool = Arc::clone(&state.sccache_pool);
+    let snap = tokio::task::spawn_blocking(move || pool.clear_all_and_stop(&gov_settings))
+        .await
+        .unwrap_or_default();
+    no_store_json(StatusCode::OK, serde_json::to_value(snap).unwrap_or_default())
+}
+
 #[derive(serde::Deserialize)]
 struct ReleaseSlotReq {
     #[serde(default)]
@@ -7075,6 +7217,23 @@ pub fn folder_file(key: &str, path: &str, known: &[String]) -> Result<PathBuf, S
     let folder = wire::folder_of_key(key).ok_or(StatusCode::NOT_FOUND)?;
     let folder = crate::git::folder_ok(&folder, known).map_err(|_| StatusCode::FORBIDDEN)?;
     crate::files::resolve(&folder, path).map(|(_, abs)| abs).ok_or(StatusCode::FORBIDDEN)
+}
+
+/// Durable Agent picture icon served at `/images/agents/{agent_id}/{file}` with `nosniff` + sandbox CSP.
+async fn serve_agent_image(
+    State(state): State<Arc<HostState>>,
+    headers: axum::http::HeaderMap,
+    UrlPath((agent_id, file)): UrlPath<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    crate::features::unified_identity::serve_agent_image(
+        &state,
+        &headers,
+        &agent_id,
+        &file,
+        q.get("at").map(String::as_str),
+    )
+    .await
 }
 
 /// A pasted image kept with its chat, gated on a read-only `?at=` asset token and strict `sandbox` CSP.

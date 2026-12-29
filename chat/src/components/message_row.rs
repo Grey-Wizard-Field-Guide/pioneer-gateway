@@ -37,7 +37,7 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
     // stay live.
     let md_cache: Rc<RefCell<Option<(Option<Rc<wire::safeshare::Masker>>, String)>>> =
         use_hook(|| Rc::new(RefCell::new(None)));
-    let mut md_img_ctx = use_signal(|| None::<(f64, f64, String)>);
+    let img_menu = try_use_context::<super::image_copy::ImageMenuCtx>();
     let md_copy_status = use_signal(super::image_copy::CopyStatus::default);
     match &*row.read() {
         Row::User { text, mid_turn, atts } => {
@@ -165,24 +165,24 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
                                     e.prevent_default();
                                     e.stop_propagation();
                                     let pt = e.client_coordinates();
-                                    md_img_ctx.set(Some((pt.x, pt.y, src)));
+                                    super::image_copy::open_image_menu(
+                                        img_menu,
+                                        super::image_copy::ImageMenuReq {
+                                            x: pt.x,
+                                            y: pt.y,
+                                            url: src,
+                                            status: md_copy_status,
+                                            open: None,
+                                        },
+                                    );
                                 }
                             }
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let _ = e;
+                            let _ = (e, img_menu);
                         }
                     },
-                }
-                if let Some((mx, my, src)) = md_img_ctx() {
-                    super::image_copy::ImageContextMenu {
-                        x: mx,
-                        y: my,
-                        url: src,
-                        status: md_copy_status,
-                        on_close: move |_| md_img_ctx.set(None),
-                    }
                 }
             }
         }

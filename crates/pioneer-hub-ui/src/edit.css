@@ -1,0 +1,13 @@
+.modal-box:has(#editTaskForm) { width:min(580px, 96vw); }
+#editTaskForm { display:grid; gap:14px; grid-template-columns:minmax(0,1fr); color:var(--text-bright); font-size:14px; }
+#editTaskForm :is(label, small) { line-height:1.5; }
+#editTaskForm small, #editTaskForm .edit-meta { color:var(--text-dim); }
+#editTaskForm :is(input,textarea) { margin-top:4px; display:block; box-sizing:border-box; width:100%; border:1px solid #7581ab; background:var(--bg-dark); color:var(--text-bright); font:inherit; padding:8px 10px; border-radius:6px; resize:vertical; }
+#editTaskForm :is(input,textarea,button):focus-visible { outline:2px solid var(--cyan); outline-offset:2px; }
+#editTaskForm :is(.edit-meta, .edit-actions) { display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:space-between; overflow-wrap:anywhere; }
+#editTaskForm .edit-actions { justify-content:flex-end; }
+#editTaskForm .btn-ghost { font-size:14px; padding:7px 12px; }
+#editTaskForm #saveTaskEdits { background:var(--blue); color:var(--bg-dark); font-weight:bold; }
+#editTaskForm button:disabled { opacity:0.65; cursor:default; }
+#editTaskForm [role=alert] { border-left:3px solid var(--amber); padding:10px; background:var(--surface); overflow-wrap:anywhere; white-space:pre-wrap; }
+#editTaskForm .edit-compare { display:grid; gap:8px; }

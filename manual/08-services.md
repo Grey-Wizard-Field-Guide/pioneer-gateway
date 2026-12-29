@@ -61,7 +61,7 @@ What `service_start` does:
 ### OS file protection on services
 
 When OS file protection is enabled in [Settings › Permissions](11-settings.md#permissions) (optional and off by default
-in Pioneer 0.1.2), project services run under the same Linux file boundary as the agents that start them. Each service
+in Pioneer 0.1.3), project services run under the same Linux file boundary as the agents that start them. Each service
 can read and write inside its project folder and any folder exceptions you have granted, and can never read Pioneer
 secrets (`~/.pioneer/secrets`), Gateway state (`~/.pioneer/data/gateway`), or protected home folders such as `~/.ssh`,
 `~/.aws` and `~/.gnupg`.

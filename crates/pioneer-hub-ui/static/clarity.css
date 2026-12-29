@@ -1,0 +1,27 @@
+.wf-box,.wf-history,.wf-outcome,.wf-dialog,.wf-stages{color:#dce6f6;font:14px/1.45 system-ui;overflow-wrap:anywhere}
+.wf-box,.wf-outcome,.wf-history{padding:10px 14px;background:#192334;border-bottom:1px solid #344259}
+.wf-outcome{font-size:16px;font-weight:600}
+.wf-stages{font-size:12px;color:#adc3df}
+#wf-lane{max-height:23vh;overflow:auto;flex:none;display:flex;gap:14px;align-items:baseline;flex-wrap:wrap;padding:7px 14px}
+.wf-row,.wf-dialog footer{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.wf-box :is(button,summary),.wf-dialog button,.wf-history :is(button,summary){color:#b6e8fa;background:#21324a;border:1px solid #425a78;border-radius:7px;font:inherit;padding:6px 10px;cursor:pointer;text-align:left;max-width:100%}
+.wf-box .wf-wait,.wf-box strong{color:#ffda94}
+.wf-box :is(button,summary):hover,.wf-dialog button:hover{background:#304966}
+.wf-box details,.wf-box p,.wf-dialog p,#wf-story .wf-row{margin:6px 0}
+#wf-lane details{margin:0}
+.wf-dialog{margin:auto;padding:22px;border:1px solid #526782;border-radius:14px;background:#151e2c;width:min(430px,94vw);max-height:90dvh;overflow:auto}
+.wf-dialog::backdrop{background:#070e1aca}
+.wf-dialog h2{font-size:20px;margin-bottom:10px}
+.wf-dialog label{display:block;margin:12px 0}
+.wf-dialog input,.wf-dialog select{display:block;padding:10px;background:#0d1522;border:1px solid #566a87;border-radius:6px;width:100%;color:#edf3ff;font:inherit}
+.wf-dialog footer{justify-content:flex-end}
+.wf-dialog footer button:last-child{background:#a5f3dd;color:#132538;font-weight:600}
+.wf-dialog [role=alert]{color:#ffbfba}
+:is(.wf-box,.wf-dialog,.wf-history) :focus-visible{outline:2px solid #ffe493;outline-offset:2px}
+@media(max-width:600px){#wf-lane{gap:5px}.wf-dialog{width:100vw;max-width:100%;height:100dvh;max-height:100%;border-radius:0}.wf-box button,.wf-dialog button{min-height:44px}}
+.wf-record{padding:10px 12px;margin:8px 0;border-inline-start:3px solid #778da9;background:#111b2b}
+.wf-record.wf-unverified strong,.wf-record small{color:#c1cee1}
+.wf-record.wf-operator{background:#123535;border-color:#83e5cc}
+.wf-record.wf-operator strong{color:#a5f3dd}
+.wf-record em{display:block;color:#ffda94}
+.wf-record p{unicode-bidi:plaintext}

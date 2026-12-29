@@ -94,9 +94,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 static ULID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Generate an immutable, lowercase, sortable identifier `agt_<26-char-ulid>` matching
+/// Generate an immutable, lowercase, sortable identifier `<prefix>_<26-char-ulid>` matching
 /// `^[a-z0-9][a-z0-9_-]{0,63}$`.
-pub fn mint_agent_id() -> String {
+pub fn mint_prefixed_id(prefix: &str) -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -104,7 +104,7 @@ pub fn mint_agent_id() -> String {
         & ((1u64 << 48) - 1);
     let seq = ULID_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id() as u64;
-    let seed = format!("{ms}:{seq}:{pid}:{:p}", &seq);
+    let seed = format!("{prefix}:{ms}:{seq}:{pid}:{:p}", &seq);
     let digest = sha256_hex(seed.as_bytes());
     let mut rnd = [0u8; 10];
     for (i, slot) in rnd.iter_mut().enumerate() {
@@ -128,12 +128,19 @@ pub fn mint_agent_id() -> String {
         chars[i] = CROCKFORD[(val & 0x1f) as usize] as char;
         val >>= 5;
     }
-    let mut id = String::with_capacity(30);
-    id.push_str("agt_");
+    let mut id = String::with_capacity(prefix.len() + 1 + 26);
+    id.push_str(prefix);
+    id.push('_');
     for ch in chars {
         id.push(ch);
     }
     id
+}
+
+/// Generate an immutable, lowercase, sortable identifier `agt_<26-char-ulid>` matching
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn mint_agent_id() -> String {
+    mint_prefixed_id("agt")
 }
 
 #[cfg(test)]

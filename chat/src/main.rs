@@ -28,6 +28,8 @@ use futures::{StreamExt, channel::mpsc};
 
 const TAILWIND: Asset = asset!("/assets/tailwind.css");
 const FAVICON: Asset = asset!("/assets/favicon.svg");
+const FAVICON_ICO: Asset = asset!("/assets/favicon.ico");
+const APPLE_TOUCH_ICON: Asset = asset!("/assets/apple-touch-icon.png");
 const SAFESHARE_JS: Asset = asset!("/assets/safeshare.js");
 
 /// Events per history page (rule 6: one page per fetch, never the whole session).
@@ -726,6 +728,7 @@ fn App() -> Element {
                     LinkEvent::Message(HostToPage::Folders(f)) => folders.set(f),
                     LinkEvent::Message(HostToPage::Pending(p)) => pending.set(p.items),
                     LinkEvent::Message(HostToPage::MemoryChanged(c)) => chat::components::dt_viewer::changed(c.session),
+                    LinkEvent::Message(HostToPage::RosterChanged) => chat::features::roll::notify_roster_changed(),
                     LinkEvent::Message(HostToPage::Services(m)) => {
                         if *services_state.peek() != m {
                             services_state.set(m);
@@ -2135,6 +2138,8 @@ fn App() -> Element {
     rsx! {
         document::Stylesheet { href: TAILWIND }
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
+        document::Link { rel: "alternate icon", href: FAVICON_ICO }
+        document::Link { rel: "apple-touch-icon", href: APPLE_TOUCH_ICON }
         document::Script { src: SAFESHARE_JS }
         chat::components::confirm::ConfirmDock {}
         ChatPage { registry, sessions, folders, settings, open, subagent, review, link: link_state, notice, dictation, dirs, recent, folder_rows, found, workspace, log_index, open_tick, open_beside, on_intent }

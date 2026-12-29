@@ -1,0 +1,33 @@
+.pri-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#priority-panel{container-type:inline-size;font-size:14px;line-height:1.45;overflow-wrap:anywhere}
+#priority-panel> .pri-line{margin:10px 0}
+#priority-panel h2{color:var(--text-bright);margin-right:auto}
+#priority-panel :is(button,select,input){font:inherit;color:var(--text-bright);background:var(--surface);border:1px solid var(--border);border-radius:6px;min-height:34px;padding:5px 10px;max-width:100%;cursor:pointer}
+#priority-panel button:is(:hover,[aria-pressed=true]),#priority-panel .pri-primary{background:#a3caff;color:#141827;border-color:#a3caff}
+#priority-panel button:disabled{opacity:.7;cursor:default}
+#priority-panel .pri-title{padding:3px 0;text-align:left;border:none;background:transparent;color:#c7ddff;font-weight:600;overflow-wrap:anywhere}
+#priority-panel .pri-title:hover{text-decoration:underline}
+#priority-panel label{display:flex;align-items:center;gap:6px;max-width:100%;min-width:0}
+#priority-panel select{max-width:min(100%,225px);min-width:0}
+.pri-card{padding:12px 14px;background:var(--surface);border:1px solid var(--border-soft);border-radius:8px;margin:6px 0;display:grid;grid-template-columns:38px minmax(0,1fr) auto auto;align-items:center;gap:8px 14px}
+.pri-meta,.pri-details,.pri-editor,.pri-dialog form{display:grid;gap:9px;min-width:0}
+.pri-details,.pri-editor{grid-column:1/-1;border-top:1px solid var(--border);padding:12px 2px}
+.pri-details,.pri-meta{font-size:13px}
+.pri-editor label,.pri-dialog label{flex-direction:column;align-items:stretch!important}
+#priority-panel input:not([type=checkbox]){width:100%;cursor:text}
+.pri-rank,.pri-points{color:var(--cyan);font:600 15px var(--mono)}
+.pri-heading{font-size:14px;margin:16px 0 8px}
+.pri-muted,.pri-summary .pri-line{color:var(--text-dim);font-size:13px}
+.pri-warning{color:#ffd28b}
+.pri-green,.pri-status{color:#92dfce}
+.pri-dialog{width:min(410px,94vw);margin:auto;padding:20px;color:var(--text);border:1px solid var(--border);border-radius:10px;background:var(--bg)}
+.pri-dialog::backdrop{background:#080a14b8}
+@container(max-width:870px){.pri-card{grid-template-columns:32px minmax(0,1fr)}.pri-card>.pri-line{grid-column:2}.pri-card{gap:6px;padding:10px}}
+#priority-panel [hidden]{display:none}
+
+#priority-panel .pri-card>.pri-inline{grid-column:1/-1;gap:8px 16px;min-width:0}
+.pri-inline label{max-width:100%;min-width:0}
+#priority-panel .pri-inline select{max-width:min(205px,55cqw)}
+.pri-inline .pri-line{gap:4px}
+#priority-panel .pri-inline button{min-width:34px;padding:4px 7px}
+#priority-panel .pri-inline button[aria-pressed=true]{background:#a5f3dd;color:#112534}

@@ -232,13 +232,31 @@ pub enum MailOp {
     Dismiss { key: String },
 }
 
-/// A mailbox name: lower-case letters, digits and `-`, starting with a letter or digit, at most 40.
+/// Reserved mailbox names that may never be claimed as a mailbox handle or alias.
+pub const RESERVED_MAILBOX_NAMES: &[&str] = &[
+    "done",
+    "archived",
+    "mailboxes",
+    "roster",
+    "all",
+    "system",
+    "none",
+];
+
+/// A mailbox name: lower-case letters, digits and `-`, starting with a letter or digit, at most 40,
+/// and not `done` (the archive folder). Backward-compatible for reading/managing existing mailboxes.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
         && name != "done"
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Stricter check for claiming a brand-new mailbox handle or alias: also excludes reserved system
+/// names (`archived`, `mailboxes`, `roster`, `all`, `system`, `none`) and the `to-` folder prefix.
+pub fn valid_new_name(name: &str) -> bool {
+    valid_name(name) && !RESERVED_MAILBOX_NAMES.contains(&name) && !name.starts_with("to-")
 }
 
 /// The name the dialog offers for a chat: its name in lower case, words joined by `-`.
@@ -288,6 +306,10 @@ mod tests {
         assert_eq!(name_for("Release archive"), "release-archive");
         assert_eq!(name_for("  Fix: the (big) one!  "), "fix-the-big-one");
         assert!(valid_name("core") && valid_name("a-sender") && !valid_name("done") && !valid_name("Core") && !valid_name("-x") && !valid_name(""));
+        for reserved in ["done", "archived", "mailboxes", "roster", "all", "system", "none", "to-foo", ".hidden"] {
+            assert!(!valid_new_name(reserved), "reserved new mailbox name '{reserved}' must be rejected");
+        }
+        assert!(valid_new_name("core") && valid_new_name("a-sender"));
         assert_eq!(file_time("20261112-1840-packaging-x.md"), Some((2026, 11, 12, 18, 40)));
         assert_eq!(file_time("notes.md"), None);
     }

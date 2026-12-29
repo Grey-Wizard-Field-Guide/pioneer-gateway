@@ -4,6 +4,26 @@ This repository holds the Editor and the Gateway Service that runs your agents. 
 [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the memory's in
 [pioneer-memory](https://github.com/Grey-Wizard-Field-Guide/pioneer-memory/blob/main/CHANGELOG.md).
 
+## 0.1.3
+
+### New, off by default
+
+Turn these prototypes on under **Settings > Prototypes**.
+
+- Pioneer Hub: opens an existing Pioneer Hub planning board in a workspace
+  pane. It cannot create a new board, so it is only useful if you already
+  have a Hub folder.
+- Agent Teams & Org Canvas: shows who each agent reports to, and lets agents
+  propose team changes for you to approve.
+- Unified Agent Identity: keeps an agent's name, icon, current chat and
+  mailbox together in one record.
+- Contextual right-click menus: shorter menus for chats and panes, and menus
+  on Agent Roster rows.
+- Shared project Rust cache: lets several copies (git worktrees) of one Rust
+  project share compiled code. It needs Agent build resource limits turned on,
+  sccache and bubblewrap installed, and a Linux 7 kernel with Landlock version
+  9. Stock Ubuntu 24.04 does not have that.
+
 ## 0.1.2
 
 ### Added

@@ -1,0 +1,41 @@
+/* Strictly scoped prototype stylesheet for `pioneer-hub-preview`. */
+
+[data-proto-pioneer-hub-preview] .hub-pane-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+[data-proto-pioneer-hub-preview] .hub-pane-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+}
+
+[data-proto-pioneer-hub-preview] .hub-pane-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex: 1 1 auto;
+  padding: 28px;
+  text-align: center;
+}
+
+[data-proto-pioneer-hub-preview] .hub-pane-card {
+  max-width: 460px;
+  padding: 20px 24px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+}

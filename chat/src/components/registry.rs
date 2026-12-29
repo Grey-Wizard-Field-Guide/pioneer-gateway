@@ -426,6 +426,17 @@ fn chat_menu(p: &WidgetProps) -> Vec<MenuItem> {
                 let pid = w.tabs.iter().find(|t| t.id == w.active).and_then(|t| t.project.clone());
                 pid.and_then(|id| w.projects.iter().find(|p| p.id == id).cloned())
             };
+            let rethink_on = try_consume_context::<super::open_box::OpenCtx>()
+                .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::CONTEXT_MENU_RETHINK));
+            if rethink_on {
+                return super::chat_actions::chat_items_compact(
+                    &e,
+                    project.as_ref(),
+                    Some(p.pane.clone()),
+                    false,
+                    e.archived_at.is_none() && crate::agents::reviews(&e.agent.0),
+                );
+            }
             let mut v: Vec<MenuItem> = chat_items(&e, project.as_ref()).into_iter().filter(|m| !matches!(m.intent, MenuAction::Intent(ChatIntent::OpenIn { .. }))).collect();
             // Icon… opens the picker above this pane's box.
             for m in v.iter_mut() {
@@ -478,6 +489,8 @@ fn StartBarCrunched(sid3: SessionId, sid4: SessionId, elsewhere: bool, on_intent
 #[allow(non_snake_case)]
 fn ChatTitle(props: WidgetProps) -> Element {
     let ctx = use_context::<PaneCtx>();
+    let open_ctx_opt = try_use_context::<crate::components::open_box::OpenCtx>();
+    let roll_ui_opt = try_use_context::<crate::features::roll::RollUiCtx>();
     let mut renaming = ctx.renaming;
     let on_intent = ctx.on_intent;
     let Some(l) = chat_log(&props) else { return rsx! { span { class: "session-title text-[14.5px] font-semibold text-fg-strong", "Chat" } } };
@@ -486,16 +499,28 @@ fn ChatTitle(props: WidgetProps) -> Element {
     let sid = entry.session_id.clone();
     let title = entry.shown_name();
     let editing = renaming().as_ref().is_some_and(|(r, in_rail)| *r == sid && !*in_rail);
+    let unified_attached = open_ctx_opt
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY))
+        && roll_ui_opt.is_some_and(|r| r.attached_sessions.read().contains(sid.0.as_ref()));
     let (rn, dn) = (sid.clone(), sid.clone());
     if editing {
         return rsx! {
-            div { class: "min-w-0 w-[280px] text-[14.5px] font-semibold",
+            div { class: "min-w-0 w-[280px] flex flex-col gap-0.5 text-[14.5px] font-semibold",
                 NameEdit { initial: title.clone(),
                     on_done: move |r: Option<Option<String>>| {
                         renaming.set(None);
                         if let Some(name) = r {
                             on_intent.call(ChatIntent::RenameChat { session_id: dn.clone(), name });
+                            if let Some(mut rui) = roll_ui_opt {
+                                rui.bump_refresh();
+                            }
                         }
+                    }
+                }
+                if unified_attached {
+                    span {
+                        class: "rename-agent-sync-hint text-[10px] font-normal text-muted leading-none truncate",
+                        "Renames agent and active chat"
                     }
                 }
             }

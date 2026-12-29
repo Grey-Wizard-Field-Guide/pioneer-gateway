@@ -1,0 +1,39 @@
+/* The accessibility module adds this class only in the readability build. */
+.hub-readable {
+ --text-muted:#a5b0d6;
+ --text-dim:#b1bde0;
+ --border:#69759a;
+ --border-soft:#404966;
+}
+.hub-readable :focus-visible {outline:2px solid #97dbff!important;outline-offset:2px}
+.hub-readable :is(.view-heading,.brand-sub,.sidebar-footer){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.hub-readable .sidebar-footer {display:none}
+.hub-readable .topbar {padding:6px 10px;gap:7px;min-height:46px;height:auto;flex-wrap:wrap}
+.hub-readable #projectSelect {max-width:182px;min-width:105px}
+.hub-readable .topbar :is(button,select) {min-height:30px;white-space:nowrap;max-width:100%}
+.hub-readable .live-strip {flex-wrap:wrap;overflow:visible}
+.hub-readable .pill {font-size:12px}
+.hub-readable .hub-options {position:absolute;right:10px;top:44px;max-width:95vw;padding:14px;max-height:70vh;overflow:auto;overflow-wrap:anywhere;display:grid;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 10px 30px #0008}
+.hub-readable #navToggle {display:none}
+.hub-readable .drawer-layer {width:min(540px,100vw)}
+.hub-readable .form-close {position:absolute;right:12px;top:10px}
+.hub-readable .modal-box {position:relative;max-height:92vh;max-width:96vw}
+.hub-readable :is(#setupSubmit,#confirmReview):enabled {background:#9ec6ff;color:#131722;font-weight:bold}
+.hub-readable .hub-form code {overflow-wrap:anywhere;white-space:normal}
+.hub-readable .hub-form h2 {padding-right:34px}
+.hub-readable .blocked-list {width:100%;max-height:32vh;overflow:auto;order:10;padding:6px;display:grid;gap:5px}
+.hub-readable .blocked-list button {text-align:left;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:8px;display:grid;gap:4px;cursor:pointer;overflow-wrap:anywhere}
+.hub-readable .blocked-list button span,.hub-readable .blocked-count {color:#ffcb85}
+.hub-readable .blocked-list small,.hub-readable .blocked-none {font-size:12px;color:var(--text-dim)}
+.hub-readable :is(.nav-count,.col-count,.rank-badge,.comp-tag,.col-blocked-divider-label,.yt-label,.yt-chip,.yt-right,.chip-badge){font-size:12px}
+@media(max-width:1100px){
+ .hub-readable .brand{display:none}
+}
+@media(max-width:959px){
+ .hub-readable #navToggle{display:inline-flex}
+ .hub-readable .sidebar{display:none}
+ .hub-readable:has(#navToggle[aria-expanded=true]) .sidebar{display:flex;position:absolute;top:0;bottom:0;left:0;z-index:35;overflow:auto;box-shadow:8px 4px 18px #0005}
+ .hub-readable .topbar{gap:5px;padding-inline:6px}
+ .hub-readable #projectSelect{max-width:184px}
+ .hub-readable .your-turn-bar{gap:6px}
+}

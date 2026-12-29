@@ -5,6 +5,9 @@
 
 pub mod crypto;
 pub mod draft;
+pub mod hierarchy;
+pub mod roster_proposal;
+pub mod teams;
 
 use feature_slots::{
     FeatureError, FeatureHandler, FeatureIntent, FeatureManifest, FeatureRpcRequest,
@@ -15,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use crypto::{mint_agent_id, sha256_hex};
+pub use hierarchy::ReportsTo;
 
 /// Shared flag name matching `wire::devflags::ROLL_AGENT_PREVIEW`.
 pub const FLAG: &str = "roll-agent-preview";
@@ -145,6 +149,9 @@ pub struct AgentSessionRef {
     pub attached_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rolled_from_session_id: Option<String>,
+    /// Session purpose under the agent identity (`"operations"` or `"team_management"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_role: Option<String>,
 }
 
 /// UI display hint tracking which profile fields were populated by AI auto-draft and not yet
@@ -188,11 +195,42 @@ pub struct RosterActivityEntry {
     pub draft_digest: Option<String>,
 }
 
+/// Durable icon stored on an `AgentRecord` (JSON-compatible with `wire::icon::Icon`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentIcon {
+    /// One Unicode emoji.
+    Emoji(String),
+    /// Picture relative path under `<state>/images/` (e.g. `agents/<agent_id>/<sha256>.<ext>`).
+    Picture(String),
+}
+
+/// Tombstone recording a recently unlinked or removed mailbox handle so accidental reuse is
+/// surfaced with an explicit warning during the 30-day hold window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredHandleEntry {
+    pub handle: String,
+    pub retired_at: String,
+    #[serde(default)]
+    pub retired_at_ms: u64,
+    pub previous_agent_id: String,
+    #[serde(default)]
+    pub previous_agent_name: String,
+}
+
+/// Default hold window (30 days in milliseconds) before a retired mailbox handle can be silently reused.
+pub const RETIRED_HANDLE_HOLD_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Maximum length for an Agent display name under Unified Agent Identity (`README.md`-safe).
+pub const MAX_DISPLAY_NAME_CHARS: usize = 60;
+
 /// Full-CRUD Registered Agent record (`agt_<ulid>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
     pub agent_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<AgentIcon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default)]
@@ -213,16 +251,38 @@ pub struct AgentRecord {
     pub folder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_history_handles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
     #[serde(default)]
     pub status: AgentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_session_id: Option<String>,
+    /// Dedicated persistent, Rollable `Team Management` session ID, isolated from `Operations`
+    /// and mailbox ownership (`#[serde(default)]` for backwards compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_mgmt_session_id: Option<String>,
+    /// Explicit 3-state reporting edge (`Unplaced | Owner | Agent { agent_id }`).
+    #[serde(default)]
+    pub reports_to: ReportsTo,
     #[serde(default)]
     pub sessions: Vec<AgentSessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<HarnessOrigin>,
+    /// `0.1.3` Agent Teams & Org Canvas additive fields (`#[serde(default)]` for `0.1.1` compatibility).
+    #[serde(default)]
+    pub is_supervisor: bool,
+    #[serde(default)]
+    pub is_independent_reviewer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owns_summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub consult_me_for: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_stage: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -292,6 +352,24 @@ pub struct RollStore {
     pub settings: RollSettings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity_log: Vec<RosterActivityEntry>,
+    /// Designated Primary Agent (Digital Twin) anchoring the hierarchy under `Owner (You)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_agent_id: Option<String>,
+    /// Pending and decided multi-node subordinate proposals (`#[serde(default)]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hierarchy_proposals: Vec<hierarchy::HierarchyProposal>,
+    /// Pending and decided unified Agent Roster proposals (`#[serde(default)]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roster_proposals: Vec<roster_proposal::RosterProposal>,
+    /// Legacy team records retained for store compatibility (`#[serde(default)]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<teams::TeamRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blueprints: Vec<teams::TeamBlueprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<teams::TeamEditProposal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_handles: Vec<RetiredHandleEntry>,
 }
 
 impl Default for RollStore {
@@ -301,8 +379,70 @@ impl Default for RollStore {
             agents: Vec::new(),
             settings: RollSettings::default(),
             activity_log: Vec::new(),
+            primary_agent_id: None,
+            hierarchy_proposals: Vec::new(),
+            roster_proposals: Vec::new(),
+            teams: Vec::new(),
+            blueprints: Vec::new(),
+            proposals: Vec::new(),
+            retired_handles: Vec::new(),
         }
     }
+}
+
+/// Validate a single-line, `README.md`-safe Agent display name (`1..=60` chars, no newlines,
+/// tabs, backticks, quotes, or forbidden control/BiDi characters).
+pub fn validate_agent_display_name(name: &str) -> Result<String, FeatureError> {
+    validate_no_forbidden_controls("name", name)?;
+    if name.contains('\n') || name.contains('\r') || name.contains('\t') {
+        return Err(FeatureError::InvalidInput {
+            message: "name must be a single line without newlines or tabs".into(),
+        });
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_DISPLAY_NAME_CHARS {
+        return Err(FeatureError::InvalidInput {
+            message: format!("name must be 1..={MAX_DISPLAY_NAME_CHARS} characters"),
+        });
+    }
+    if trimmed.contains('`') || trimmed.contains('"') || trimmed.contains('\'') {
+        return Err(FeatureError::InvalidInput {
+            message: "name may not contain backticks or quotes".into(),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Find an active (within 30 days) retired-handle hold matching `handle` (owned by a different agent).
+pub fn active_retired_hold<'a>(
+    holds: &'a [RetiredHandleEntry],
+    handle: &str,
+    now_ms: u64,
+) -> Option<&'a RetiredHandleEntry> {
+    holds.iter().rev().find(|h| {
+        h.handle == handle
+            && (h.retired_at_ms == 0 || now_ms.saturating_sub(h.retired_at_ms) < RETIRED_HANDLE_HOLD_MS)
+    })
+}
+
+/// Compute whether a running agent's instructions differ from the last rolled snapshot.
+/// Returns `(false, [])` when the agent has no active session.
+pub fn compute_instructions_stale(agent: &AgentRecord) -> (bool, Vec<&'static str>) {
+    if agent.active_session_id.is_none() {
+        return (false, Vec::new());
+    }
+    let changed = compute_changed_flags(agent);
+    let mut fields = Vec::new();
+    if changed.role_changed {
+        fields.push("role");
+    }
+    if changed.mission_changed {
+        fields.push("core_mission");
+    }
+    if changed.rules_changed {
+        fields.push("standing_rules");
+    }
+    (!fields.is_empty(), fields)
 }
 
 /// Per-session `Inspect / tune` override sent by the Roll dialog.
@@ -670,6 +810,19 @@ pub fn build_roll_init_prompt(
     handoff_text: &str,
     nonce_hex: &str,
 ) -> String {
+    build_roll_init_prompt_with_directory(role, core_mission, additional_instructions, handoff_text, nonce_hex, None)
+}
+
+/// Same as [`build_roll_init_prompt`], optionally appending a sanitized compact Team Directory block
+/// when the agent belongs to an active Team.
+pub fn build_roll_init_prompt_with_directory(
+    role: Option<&str>,
+    core_mission: &str,
+    additional_instructions: &str,
+    handoff_text: &str,
+    nonce_hex: &str,
+    team_directory: Option<&str>,
+) -> String {
     let mut sections: Vec<String> = Vec::new();
 
     let role_trim = role.map(str::trim).unwrap_or("");
@@ -690,6 +843,10 @@ pub fn build_roll_init_prompt(
     let rules_trim = additional_instructions.trim();
     if !rules_trim.is_empty() {
         sections.push(format!("[Standing Rules]\n{rules_trim}"));
+    }
+
+    if let Some(dir) = team_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(dir.to_owned());
     }
 
     let cleaned_handoff = strip_nonce_occurrences(handoff_text, nonce_hex);
@@ -779,6 +936,7 @@ pub fn create_agent_record(
     Ok(AgentRecord {
         agent_id: mint_agent_id(),
         name: name.trim().to_owned(),
+        icon: None,
         role: clean_role,
         core_mission,
         additional_instructions,
@@ -789,11 +947,20 @@ pub fn create_agent_record(
         ai_drafted_fields: None,
         folder,
         mailbox,
+        merged_history_handles: Vec::new(),
         default_provider,
         status: AgentStatus::Active,
         active_session_id: None,
+        team_mgmt_session_id: None,
+        reports_to: ReportsTo::Unplaced,
         sessions: Vec::new(),
         imported_from: None,
+        is_supervisor: false,
+        is_independent_reviewer: false,
+        team_id: None,
+        owns_summary: String::new(),
+        consult_me_for: String::new(),
+        canvas_stage: None,
         created_at: now_rfc3339.clone(),
         updated_at: now_rfc3339,
     })

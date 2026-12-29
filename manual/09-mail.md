@@ -162,7 +162,7 @@ mailboxes in `README.md`.
 
 ## Who can mail whom
 
-In Pioneer 0.1.2 every agent with a mailbox can mail every other agent that holds a mailbox: there is no separate
+In Pioneer 0.1.3 every agent with a mailbox can mail every other agent that holds a mailbox: there is no separate
 permission check between chats or projects.
 
 Mail only reaches a chat that the Gateway runs and that holds the target mailbox. A message addressed to a name no

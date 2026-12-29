@@ -278,6 +278,39 @@ impl HostState {
             }
         }
         let sender = { self.mail.lock().unwrap().holder(&header.from).cloned() };
+        // Bidirectional strict-Team comms gate: incoming ordinary mail addressed to a strict-Team
+        // mailbox from an unlinked outside sender is held under `<state_dir>/team-mail/held/`
+        // (never touching `HostState.mail.held`) and filed away from the shared inbox.
+        if !notice {
+            match crate::features::teams_comms::hold_incoming_legacy_mail_if_strict(
+                self,
+                sender.as_ref().map(|s| s.chat.as_str()),
+                &holder.name,
+                &holder.chat,
+                &header,
+                &words,
+            ) {
+                Ok(Some(held_id)) => {
+                    eprintln!(
+                        "mail: {key} held at strict-Team boundary ({held_id}) for {}",
+                        holder.name
+                    );
+                    if let Some(f) = self.mail_folder_rw() {
+                        mail::file_done(f, &key);
+                    }
+                    self.mail.lock().unwrap().set(&key, "held", &holder.chat, "strict team boundary");
+                    self.mail_changed();
+                    return;
+                }
+                Err(why) => {
+                    eprintln!("mail: {key} withheld at strict-Team boundary: {why}");
+                    self.mail.lock().unwrap().set(&key, "held", &holder.chat, &why);
+                    self.mail_changed();
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
         let theirs = sender.as_ref().map(|s| self.projects_of(&s.chat)).unwrap_or_default();
         let mine = self.projects_of(&holder.chat);
         let allowed = notice || mail::may_hear(&theirs, &mine, &self.mail.lock().unwrap());
@@ -411,6 +444,61 @@ impl HostState {
                 Err(e) => me.mail_back_to_waiting(&sid, &format!("could not start: {}", super::error_words(&e))),
             }
         });
+    }
+
+    /// Deliver an authorized strict-Team message directly into the recipient chat's queue/turn
+    /// without touching `HostState.mail` or the shared mailbox folder (strict isolation).
+    pub(crate) async fn deliver_team_mail_message(
+        self: &Arc<Self>,
+        chat: &str,
+        mailbox: &str,
+        file: &str,
+        path: &Path,
+        header: wire::mail::MailHeader,
+        words: String,
+        sender_chat: Option<String>,
+    ) -> bool {
+        let sid = SessionId::new(chat.to_owned());
+        let Some(entry) = self
+            .sessions
+            .read()
+            .await
+            .iter()
+            .find(|e| e.session_id == sid)
+            .cloned()
+        else {
+            return false;
+        };
+        if entry.archived_at.is_some() {
+            return false;
+        }
+        let meta = MailMeta {
+            mailbox: mailbox.to_owned(),
+            file: file.to_owned(),
+            path: path.display().to_string(),
+            header,
+            words,
+            project: None,
+            sender_chat,
+        };
+        let flags = self.dev_flags_snapshot();
+        let text = mail::delivered_text(&meta, Some(mailbox), &flags);
+        let run = self.run_state(&sid).await;
+        if run == super::RunState::Running && self.takes_a_prompt(chat) {
+            self.send_queued(&sid, text, vec![], Some(meta)).await;
+            return true;
+        }
+        let n = self.queue_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("tm{}-{n}", crate::workspace::now_ms());
+        self.queues.lock().unwrap().entry(chat.to_owned()).or_default().push(wire::Queued {
+            id,
+            text,
+            blocks: vec![],
+            mid_turn: false,
+            mail: Some(meta),
+        });
+        self.queue_changed(chat);
+        true
     }
 
     /// Whether `mail-signed-by-its-mailbox` is on.

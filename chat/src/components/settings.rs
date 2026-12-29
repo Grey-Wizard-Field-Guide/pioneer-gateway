@@ -152,6 +152,7 @@ fn section_search_aliases(s: Section) -> &'static str {
         Section::Folding => "folding message display",
         Section::SafeShare => "safe-share safe share privacy mode",
         Section::Gateway => "gateway remote access allowed hosts",
+        Section::Hub => "pioneer hub board priorities releases docs folder",
         Section::Prototypes => "prototypes preview experimental feature flags",
         Section::About => "about and releases version license",
         _ => "",
@@ -495,6 +496,9 @@ pub fn index_with_flags(
     if show_messaging {
         v.push(hit(Section::Messaging, "Messaging · message delivery and mailboxes".into(), "shared mailboxes for agent-to-agent messages".into(), "this host", None));
     }
+    if crate::agents::on(wire::devflags::PIONEER_HUB_PREVIEW) {
+        v.push(hit(Section::Hub, "Pioneer Hub".into(), "project board, priorities, releases, and docs inside Pioneer".into(), "this host", None));
+    }
     v.push(hit(Section::Gateway, "Allowed addresses".into(), "host:port addresses that can open Pioneer".into(), "this host", None));
     for h in &state.about.gateway.saved {
         v.push(hit(Section::Gateway, format!("Allowed address · {h}"), "remote access".into(), "this host", None));
@@ -574,11 +578,13 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
     let on_intent = ctx.on_intent;
     let mut query = use_signal(String::new);
     let (raw_section, folder, sub) = where_of(&props);
-    // Legacy `Approvals` redirects to `Permissions`; hidden `Messaging` or disabled `Agents` falls back to `Harnesses`.
+    let hub_on = octx.registry.read().dev_flags.on(wire::devflags::PIONEER_HUB_PREVIEW);
+    // Legacy `Approvals` redirects to `Permissions`; hidden `Messaging`, disabled `Agents`, or disabled `Hub` falls back to `Harnesses`.
     let section = match raw_section {
         Section::Approvals => Section::Permissions,
         Section::Messaging if !show_messaging => Section::Harnesses,
         Section::Agents if !roll_on => Section::Harnesses,
+        Section::Hub if !hub_on => Section::Harnesses,
         other => other,
     };
     let pane = props.pane.clone();
@@ -639,6 +645,9 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
     let mut advanced_sections: Vec<Section> = vec![Section::Memory];
     if show_messaging {
         advanced_sections.push(Section::Messaging);
+    }
+    if hub_on {
+        advanced_sections.push(Section::Hub);
     }
     advanced_sections.push(Section::Gateway);
     advanced_sections.push(Section::Prototypes);
@@ -795,6 +804,7 @@ pub fn SettingsBody(props: WidgetProps) -> Element {
                         Section::Keyboard => rsx! { KeyboardSection {} },
                         Section::Memory => rsx! { MemorySection {} },
                         Section::Messaging => rsx! { MessagingSection {} },
+                        Section::Hub => rsx! { crate::features::hub::HubSettingsSection {} },
                         Section::Gateway => rsx! { GatewaySection {} },
                         Section::Prototypes => rsx! { PrototypesSection {} },
                         Section::About => rsx! { AboutSection {} },
@@ -1208,14 +1218,18 @@ fn AgentResourceLimitsCard() -> Element {
     let gov_cfg = state.settings.governance.clone();
     let gov_about = state.about.governance.clone();
     let rust_detected = gov_about.rust_detected;
+    let sccache_flag_on = crate::agents::on(wire::devflags::RUST_PROJECT_SCCACHE);
     let mut queue_snap = use_signal(|| Option::<wire::BuildQueueSnapshot>::None);
+    let mut sccache_snap = use_signal(|| Option::<wire::SccacheStatusSnapshot>::None);
     let mut releasing = use_signal(|| false);
+    let mut clearing_sccache = use_signal(|| false);
 
     use_effect(move || {
         let is_rust = prefs.state.read().about.governance.rust_detected;
         if !is_rust {
             return;
         }
+        let scc_on = crate::agents::on(wire::devflags::RUST_PROJECT_SCCACHE);
         spawn(async move {
             loop {
                 if let Some(text) = fetch_build_queue_json("POST", "/api/build-queue/status", None).await {
@@ -1223,7 +1237,14 @@ fn AgentResourceLimitsCard() -> Element {
                         queue_snap.set(Some(snap));
                     }
                 }
-                crate::clock::sleep_ms(2000).await;
+                if scc_on {
+                    if let Some(text) = fetch_build_queue_json("POST", "/api/sccache/status", None).await {
+                        if let Ok(snap) = serde_json::from_str::<wire::SccacheStatusSnapshot>(&text) {
+                            sccache_snap.set(Some(snap));
+                        }
+                    }
+                }
+                crate::clock::sleep_ms(2500).await;
             }
         });
     });
@@ -1249,21 +1270,44 @@ fn AgentResourceLimitsCard() -> Element {
         .map(|v| format!("Rust {v}"))
         .unwrap_or_else(|| "Rust".to_owned());
 
-    let presets: [(&str, &str, &str); 3] = [
+    let balanced_slots: u32 = if gov_about.total_ram_gb < 24 {
+        1
+    } else if gov_about.total_ram_gb < 56 {
+        2
+    } else {
+        3
+    };
+    let fast_slots: u32 = if gov_about.total_ram_gb < 24 {
+        2
+    } else if gov_about.total_ram_gb < 56 {
+        3
+    } else {
+        4
+    };
+    let slot_word = |n: u32| if n == 1 { "1 build slot".to_owned() } else { format!("{n} build slots") };
+    let presets: [(&str, &str, String); 3] = [
         (
             "quiet",
             "Quiet",
-            if rust_detected { "45%/65% RAM · 2 GB swap · 1 build slot" } else { "45%/65% RAM · 2 GB swap" },
+            if rust_detected { "45%/65% RAM · 2 GB swap · 1 build slot".to_owned() } else { "45%/65% RAM · 2 GB swap".to_owned() },
         ),
         (
             "balanced",
             "Balanced",
-            if rust_detected { "60%/80% RAM · 4 GB swap · 2 build slots" } else { "60%/80% RAM · 4 GB swap" },
+            if rust_detected {
+                format!("60%/80% RAM · 4 GB swap · {}", slot_word(balanced_slots))
+            } else {
+                "60%/80% RAM · 4 GB swap".to_owned()
+            },
         ),
         (
             "fast",
             "Fast",
-            if rust_detected { "75%/85% RAM · 8 GB swap · 3 build slots" } else { "75%/85% RAM · 8 GB swap" },
+            if rust_detected {
+                format!("75%/85% RAM · 8 GB swap · {}", slot_word(fast_slots))
+            } else {
+                "75%/85% RAM · 8 GB swap".to_owned()
+            },
         ),
     ];
 
@@ -1510,6 +1554,106 @@ fn AgentResourceLimitsCard() -> Element {
                                         }
                                     }
                                 }
+                            } else {
+                                div { class: "governance-missing-mold px-3 py-2 rounded-[8px] border border-yellow/35 bg-yellow/10 text-yellow text-[11.5px] leading-snug",
+                                    "Faster linking available (mold not found): Rust builds link much faster with mold. Install it with your package manager (for example: sudo pacman -S mold or sudo apt install mold)."
+                                }
+                            }
+
+                            if sccache_flag_on {
+                                div { class: "pt-2.5 mt-1 border-t border-raised flex flex-col gap-2.5",
+                                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                                        div { class: "flex flex-col max-w-[340px]",
+                                            span { class: "text-fg font-medium", "Shared project Rust cache (sccache)" }
+                                            span { class: "text-faint text-[11px]", "Shares compiled crates across sibling worktrees of the same project inside a confined per-project cache. Disables incremental compilation so cached builds are ~2x faster across worktrees (tiny single-worktree edits may take slightly longer)." }
+                                        }
+                                        Toggle {
+                                            name: "governance-rust-project-sccache".to_owned(),
+                                            on: gov_cfg.rust_project_sccache_enabled && gov_about.sccache_detected && gov_about.sccache_confinement_ready,
+                                            disabled: !gov_about.sccache_detected || !gov_about.sccache_confinement_ready,
+                                            on_change: move |v: bool| {
+                                                change(prefs, on_intent, move |s| { s.governance.rust_project_sccache_enabled = v; });
+                                            }
+                                        }
+                                    }
+
+                                    if !gov_about.sccache_detected {
+                                        div { class: "governance-missing-sccache px-3 py-2 rounded-[8px] border border-yellow/35 bg-yellow/10 text-yellow text-[11.5px] leading-snug",
+                                            "Shared worktree cache available (sccache not found): Sibling worktrees can share compiled Rust crates ~2x faster. Install sccache (for example: cargo install sccache or your package manager) to enable it."
+                                        }
+                                    } else if !gov_about.sccache_confinement_ready {
+                                        div { class: "governance-missing-confinement px-3 py-2 rounded-[8px] border border-yellow/35 bg-yellow/10 text-yellow text-[11.5px] leading-snug",
+                                            {gov_about.sccache_unavailable_reason.clone().unwrap_or_else(|| "Shared project cache requires OS file and network confinement on this host; using per-session isolation.".to_owned())}
+                                        }
+                                    } else {
+                                        {
+                                            let snap = sccache_snap.read().clone().unwrap_or_default();
+                                            let mb = snap.total_cache_bytes as f64 / (1024.0 * 1024.0);
+                                            let used_label = if mb >= 1024.0 {
+                                                format!("{:.2} GB", mb / 1024.0)
+                                            } else {
+                                                format!("{:.1} MB", mb)
+                                            };
+                                            let proj_cap = gov_cfg.sccache_project_cap_gb;
+                                            let glob_cap = gov_cfg.sccache_global_cap_gb;
+                                            let clear_btn_text = if clearing_sccache() { "Clearing…" } else { "Clear cache & stop" };
+                                            rsx! {
+                                                div { class: "governance-sccache-stats flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[8px] border border-line2 bg-bg text-[11.5px]",
+                                                    div { class: "flex flex-wrap items-center gap-3 text-fg-dim",
+                                                        span { "Hits: ", strong { class: "text-fg-strong", "{snap.total_hits}" } }
+                                                        span { "Misses: ", strong { class: "text-fg-strong", "{snap.total_misses}" } }
+                                                        span { "Cache used: ", strong { class: "text-fg-strong", "{used_label}" } }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "governance-sccache-clear h-6 px-2.5 rounded-[6px] border border-line2 bg-card text-fg-dim text-[11px] cursor-pointer hover:text-fg hover:border-blue disabled:opacity-50",
+                                                        disabled: clearing_sccache(),
+                                                        onclick: move |_| {
+                                                            clearing_sccache.set(true);
+                                                            spawn(async move {
+                                                                if let Some(body) = fetch_build_queue_json("POST", "/api/sccache/clear", Some("{}")).await {
+                                                                    if let Ok(parsed) = serde_json::from_str::<wire::SccacheStatusSnapshot>(&body) {
+                                                                        sccache_snap.set(Some(parsed));
+                                                                    }
+                                                                }
+                                                                clearing_sccache.set(false);
+                                                            });
+                                                        },
+                                                        "{clear_btn_text}"
+                                                    }
+                                                }
+                                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                    span { class: "text-fg-dim text-[11.5px]", "Per-project cache limit" }
+                                                    select {
+                                                        class: "governance-sccache-proj-cap h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                                        onchange: move |e| {
+                                                            if let Ok(v) = e.value().parse::<u32>() {
+                                                                change(prefs, on_intent, move |s| { s.governance.sccache_project_cap_gb = v; });
+                                                            }
+                                                        },
+                                                        for gb in [2u32, 4, 8, 16] {
+                                                            option { value: "{gb}", selected: proj_cap == gb, "{gb} GB" }
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                    span { class: "text-fg-dim text-[11.5px]", "Total shared cache limit" }
+                                                    select {
+                                                        class: "governance-sccache-global-cap h-7 px-2 rounded-md border border-line2 bg-bg text-fg text-[12px]",
+                                                        onchange: move |e| {
+                                                            if let Ok(v) = e.value().parse::<u32>() {
+                                                                change(prefs, on_intent, move |s| { s.governance.sccache_global_cap_gb = v; });
+                                                            }
+                                                        },
+                                                        for gb in [8u32, 16, 32] {
+                                                            option { value: "{gb}", selected: glob_cap == gb, "{gb} GB" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         div { class: "pt-2 border-t border-raised flex justify-end",
@@ -1522,7 +1666,10 @@ fn AgentResourceLimitsCard() -> Element {
                                         s.governance.build_slots = None;
                                         s.governance.jobs_per_build = None;
                                         s.governance.rust_debug = "lean".to_owned();
-                                        s.governance.use_mold = false;
+                                        s.governance.use_mold = true;
+                                        s.governance.rust_project_sccache_enabled = true;
+                                        s.governance.sccache_project_cap_gb = 4;
+                                        s.governance.sccache_global_cap_gb = 16;
                                     });
                                 },
                                 "Reset to preset"
@@ -4927,6 +5074,10 @@ fn PrototypesSection() -> Element {
                                         && entry.name != wire::devflags::MEMORY_BACKUP_UI
                                         && entry.name != wire::devflags::PROJECT_FIRST_WORKSPACES
                                         && entry.name != wire::devflags::AGENT_BUILD_GOVERNANCE
+                                        && entry.name != wire::devflags::AGENT_TEAMS_PREVIEW
+                                        && entry.name != wire::devflags::UNIFIED_AGENT_IDENTITY
+                                        && entry.name != wire::devflags::RUST_PROJECT_SCCACHE
+                                        && entry.name != wire::devflags::CONTEXT_MENU_RETHINK
                                     {
                                         crate::features::roll::PrototypeInlineSettings { flag: entry.name.clone() }
                                     }

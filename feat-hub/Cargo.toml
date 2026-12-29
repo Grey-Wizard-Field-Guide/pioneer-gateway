@@ -1,0 +1,11 @@
+[package]
+name = "feat-hub"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Isolated pure-Rust domain contract, settings schema, project-slug mapping, and status model for the Pioneer Hub prototype pane"
+
+[dependencies]
+feature-slots = { path = "../feature-slots" }
+serde = { workspace = true }
+serde_json = { workspace = true }

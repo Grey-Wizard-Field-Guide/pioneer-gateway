@@ -1120,4 +1120,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(d);
     }
+
+    #[test]
+    fn governance_settings_round_trip_toggle_persist_and_reload() {
+        let d = dir("gov-roundtrip");
+        let mut s = Settings::load(&d);
+        let init = s.get();
+        assert!(init.governance.use_mold, "use_mold defaults true");
+        assert!(init.governance.rust_project_sccache_enabled, "sccache defaults true when flag & host ready");
+        assert_eq!(init.governance.sccache_project_cap_gb, 4);
+        assert_eq!(init.governance.sccache_global_cap_gb, 16);
+        assert_eq!(init.governance.preset, "balanced");
+        assert_eq!(init.governance.rust_debug, "lean");
+
+        // Toggle OFF & customize via wire::settings_changes (exact Editor write path).
+        let mut edited = init.clone();
+        edited.governance.use_mold = false;
+        edited.governance.rust_project_sccache_enabled = false;
+        edited.governance.sccache_project_cap_gb = 8;
+        edited.governance.sccache_global_cap_gb = 32;
+        edited.governance.preset = "fast".to_owned();
+        edited.governance.build_slots = Some(4);
+        edited.governance.jobs_per_build = Some(8);
+        let changes: Vec<(String, Option<Value>)> = wire::settings_changes(&init, &edited)
+            .into_iter()
+            .map(|c| (c.key, c.value))
+            .collect();
+        assert_eq!(changes.len(), 7, "all 7 governance edits must produce SettingChanges: {changes:?}");
+        let rev1 = s
+            .write(&changes, "editor", Some(s.rev()), Writer::Editor)
+            .expect("all governance.* keys must be registered in settings-list.toml");
+
+        // Reload from disk and verify every override survived.
+        let mut reloaded = Settings::load(&d);
+        let g = reloaded.get().governance;
+        assert!(!g.use_mold);
+        assert!(!g.rust_project_sccache_enabled);
+        assert_eq!(g.sccache_project_cap_gb, 8);
+        assert_eq!(g.sccache_global_cap_gb, 32);
+        assert_eq!(g.preset, "fast");
+        assert_eq!(g.build_slots, Some(4));
+        assert_eq!(g.jobs_per_build, Some(8));
+
+        // Reset back to defaults via None and verify reload restores optimized defaults.
+        let reset: Vec<(String, Option<Value>)> = [
+            "governance.use_mold",
+            "governance.rust_project_sccache_enabled",
+            "governance.sccache_project_cap_gb",
+            "governance.sccache_global_cap_gb",
+            "governance.preset",
+            "governance.build_slots",
+            "governance.jobs_per_build",
+        ]
+        .into_iter()
+        .map(|k| (k.to_owned(), None))
+        .collect();
+        reloaded.write(&reset, "editor", Some(rev1), Writer::Editor).unwrap();
+        let after_reset = Settings::load(&d).get().governance;
+        assert!(after_reset.use_mold);
+        assert!(after_reset.rust_project_sccache_enabled);
+        assert_eq!(after_reset.sccache_project_cap_gb, 4);
+        assert_eq!(after_reset.sccache_global_cap_gb, 16);
+        assert_eq!(after_reset.preset, "balanced");
+        assert_eq!(after_reset.build_slots, None);
+        assert_eq!(after_reset.jobs_per_build, None);
+
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

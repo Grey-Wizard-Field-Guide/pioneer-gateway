@@ -2806,16 +2806,43 @@ fn PaneViewInner(
             c.set(mine.then(|| p.clone()));
         }
     };
+    let open_ctx_rethink = try_use_context::<super::open_box::OpenCtx>();
+    let rethink_on = open_ctx_rethink
+        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::CONTEXT_MENU_RETHINK));
     let floating = float.is_some();
     let float_drag = ctx.float_drag;
-    let mut items = pane_items(&pane, kind_id, session.is_some() || widget.is_some(), locked, floating, true);
-    if let Some(d) = def {
-        let own = d.menu.map(|m| m(&props)).unwrap_or_default();
-        if !own.is_empty() {
-            items.push(super::chat_actions::heading(d.name, if d.id == "chat" { "this chat" } else { "this view" }));
-            items.extend(own);
+    let mut items = if rethink_on {
+        let mut v = Vec::new();
+        if let Some(d) = def {
+            let own = d.menu.map(|m| m(&props)).unwrap_or_default();
+            if !own.is_empty() {
+                v.push(super::chat_actions::heading(
+                    if d.id == "chat" { "Agent & Chat" } else { d.name },
+                    if d.id == "chat" { "this chat" } else { "this view" },
+                ));
+                v.extend(own);
+            }
         }
-    }
+        v.extend(super::chat_actions::pane_items_compact(
+            &pane,
+            kind_id,
+            session.is_some() || widget.is_some(),
+            locked,
+            floating,
+            true,
+        ));
+        v
+    } else {
+        let mut v = pane_items(&pane, kind_id, session.is_some() || widget.is_some(), locked, floating, true);
+        if let Some(d) = def {
+            let own = d.menu.map(|m| m(&props)).unwrap_or_default();
+            if !own.is_empty() {
+                v.push(super::chat_actions::heading(d.name, if d.id == "chat" { "this chat" } else { "this view" }));
+                v.extend(own);
+            }
+        }
+        v
+    };
     let mut moving = ctx.moving;
     let moving_src = moving();
     let el_move = el.clone();
@@ -2922,6 +2949,22 @@ fn PaneViewInner(
         let mut v = vec![];
         if out.has(Part::Badges) {
             v.extend(badge_items.iter().cloned());
+        }
+        if rethink_on && out.has(Part::Float) {
+            v.push(MenuItem {
+                label: if floating { "Put back" } else { "Float pane" },
+                key: "Alt P",
+                icon: if floating { "dock" } else { "float" },
+                intent: MenuAction::Intent(ChatIntent::FloatPane { pane: pane.clone() }),
+            });
+        }
+        if rethink_on && out.has(Part::Lock) {
+            v.push(MenuItem {
+                label: if locked { "Unlock pane" } else { "Lock pane" },
+                key: "",
+                icon: if locked { "unlock" } else { "lock" },
+                intent: MenuAction::Intent(ChatIntent::LockPane { pane: pane.clone(), on: !locked }),
+            });
         }
         if out.has(Part::Mail) {
             if let Some(s) = session.as_deref() {
@@ -3125,6 +3168,33 @@ fn PaneViewInner(
             if !out.has(Part::More) {
                 if let Some(ref dh) = display_host {
                     {dh.render_pane_badge_slot(&tab_id, &pane)}
+                }
+            }
+            {
+                let open_ctx_stale = try_use_context::<crate::components::open_box::OpenCtx>();
+                let roll_ctx = try_use_context::<crate::features::roll::RollUiCtx>();
+                let show_stale_pill = kind_id == "chat"
+                    && open_ctx_stale
+                        .is_some_and(|o| o.registry.read().dev_flags.on(wire::devflags::UNIFIED_AGENT_IDENTITY))
+                    && session
+                        .as_deref()
+                        .is_some_and(|s| roll_ctx.is_some_and(|r| r.is_session_stale(s)));
+                let sid_stale = session.clone().unwrap_or_default();
+                rsx! {
+                    if show_stale_pill {
+                        button {
+                            r#type: "button",
+                            class: "chat-rules-edited-pill shrink-0 h-6 px-2 rounded-full border border-yellow/50 bg-yellow/15 text-yellow text-[10.5px] font-medium cursor-pointer hover:bg-yellow/25",
+                            title: "Agent rules changed since last Roll — click to Roll and apply",
+                            onclick: move |e| {
+                                e.stop_propagation();
+                                if let Some(mut r) = roll_ctx {
+                                    r.open_roll_session(sid_stale.clone());
+                                }
+                            },
+                            "Rules edited"
+                        }
+                    }
                 }
             }
             if !out.has(Part::More) {

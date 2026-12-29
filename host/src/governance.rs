@@ -110,20 +110,73 @@ impl EffectiveLimits {
     }
 }
 
+/// Detect machine total RAM in GiB from `/proc/meminfo` (falls back cleanly to `32` GiB).
+pub fn detect_total_ram_gb() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|tok| tok.parse::<u64>().ok())
+                {
+                    let gib = ((kb + (512 * 1024)) / (1024 * 1024)).max(1) as u32;
+                    return gib;
+                }
+            }
+        }
+    }
+    32
+}
+
+/// RAM-scaled default build slots for the `balanced` preset:
+/// `< 24 GB -> 1`, `24..56 GB -> 2`, `>= 56 GB (64 GB physical machines reporting ~62 GiB) -> 3`.
+pub fn ram_scaled_balanced_slots(total_ram_gb: u32) -> u32 {
+    if total_ram_gb < 24 {
+        1
+    } else if total_ram_gb < 56 {
+        2
+    } else {
+        3
+    }
+}
+
 /// Resolve server-clamped resource limits from Settings + machine core count + optional CI env overrides.
 pub fn resolve_limits(
     settings: &GovernanceSettings,
     cores: usize,
     overrides: &EnvOverrides,
 ) -> EffectiveLimits {
+    resolve_limits_with_ram(settings, cores, 32, overrides)
+}
+
+/// Resolve server-clamped resource limits using both CPU core count and machine RAM GiB.
+pub fn resolve_limits_with_ram(
+    settings: &GovernanceSettings,
+    cores: usize,
+    total_ram_gb: u32,
+    overrides: &EnvOverrides,
+) -> EffectiveLimits {
     let cores = cores.max(1);
     let max_jobs_allowed = cores.saturating_sub(2).max(1).min(16) as u32;
 
+    let balanced_slots = ram_scaled_balanced_slots(total_ram_gb);
+    let fast_slots = if total_ram_gb < 24 {
+        2
+    } else if total_ram_gb < 56 {
+        3
+    } else {
+        4
+    };
+    let quiet_jobs = (cores / 6).clamp(1, 4) as u32;
+    let balanced_jobs = (cores / 4).clamp(2, 6) as u32;
+    let fast_jobs = (cores / 3).clamp(2, 8) as u32;
     let (base_hard, base_swap, base_slots, base_jobs, total_budget) =
         match settings.preset.as_str() {
-            "quiet" => (65u32, 2u32, 1u32, 2u32, (cores / 3).clamp(2, 4) as u32),
-            "fast" => (85u32, 8u32, 3u32, 4u32, ((cores * 2) / 3).clamp(2, 8) as u32),
-            _ => (80u32, 4u32, 2u32, 3u32, (cores / 2).clamp(2, 6) as u32),
+            "quiet" => (65u32, 2u32, 1u32, quiet_jobs, (cores / 3).clamp(2, 6) as u32),
+            "fast" => (85u32, 8u32, fast_slots, fast_jobs, ((cores * 2) / 3).clamp(2, 16) as u32),
+            _ => (80u32, 4u32, balanced_slots, balanced_jobs, (cores / 2).clamp(2, 12) as u32),
         };
 
     let mut slice_mem_max_pct = settings
@@ -377,7 +430,7 @@ const BASIC_MODE_REPROBE_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Verify a candidate executable and its parent directory are not group- or world-writable and
 /// live under trusted system or standard toolchain roots (never an agent-writable project `.venv/bin`).
-fn is_trusted_toolchain_binary(canon_bin: &Path, home: &Path) -> bool {
+pub(crate) fn is_trusted_toolchain_binary(canon_bin: &Path, home: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -419,7 +472,7 @@ fn is_trusted_toolchain_binary(canon_bin: &Path, home: &Path) -> bool {
 
 /// Search `PATH` (and optional extra candidate paths) for a trusted executable binary, returning
 /// its canonical absolute path.
-fn find_trusted_executable_abs(name: &str, home: &Path, extra: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn find_trusted_executable_abs(name: &str, home: &Path, extra: &[PathBuf]) -> Option<PathBuf> {
     let check = |cand: &Path| -> Option<PathBuf> {
         if !cand.is_absolute() || !cand.is_file() {
             return None;
@@ -486,6 +539,13 @@ pub fn detect_mold_abs(home: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Detect `sccache` on trusted absolute `PATH` entries or `~/.cargo/bin/sccache` (never picking
+/// up a project-local or agent-writable binary, verifying non-group/world-writable binary & dir).
+pub fn detect_sccache_abs(home: &Path) -> Option<PathBuf> {
+    let extra = [home.join(".cargo").join("bin").join("sccache")];
+    find_trusted_executable_abs("sccache", home, &extra)
+}
+
 /// Fast Always-ON probe checking whether an external `sccache` TCP server answers on `127.0.0.1:4226`.
 pub fn probe_host_sccache_4226() -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], 4226));
@@ -525,18 +585,28 @@ pub fn apply_mold_rustflags(envs: &mut HashMap<String, String>, mold_abs: &Path)
 /// Apply default `line-tables-only` debug info for agent dev/test builds unless `Project default` is
 /// selected in Settings, `PIONEER_AGENT_RUST_DEBUG=keep` is set, or the env vars are already set.
 pub fn apply_lean_rust_debug_envs(envs: &mut HashMap<String, String>, settings: &GovernanceSettings) {
+    apply_lean_rust_debug_envs_with(
+        envs,
+        settings,
+        std::env::var("PIONEER_AGENT_RUST_DEBUG").ok().as_deref(),
+        |key| std::env::var_os(key).is_some(),
+    );
+}
+
+fn apply_lean_rust_debug_envs_with(
+    envs: &mut HashMap<String, String>,
+    settings: &GovernanceSettings,
+    override_env: Option<&str>,
+    parent_has: impl Fn(&str) -> bool,
+) {
     if settings.rust_debug == "project" {
         return;
     }
-    if std::env::var("PIONEER_AGENT_RUST_DEBUG")
-        .ok()
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("keep"))
-    {
+    if override_env.is_some_and(|v| v.eq_ignore_ascii_case("keep")) {
         return;
     }
     for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
-        if !envs.contains_key(key) && std::env::var_os(key).is_none() {
+        if !envs.contains_key(key) && !parent_has(key) {
             envs.insert(key.to_owned(), "line-tables-only".to_owned());
         }
     }
@@ -559,10 +629,15 @@ pub struct GovernanceManager {
     pub slice_name: String,
     pub gateway_unit: Option<String>,
     pub cores: usize,
+    pub total_ram_gb: u32,
     pub overrides: EnvOverrides,
     pub rust_detected: bool,
     pub rust_version: Option<String>,
     pub mold_path: Option<PathBuf>,
+    pub sccache_path: Option<PathBuf>,
+    pub sccache_confinement_ready: bool,
+    pub sccache_bwrap_net: bool,
+    pub sccache_unavailable_reason: Option<String>,
     pub ionice_available: bool,
     inner: Mutex<GovernanceInner>,
 }
@@ -580,9 +655,29 @@ impl GovernanceManager {
         let slice_name = slice_name_for(instance, port);
         let gateway_unit = discover_gateway_service_unit();
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let total_ram_gb = detect_total_ram_gb();
         let overrides = EnvOverrides::from_env();
         let (rust_detected, rust_version) = detect_rust_toolchain(home);
         let mold_path = if rust_detected { detect_mold_abs(home) } else { None };
+        let sccache_path = if rust_detected { detect_sccache_abs(home) } else { None };
+        let confinement = if rust_detected {
+            crate::sccache_pool::probe_daemon_confinement()
+        } else {
+            crate::sccache_pool::ConfinementProbe {
+                ready: false,
+                bwrap_unshare_net: false,
+                reason: None,
+            }
+        };
+        let sccache_confinement_ready = confinement.ready;
+        let sccache_bwrap_net = confinement.bwrap_unshare_net;
+        let sccache_unavailable_reason = if !rust_detected {
+            None
+        } else if sccache_path.is_none() {
+            Some("sccache is not installed on this machine.".to_owned())
+        } else {
+            confinement.reason
+        };
         let ionice_available = find_ionice().is_some();
         let host_sccache = probe_host_sccache_4226();
 
@@ -590,10 +685,15 @@ impl GovernanceManager {
             slice_name,
             gateway_unit,
             cores,
+            total_ram_gb,
             overrides,
             rust_detected,
             rust_version,
             mold_path,
+            sccache_path,
+            sccache_confinement_ready,
+            sccache_bwrap_net,
+            sccache_unavailable_reason,
             ionice_available,
             inner: Mutex::new(GovernanceInner {
                 probed: false,
@@ -612,7 +712,7 @@ impl GovernanceManager {
     }
 
     pub fn effective_limits(&self, settings: &GovernanceSettings) -> EffectiveLimits {
-        resolve_limits(settings, self.cores, &self.overrides)
+        resolve_limits_with_ram(settings, self.cores, self.total_ram_gb, &self.overrides)
     }
 
     pub fn slice_active(&self) -> bool {
@@ -621,6 +721,10 @@ impl GovernanceManager {
 
     pub fn mold_path(&self) -> Option<&Path> {
         self.mold_path.as_deref()
+    }
+
+    pub fn sccache_path(&self) -> Option<&Path> {
+        self.sccache_path.as_deref()
     }
 
     /// Run the faithful 3 s startup probe (exact real slice + scope properties against `/usr/bin/true`).
@@ -950,9 +1054,13 @@ impl GovernanceManager {
             effective_build_slots: limits.build_slots,
             effective_jobs_per_build: limits.jobs_per_build,
             max_jobs_allowed: limits.max_jobs_allowed,
+            total_ram_gb: self.total_ram_gb,
             rust_detected: self.rust_detected,
             rust_version: self.rust_version.clone(),
             mold_detected: self.mold_path.is_some(),
+            sccache_detected: self.sccache_path.is_some(),
+            sccache_confinement_ready: self.sccache_confinement_ready,
+            sccache_unavailable_reason: self.sccache_unavailable_reason.clone(),
             shim_ready,
             host_sccache_detected,
             cpu_weight: limits.cpu_weight,
@@ -1010,25 +1118,26 @@ mod tests {
     #[test]
     fn presets_clamps_and_dynamic_fallback_jobs_match_design_v3a() {
         let ov = EnvOverrides::default();
-        // Balanced on 24-thread workstation: 60%/80%, 4G, 2 slots, 3 jobs, total budget 6.
+        // Balanced on 24-thread 32 GB workstation: 60%/80%, 4G, 2 slots, 6 jobs (24/4), total budget 12.
         let bal = resolve_limits(&GovernanceSettings::default(), 24, &ov);
         assert_eq!(
             (bal.slice_mem_high_pct, bal.slice_mem_max_pct, bal.slice_swap_gb, bal.build_slots, bal.jobs_per_build),
-            (60, 80, 4, 2, 3)
+            (60, 80, 4, 2, 6)
         );
         assert_eq!((bal.agent_mem_high_pct, bal.agent_mem_max_pct), (50, 70));
-        assert_eq!(bal.fallback_jobs_for_active_agents(1), 3);
-        assert_eq!(bal.fallback_jobs_for_active_agents(2), 3);
-        assert_eq!(bal.fallback_jobs_for_active_agents(3), 2);
-        assert_eq!(bal.fallback_jobs_for_active_agents(1), 3);
+        assert_eq!(bal.fallback_jobs_for_active_agents(1), 6);
+        assert_eq!(bal.fallback_jobs_for_active_agents(2), 6);
+        assert_eq!(bal.fallback_jobs_for_active_agents(3), 4);
+        assert_eq!(bal.fallback_jobs_for_active_agents(4), 3);
 
-        // Balanced on 8-thread 16 GB laptop: total budget 4 -> 3, 2, 1.
+        // Balanced on 8-thread 16 GB laptop: 2 jobs (8/4), total budget 4 -> 2, 2, 1.
         let bal8 = resolve_limits(&GovernanceSettings::default(), 8, &ov);
-        assert_eq!(bal8.fallback_jobs_for_active_agents(1), 3);
+        assert_eq!(bal8.jobs_per_build, 2);
+        assert_eq!(bal8.fallback_jobs_for_active_agents(1), 2);
         assert_eq!(bal8.fallback_jobs_for_active_agents(2), 2);
-        assert_eq!(bal8.fallback_jobs_for_active_agents(3), 1);
+        assert_eq!(bal8.fallback_jobs_for_active_agents(4), 1);
 
-        // Quiet: 45%/65%, 2G, 1 slot, 2 jobs.
+        // Quiet on 24-thread: 45%/65%, 2G, 1 slot, 4 jobs (24/6).
         let quiet = resolve_limits(
             &GovernanceSettings { preset: "quiet".into(), ..Default::default() },
             24,
@@ -1036,10 +1145,10 @@ mod tests {
         );
         assert_eq!(
             (quiet.slice_mem_high_pct, quiet.slice_mem_max_pct, quiet.slice_swap_gb, quiet.build_slots, quiet.jobs_per_build),
-            (45, 65, 2, 1, 2)
+            (45, 65, 2, 1, 4)
         );
 
-        // Fast: 75%/85%, 8G, 3 slots, 4 jobs.
+        // Fast on 24-thread (32 GB): 75%/85%, 8G, 3 slots, 8 jobs (24/3).
         let fast = resolve_limits(
             &GovernanceSettings { preset: "fast".into(), ..Default::default() },
             24,
@@ -1047,8 +1156,16 @@ mod tests {
         );
         assert_eq!(
             (fast.slice_mem_high_pct, fast.slice_mem_max_pct, fast.slice_swap_gb, fast.build_slots, fast.jobs_per_build),
-            (75, 85, 8, 3, 4)
+            (75, 85, 8, 3, 8)
         );
+        // Fast on 64 GB (>= 56 GiB) workstation steps up to 4 build slots.
+        let fast64 = resolve_limits_with_ram(
+            &GovernanceSettings { preset: "fast".into(), ..Default::default() },
+            24,
+            62,
+            &ov,
+        );
+        assert_eq!((fast64.build_slots, fast64.jobs_per_build), (4, 8));
 
         // Out-of-bounds custom values MUST be clamped strictly server-side.
         let extreme = resolve_limits(
@@ -1060,6 +1177,7 @@ mod tests {
                 jobs_per_build: Some(99),
                 rust_debug: "lean".into(),
                 use_mold: false,
+                ..Default::default()
             },
             4,
             &ov,
@@ -1069,6 +1187,20 @@ mod tests {
         assert_eq!(extreme.slice_swap_gb, 8);
         assert_eq!(extreme.build_slots, 4);
         assert_eq!(extreme.jobs_per_build, 2); // 4 - 2 = 2
+
+        // RAM-scaled balanced default build slots (<24G -> 1, 24-48G -> 2, 56G+/64G physical -> 3).
+        let def = GovernanceSettings::default();
+        assert_eq!(resolve_limits_with_ram(&def, 16, 16, &ov).build_slots, 1);
+        assert_eq!(resolve_limits_with_ram(&def, 16, 24, &ov).build_slots, 2);
+        assert_eq!(resolve_limits_with_ram(&def, 16, 48, &ov).build_slots, 2);
+        assert_eq!(resolve_limits_with_ram(&def, 16, 56, &ov).build_slots, 3);
+        assert_eq!(resolve_limits_with_ram(&def, 16, 62, &ov).build_slots, 3);
+        assert_eq!(resolve_limits_with_ram(&def, 16, 64, &ov).build_slots, 3);
+        assert_eq!(resolve_limits_with_ram(&def, 16, 128, &ov).build_slots, 3);
+        assert!(def.use_mold);
+        assert!(def.rust_project_sccache_enabled);
+        assert_eq!(def.sccache_project_cap_gb, 4);
+        assert_eq!(def.sccache_global_cap_gb, 16);
     }
 
     #[test]
@@ -1118,14 +1250,27 @@ mod tests {
     #[test]
     fn lean_debug_and_mold_helpers_respect_settings_and_existing_env() {
         let mut envs = HashMap::new();
-        apply_lean_rust_debug_envs(&mut envs, &GovernanceSettings::default());
+        apply_lean_rust_debug_envs_with(&mut envs, &GovernanceSettings::default(), None, |_| false);
         assert_eq!(envs.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str), Some("line-tables-only"));
         assert_eq!(envs.get("CARGO_PROFILE_TEST_DEBUG").map(String::as_str), Some("line-tables-only"));
 
+        let mut envs_keep = HashMap::new();
+        apply_lean_rust_debug_envs_with(&mut envs_keep, &GovernanceSettings::default(), Some("keep"), |_| false);
+        assert!(!envs_keep.contains_key("CARGO_PROFILE_DEV_DEBUG"));
+
+        let mut envs_parent = HashMap::new();
+        apply_lean_rust_debug_envs_with(&mut envs_parent, &GovernanceSettings::default(), None, |k| {
+            k == "CARGO_PROFILE_DEV_DEBUG"
+        });
+        assert!(!envs_parent.contains_key("CARGO_PROFILE_DEV_DEBUG"));
+        assert_eq!(envs_parent.get("CARGO_PROFILE_TEST_DEBUG").map(String::as_str), Some("line-tables-only"));
+
         let mut envs_proj = HashMap::new();
-        apply_lean_rust_debug_envs(
+        apply_lean_rust_debug_envs_with(
             &mut envs_proj,
             &GovernanceSettings { rust_debug: "project".into(), ..Default::default() },
+            None,
+            |_| false,
         );
         assert!(!envs_proj.contains_key("CARGO_PROFILE_DEV_DEBUG"));
 
