@@ -13,8 +13,20 @@ use std::{
 };
 
 use dioxus::prelude::*;
+pub use feature_slots::{
+    PANE_SCALE_MAX_PCT, PANE_SCALE_MIN_PCT, PANE_THRESHOLD_H, PANE_THRESHOLD_W,
+    approval_card_answerable_in_place,
+};
 
 use super::keymap::{CORE_BINDINGS, InputPolicy, KeyBinding, KeymapRegistry};
+
+/// Per-pane context informing in-pane approval cards whether this pane is currently scaled or
+/// below the `380 × 300 px` threshold so in-place approval controls and keyboard approvals must
+/// stay disabled until opened in `1:1 Focus`.
+#[derive(Clone, Copy)]
+pub struct PaneApprovalGateCtx {
+    pub gated: Signal<bool>,
+}
 
 /// Narrow props handed from the workspace pane host into an isolated feature-pane body
 /// (zero `PaneCtx` or `crate::components` leakage into feature modules).
@@ -138,9 +150,9 @@ pub enum TileMode {
     InteractiveScaled {
         /// Visual screen rect `(x, y, w, h)` of the docked split slot inside `.pane-area`.
         slot_rect: (f64, f64, f64, f64),
-        /// Clamped integer scale percentage `40..=150` (workspace baseline or per-pane override).
+        /// Clamped integer scale percentage `15..=200`.
         scale_pct: u16,
-        /// Subtle header badge shown ONLY when this pane overrides workspace baseline (e.g. `"100%"`, `"55%"`).
+        /// Subtle header badge shown ONLY when this pane overrides baseline (e.g. `"135%"`, `"55%"`).
         override_badge: Option<String>,
     },
     /// Retained strictly for background slots or legacy adapters (never used on docked panes while interactive).
@@ -238,7 +250,11 @@ pub struct ViewportPresentation {
     pub pan_y: f64,
     pub use_tabs: bool,
     pub scope_attr: Option<&'static str>,
+    pub text_scale_attr: Option<&'static str>,
     pub tile_modes: HashMap<String, TileMode>,
+    pub pane_modes: HashMap<String, &'static str>,
+    pub pane_text_scales: HashMap<String, u16>,
+    pub approval_gated_panes: HashSet<String>,
     pub elevated_pane: Option<String>,
 }
 
@@ -258,7 +274,11 @@ impl ViewportPresentation {
             pan_y: 0.0,
             use_tabs: squeezed,
             scope_attr: None,
+            text_scale_attr: None,
             tile_modes: HashMap::new(),
+            pane_modes: HashMap::new(),
+            pane_text_scales: HashMap::new(),
+            approval_gated_panes: HashSet::new(),
             elevated_pane: None,
         }
     }
@@ -338,8 +358,13 @@ pub trait DisplayModeAdapter {
         false
     }
 
-    /// Handle `Alt + Wheel` single-pane scaling gesture (`delta < 0` scales in, `> 0` scales out).
+    /// Handle `Shift + Wheel` single-pane scaling gesture (`delta < 0` scales in, `> 0` scales out).
     fn handle_pane_wheel_scale(&self, _tab_id: &str, _pane_id: &str, _delta: f64) -> bool {
+        false
+    }
+
+    /// Handle `Alt + Wheel` single-pane text reflow gesture (`delta < 0` enlarges, `> 0` shrinks).
+    fn handle_pane_wheel_text_scale(&self, _tab_id: &str, _pane_id: &str, _delta: f64) -> bool {
         false
     }
 
@@ -367,8 +392,13 @@ pub trait DisplayModeAdapter {
     /// Render the `z-[26]` overlay slot inside `.pane-area` (empty when unused).
     fn render_overlay_slot(&self, snap: &DisplayContextSnapshot) -> Element;
 
-    /// Render the subtle per-pane header override badge right before the `⋯` button (empty when none).
-    fn render_pane_badge_slot(&self, _tab_id: &str, _pane_id: &str) -> Element {
+    /// Render the per-pane header controls right before the `⋯` button (empty when none).
+    fn render_pane_badge_slot(
+        &self,
+        _tab_id: &str,
+        _pane_id: &str,
+        _host_ops: &DisplayHostOps,
+    ) -> Element {
         rsx! {}
     }
 
@@ -653,12 +683,17 @@ impl DisplayMountHost {
         adapter.render_overlay_slot(snap)
     }
 
-    /// Render the active adapter's subtle per-pane header badge (empty when none or Flag OFF).
-    pub fn render_pane_badge_slot(&self, tab_id: &str, pane_id: &str) -> Element {
+    /// Render the active adapter's per-pane header controls (empty when none or Flag OFF).
+    pub fn render_pane_badge_slot(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        host_ops: &DisplayHostOps,
+    ) -> Element {
         let Some(adapter) = self.active_adapter_reactive() else {
             return rsx! {};
         };
-        adapter.render_pane_badge_slot(tab_id, pane_id)
+        adapter.render_pane_badge_slot(tab_id, pane_id, host_ops)
     }
 
     /// Render the active adapter's elevated modal header bar.
@@ -931,6 +966,18 @@ fn clear_all_display_inerts_in_document() {
             }
         }
     }
+    if let Ok(nodes) = doc.query_selector_all("[data-display-text-attr]") {
+        for i in 0..nodes.length() {
+            if let Some(el) = nodes.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                if let Some(attr) = el.get_attribute("data-display-text-attr") {
+                    if !attr.is_empty() {
+                        let _ = el.remove_attribute(&attr);
+                    }
+                }
+                let _ = el.remove_attribute("data-display-text-attr");
+            }
+        }
+    }
 }
 
 /// Synchronize a prototype CSS scoping attribute (e.g. `data-proto-<flag>`) on a host container
@@ -956,6 +1003,45 @@ pub fn sync_element_scope_attr(el: &web_sys::Element, scope_attr: Option<&str>) 
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sync_element_scope_attr(_el: &web_sys::Element, _scope_attr: Option<&str>) {}
+
+/// Synchronize an adapter-named text-scale attribute on a `.pane` element without hardcoding any
+/// prototype-specific attribute name in core markup.
+#[cfg(target_arch = "wasm32")]
+pub fn sync_element_text_scale_attr(
+    el: &web_sys::Element,
+    attr_name: Option<&str>,
+    value: Option<u16>,
+) {
+    let prev = el.get_attribute("data-display-text-attr");
+    match (attr_name.filter(|s| !s.is_empty()), value) {
+        (Some(name), Some(val)) => {
+            if let Some(old) = prev.as_deref().filter(|o| !o.is_empty() && *o != name) {
+                let _ = el.remove_attribute(old);
+            }
+            let val_str = val.to_string();
+            if el.get_attribute(name).as_deref() != Some(val_str.as_str()) {
+                let _ = el.set_attribute(name, &val_str);
+            }
+            if prev.as_deref() != Some(name) {
+                let _ = el.set_attribute("data-display-text-attr", name);
+            }
+        }
+        _ => {
+            if let Some(old) = prev.filter(|s| !s.is_empty()) {
+                let _ = el.remove_attribute(&old);
+            }
+            let _ = el.remove_attribute("data-display-text-attr");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_element_text_scale_attr(
+    _el: &web_sys::Element,
+    _attr_name: Option<&str>,
+    _value: Option<u16>,
+) {
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn clear_all_display_inerts_in_document() {}

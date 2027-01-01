@@ -400,10 +400,22 @@ impl HostState {
             }
             return;
         }
-        //  (`mail-signed-by-its-mailbox`): the mail tells its chat the mailbox it holds.
-        let holds = self.signed_by_mailbox().then(|| self.mail.lock().unwrap().of_chat(chat).map(|m| m.name.clone())).flatten();
+        //  (`mail-signed-by-its-mailbox`): the mail tells its chat the mailbox it holds and,
+        //  when `from:` matches a real registered mailbox with an existing `to-<sender>/` folder,
+        //  where to write the answer using the Gateway's canonical mailbox name (never raw header text).
+        let (holds, reply_sender) = if self.signed_by_mailbox() {
+            let r = self.mail.lock().unwrap();
+            let holds = r.of_chat(chat).map(|m| m.name.clone());
+            let reply_sender = (!meta.header.from.is_empty())
+                .then(|| r.holder(&meta.header.from).map(|m| m.name.clone()))
+                .flatten();
+            (holds, reply_sender)
+        } else {
+            (None, None)
+        };
         let flags = self.dev_flags_snapshot();
-        let text = mail::delivered_text(&meta, holds.as_deref(), &flags);
+        let reply_to = self.mail_folder_rw().zip(reply_sender.as_deref());
+        let text = mail::delivered_text_with_reply(&meta, holds.as_deref(), reply_to, &flags);
         if run == super::RunState::Running && self.takes_a_prompt(chat) {
             self.mail.lock().unwrap().set(key, "sent", chat, "");
             eprintln!("mail: {key} goes into {chat}");
@@ -413,7 +425,7 @@ impl HostState {
         }
         let n = self.queue_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("m{}-{n}", crate::workspace::now_ms());
-        self.queues.lock().unwrap().entry(chat.to_owned()).or_default().push(wire::Queued { id, text, blocks: vec![], mid_turn: false, mail: Some(meta) });
+        self.queues.lock().unwrap().entry(chat.to_owned()).or_default().push(wire::Queued { id, text, blocks: vec![], mid_turn: false, steer_id: None, mail: Some(meta) });
         self.mail.lock().unwrap().set(key, "queued", chat, "");
         self.queue_changed(chat);
         self.mail_changed();
@@ -495,6 +507,7 @@ impl HostState {
             text,
             blocks: vec![],
             mid_turn: false,
+            steer_id: None,
             mail: Some(meta),
         });
         self.queue_changed(chat);

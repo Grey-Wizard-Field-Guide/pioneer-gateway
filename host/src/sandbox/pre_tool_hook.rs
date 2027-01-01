@@ -21,6 +21,20 @@ const DEFAULT_GUARD_ENV_VAR: &str = "PIONEER_SECURITY_HOOK";
 /// Host-controlled environment variable carrying a verified session ID when known at launch.
 /// `--pre-tool-guard` NEVER trusts caller/tool-supplied session IDs from stdin JSON.
 pub const VERIFIED_SESSION_ENV_VAR: &str = "PIONEER_VERIFIED_SESSION_ID";
+/// Host-controlled environment variable pointing to a per-launch read-only file
+/// (`<state_dir>/runtime-sessions/<nonce>/sid`) atomically populated by Gateway once `session/new`
+/// or `session/fork` establishes the verified wire session ID.
+pub const VERIFIED_SESSION_FILE_ENV_VAR: &str = "PIONEER_VERIFIED_SESSION_FILE";
+
+/// Read and strictly validate a host-written verified session ID file (capped at 256 bytes).
+pub fn read_verified_session_id_from_file(path: &Path) -> Option<String> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    let mut limited = f.take(256);
+    limited.read_to_string(&mut buf).ok()?;
+    let trimmed = buf.trim();
+    is_valid_session_scratch_id(trimmed).then(|| trimmed.to_owned())
+}
 
 /// Process-wide mutex serializing `hooks.json` read-modify-write-rename across concurrent session startups.
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
@@ -524,7 +538,14 @@ pub fn maybe_run_pre_tool_guard() {
         }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let verified_sid = std::env::var(VERIFIED_SESSION_ENV_VAR).ok();
+        let verified_sid = std::env::var(VERIFIED_SESSION_ENV_VAR)
+            .ok()
+            .filter(|s| is_valid_session_scratch_id(s))
+            .or_else(|| {
+                std::env::var_os(VERIFIED_SESSION_FILE_ENV_VAR)
+                    .map(PathBuf::from)
+                    .and_then(|p| read_verified_session_id_from_file(&p))
+            });
         evaluate_pre_tool_guard_input_with_session(&buf, true, &home, &fallback_cwd, verified_sid.as_deref())
     })
     .unwrap_or_else(|_| force_ask_json("Pioneer security hook error; owner confirmation required."));
@@ -854,6 +875,107 @@ mod tests {
             .filter(|n| n.starts_with(".hooks.json.tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files found: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_new_runtime_session_file_and_cross_chat_sandbox_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-open-new-rt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let state_dir = base.join("state");
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        crate::sandbox::register_gateway_state_dir(&state_dir);
+
+        // 1. Allocate two distinct per-launch runtime-session directories for Chat A and Chat B.
+        let dir_a = crate::agent::make_runtime_session_dir(&state_dir).expect("make dir_a");
+        let dir_b = crate::agent::make_runtime_session_dir(&state_dir).expect("make dir_b");
+        assert_ne!(dir_a, dir_b);
+        let parent_rt = state_dir.join("runtime-sessions");
+
+        let sid_a = "test-session-alpha";
+        let sid_b = "test-session-beta";
+        crate::agent::write_verified_session_file(&dir_a, sid_a).expect("write sid_a");
+        crate::agent::write_verified_session_file(&dir_b, sid_b).expect("write sid_b");
+        assert!(crate::agent::write_verified_session_file(&dir_a, "../escape").is_err());
+
+        // 2. read_verified_session_id_from_file reads & validates sid_a, rejecting invalid content.
+        assert_eq!(read_verified_session_id_from_file(&dir_a.join("sid")).as_deref(), Some(sid_a));
+        let bad_file = dir_a.join("bad-sid");
+        std::fs::write(&bad_file, "../traversal\n").unwrap();
+        assert_eq!(read_verified_session_id_from_file(&bad_file), None);
+
+        // 3. Narrow carve-out: ONLY `<state_dir>/runtime-sessions/<nonce>` is recognized, NEVER the
+        //    parent `runtime-sessions/` directory or deeper subpaths, and NEVER as writable!
+        assert!(crate::sandbox::is_gateway_runtime_session_dir_current(&dir_a, &home));
+        assert!(!crate::sandbox::is_gateway_runtime_session_dir_current(&parent_rt, &home));
+        assert!(!crate::sandbox::is_gateway_runtime_session_dir_current(&dir_a.join("sid"), &home));
+        assert!(crate::sandbox::is_kernel_excluded_secret_root(&parent_rt, &home).is_some());
+
+        // 4. Chat A mounts ONLY dir_a strictly Landlock-RO (never RW, never parent, never dir_b!).
+        let model_a = crate::sandbox::SessionAccessModel::for_session(
+            &proj,
+            &[],
+            // Even if someone tried to pass dir_a in agent_rw_dirs, it must NOT be granted RW!
+            std::slice::from_ref(&dir_a),
+            &[dir_a.clone(), parent_rt.clone()],
+            None,
+            &[],
+            &[],
+            &home,
+        );
+        let prof_a = model_a.to_sandbox_profile();
+        let dir_a_r = resolve_path_strict(&dir_a);
+        let dir_b_r = resolve_path_strict(&dir_b);
+        let parent_rt_r = resolve_path_strict(&parent_rt);
+        assert!(prof_a.read_paths.contains(&dir_a_r), "Chat A must mount its own nonce dir RO");
+        assert!(!prof_a.read_write_paths.contains(&dir_a_r), "nonce dir must NEVER be mounted RW");
+        assert!(!prof_a.read_paths.contains(&parent_rt_r), "parent runtime-sessions/ must NEVER be mounted");
+        assert!(!prof_a.read_paths.contains(&dir_b_r), "Chat A must NEVER see Chat B's nonce dir");
+
+        // 5. Using the verified SID read from `<nonce_a>/sid`, pre-tool guard allows Chat A's own
+        //    brain/<sid_a>/scratch/* while gating Chat B's brain/<sid_b>/scratch/*.
+        let scratch_a = home.join(".gemini/antigravity-cli/brain").join(sid_a).join("scratch");
+        let scratch_b = home.join(".gemini/antigravity-cli/brain").join(sid_b).join("scratch");
+        std::fs::create_dir_all(&scratch_a).unwrap();
+        std::fs::create_dir_all(&scratch_b).unwrap();
+        let loaded_sid_a = read_verified_session_id_from_file(&dir_a.join("sid"));
+        let own_payload = json!({
+            "toolCall": { "name": "write_file", "args": { "Path": scratch_a.join("plan.md").display().to_string(), "Content": "ok" } },
+            "cwd": proj.display().to_string()
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_pre_tool_guard_input_with_session(&own_payload, true, &home, &proj, loaded_sid_a.as_deref()),
+            ""
+        );
+        let other_payload = json!({
+            "toolCall": { "name": "write_file", "args": { "Path": scratch_b.join("pwn.md").display().to_string(), "Content": "no" } },
+            "cwd": proj.display().to_string()
+        })
+        .to_string();
+        let other_resp: Value = serde_json::from_str(
+            &evaluate_pre_tool_guard_input_with_session(&other_payload, true, &home, &proj, loaded_sid_a.as_deref()),
+        )
+        .unwrap();
+        assert_eq!(other_resp["decision"].as_str(), Some("force_ask"));
+
+        // 6. Startup sweep removes dead-PID orphaned dirs while preserving live-PID dirs.
+        let dead_dir = parent_rt.join("99999999-deadbeef01234567");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::write(dead_dir.join("pid"), "99999999\n").unwrap();
+        crate::agent::sweep_stale_runtime_sessions(&state_dir);
+        assert!(!dead_dir.exists(), "dead-PID runtime-session dir must be cleaned up on startup");
+        assert!(dir_a.exists(), "live-PID runtime-session dir must be preserved");
 
         let _ = std::fs::remove_dir_all(&base);
     }

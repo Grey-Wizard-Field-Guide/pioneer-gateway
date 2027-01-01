@@ -466,6 +466,8 @@ pub fn Composer(
     /// Which of them are mail, by sender, parallel to `queue`: a chip of its own, never the
     /// design rule to edit.
     #[props(default)] queue_mail: Vec<Option<String>>,
+    /// Number of mid-turn steers currently in flight for this chat.
+    #[props(default)] inflight_steers: usize,
     /// Why they couldn't be told mid-turn, when they couldn't.
     #[props(default)] queue_note: Option<String>,
     /// The agent takes new information during a turn (its `_meta.steering.supported`).
@@ -1375,9 +1377,25 @@ pub fn Composer(
                             }
                         }
                         DocKey::ChordStart { now, in_box } => {
-                            if !enabled.get() || *hold_talking.peek() {
+                            if !enabled.get() {
                                 flag.set(false);
                                 continue;
+                            }
+                            // Rapid follow-up press within the 40 ms release debounce window:
+                            // finalize the released prior clip synchronously instead of dropping
+                            // the new hotkey press!
+                            if *hold_talking.peek() {
+                                let prior_released = run.peek().as_ref().is_some_and(|r| r.ups);
+                                if prior_released {
+                                    let too_brief = run
+                                        .peek()
+                                        .as_ref()
+                                        .is_some_and(|r| (now - r.started_at) < FAST_BRIEF_TAP_MS);
+                                    end(too_brief);
+                                } else {
+                                    flag.set(false);
+                                    continue;
+                                }
                             }
                             let orig = text.peek();
                             let anc = capture_selection(&area, &orig, in_box || *focused_once.peek());
@@ -1757,8 +1775,8 @@ pub fn Composer(
                         }
                     }
                 }
-                // Queued messages (untold only; injected mid-turn messages go directly into the thread).
-                if untold > 0 || (running && queue_note.is_some()) {
+                // Queued messages and live in-flight steer controls.
+                if untold > 0 || inflight_steers > 0 || (running && queue_note.is_some()) {
                     div { class: "flex flex-wrap items-center gap-2 mb-2",
                         for (i, q) in queue.iter().enumerate().filter(|(i, _)| !queue_mid.get(*i).copied().unwrap_or(false)) {
                             {
@@ -1781,7 +1799,7 @@ pub fn Composer(
                                             button { class: "chip-edit text-faint hover:text-fg px-1 cursor-pointer", title: "edit",
                                                 onclick: move |_| { text.set(q2.clone()); if let Some(s) = s1.clone() { on_intent.call(ChatIntent::Unqueue { session_id: s, index: i }); } },
                                                 "✎" }
-                                            button { class: "chip-send text-faint hover:text-blue px-1 cursor-pointer", title: "Stop and send: stops the running turn, then sends this",
+                                            button { class: "chip-send text-faint hover:text-blue px-1 cursor-pointer", title: "Stop & send now: stops the running turn, then sends this",
                                                 onclick: move |_| if let Some(s) = s2.clone() { on_intent.call(ChatIntent::SendNow { session_id: s, index: i }) },
                                                 "⏵" }
                                             button { class: "chip-drop text-faint hover:text-red px-1 cursor-pointer", title: "drop",
@@ -1814,15 +1832,26 @@ pub fn Composer(
                         if let Some(n) = queue_note.clone().filter(|_| untold > 0 || running) {
                             span { class: "queue-note text-yellow text-[11.5px]", "{n}" }
                         }
-                        if running && untold > 0 && (!steering || queue_note.is_some()) {
+                        if inflight_steers > 0 || (running && untold > 0 && (!steering || queue_note.is_some())) {
                             button { class: "stop-and-send inline-flex items-center gap-1.5 h-6 px-2.5 rounded-xl border border-line2 bg-card text-fg text-[12px] cursor-pointer hover:border-blue",
-                                title: "Stops the running turn, then sends the first queued message",
+                                title: if inflight_steers > 0 {
+                                    "Stops the running turn immediately and sends your waiting message as a fresh turn"
+                                } else {
+                                    "Stops the running turn, then sends the first queued message"
+                                },
                                 onclick: {
                                     let s = session.clone();
+                                    let has_inflight = inflight_steers > 0;
                                     let first = queue_mid.iter().position(|m| !m).unwrap_or(0);
-                                    move |_| if let Some(s) = s.clone() { on_intent.call(ChatIntent::SendNow { session_id: s, index: first }) }
+                                    move |_| if let Some(s) = s.clone() {
+                                        if has_inflight {
+                                            on_intent.call(ChatIntent::InterruptAndSend { session_id: s });
+                                        } else {
+                                            on_intent.call(ChatIntent::SendNow { session_id: s, index: first });
+                                        }
+                                    }
                                 },
-                                "Stop and send"
+                                "Stop & send now"
                             }
                         }
                     }
@@ -1970,6 +1999,7 @@ pub fn Composer(
                 textarea {
                     // With an icon: the first line pushed in past it, on its baseline (`composer-has-icon`).
                     class: if has_icon { "composer-has-icon w-full min-h-8 max-h-[40vh] overflow-y-auto resize-none bg-transparent outline-none text-fg-strong text-[13.5px] leading-[21px] placeholder:text-faint indent-[42px] pt-[11px]" } else { "w-full min-h-6 max-h-[40vh] overflow-y-auto resize-none bg-transparent outline-none text-fg-strong text-[13.5px] leading-[21px] placeholder:text-faint" },
+                    "data-composer-input": "yes",
                     rows: "1",
                     disabled: !enabled,
                     placeholder: if listening { "Listening…".to_owned() } else if let Some(p) = &placeholder { p.clone() } else if enabled { "Message the agent".to_owned() } else { "Start a session to write here".to_owned() },

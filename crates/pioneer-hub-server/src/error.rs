@@ -28,8 +28,6 @@ pub enum ServerError {
     #[error("event log error: {0}")]
     EventLog(String),
 
-    #[error("sqlite error: {0}")]
-    Sqlite(String),
 
     #[error("projection error: {0}")]
     Projection(String),
@@ -81,11 +79,6 @@ impl IntoResponse for ServerError {
             Self::EventLog(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "event_log_error",
-                Vec::new(),
-            ),
-            Self::Sqlite(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "sqlite_error",
                 Vec::new(),
             ),
             Self::Projection(_) => (

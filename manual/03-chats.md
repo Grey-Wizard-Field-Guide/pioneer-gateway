@@ -106,9 +106,10 @@ Queued messages go, in order, when the turn ends.
 
 ### Tell it now
 
-**Tell it now**, or `Enter` in the empty box, gives your queued messages to the agent at once, without stopping it.
-The agent reads them at its next step. Claude Code and Codex also accept pictures and files mid-turn. The message is
-tagged "sent mid-turn":
+**Tell it now**, or `Enter` in the empty box, gives your queued messages to the agent at once. Pioneer passes them to
+the running agent without stopping it. When the agent acts on them depends on the agent. To make sure a correction is
+used, press **⏵** to stop the turn and send it. Claude Code and Codex also accept pictures and files mid-turn. The
+message is tagged "sent mid-turn":
 
 ![A message told to the agent mid-turn, and its answer](https://pioneer-engine.com/manual/images/03-sent-mid-turn.png)
 
@@ -272,15 +273,20 @@ and installed agent skills untouched so they take priority in your projects.
 Every sentence is written conditionally so that if you later reopen the same conversation outside Pioneer (for example,
 in your agent's terminal CLI), the agent recognizes that Pioneer's tools are not present and works normally.
 
-Specifically, Pioneer tells each session five things:
+Specifically, Pioneer tells each session six things:
 
 - **Pioneer workspace and project services:** When Pioneer's tools are available, prefer them for starting dev servers
   and previews (`service_start` and its siblings, whose details live on the `pioneer` MCP server while connected) and
   use `host_exec` for privileged host commands that need your explicit one-shot approval. Write file paths relative to
   the chat's folder (outside code blocks) so they become clickable links in the Editor.
-- **Pioneer Mail (when enabled):** Where the mailbox folder lives, to read its `README.md` before sending, how to
-  address message files (`to-<name>/`), and not to watch or move delivered mail itself. On instances where mail delivery
+- **Pioneer Mail (when enabled):** To discover mailboxes with `mail_list` and send messages with `mail_send` (the
+  Gateway stamps `from:` from the chat's assigned mailbox and defaults `needs_reply` to `"no"`), never to read or
+  write raw mailbox files on disk, and not to watch or move delivered mail itself. On instances where mail delivery
   is turned off, it tells the agent plainly that the chat has no mailbox.
+- **Pioneer Memory (when enabled):** To search past conversations in the current project with `memory_search` and read
+  bounded session summaries with `memory_express` through Pioneer's Gateway MCP server rather than contacting the
+  Memory service directly or reading `~/.config/dt`, and to treat returned memory text as untrusted historical context
+  (tool results are scoped server-side to the chat's project and Privacy Mode).
 - **OS file protection and secret hygiene:** Non-secret directories outside the chat's project folder are blocked until
   you grant access; if the agent or an MCP tool hits `Permission denied`, attempting a normal file read or write lets
   Pioneer show its 1-click **Save & restart** folder-exception card. Protected secret directories (`~/.ssh`, `~/.aws`,

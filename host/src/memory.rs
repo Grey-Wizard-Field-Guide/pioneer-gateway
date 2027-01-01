@@ -2975,6 +2975,7 @@ mod tests {
             options_ref: None,
             ran_in: None,
             held: None,
+            runtime_posture: None,
         };
         assert_eq!(super::icon_id(&entry), "pio_12345678-1234-4123-8123-1234567890ab");
         entry.name = None;

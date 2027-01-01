@@ -1,6 +1,5 @@
 //! Recorded planning facts only. Nothing here authorizes a transition or deployment.
 use super::*;
-use crate::sqlite_ffi::SqliteConn;
 use axum::{
     extract::{ConnectInfo, Request},
     http::HeaderMap,
@@ -558,7 +557,6 @@ mod tests {
         }
         let snapshot_before = snapshot(&s, "pioneer").unwrap();
         drop(s);
-        fs::remove_file(dir.join("index.sqlite")).unwrap();
         let mut cold = open();
         cold.enable_workflow(None).unwrap();
         assert_eq!(snapshot(&cold, "pioneer").unwrap(), snapshot_before);

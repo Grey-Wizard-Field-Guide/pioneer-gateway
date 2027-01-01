@@ -23,6 +23,35 @@ use serde_json::Value;
 /// JSON-RPC error code returned when a disabled feature is invoked (fail-closed).
 pub const FEATURE_DISABLED_CODE: i32 = -32004;
 
+/// Minimum per-pane HUD scale percentage (`15%`).
+pub const PANE_SCALE_MIN_PCT: u16 = 15;
+/// Maximum per-pane HUD scale percentage (`200%`).
+pub const PANE_SCALE_MAX_PCT: u16 = 200;
+/// Minimum physical slot width (px) for `1:1` content mode and in-place approval cards.
+pub const PANE_THRESHOLD_W: f64 = 380.0;
+/// Minimum physical slot height (px) for `1:1` content mode and in-place approval cards.
+pub const PANE_THRESHOLD_H: f64 = 300.0;
+
+/// Unified safe scaled/miniature approval rule:
+/// An in-pane approval card is answerable in place ONLY when:
+/// - `is_1to1_focus == true`, OR
+/// - `slot_w >= 380.0 && slot_h >= 300.0 && effective_scale == 100`.
+pub fn approval_card_answerable_in_place(
+    is_1to1_focus: bool,
+    slot_w: f64,
+    slot_h: f64,
+    effective_scale: u16,
+) -> bool {
+    if is_1to1_focus {
+        return true;
+    }
+    slot_w.is_finite()
+        && slot_h.is_finite()
+        && slot_w >= PANE_THRESHOLD_W
+        && slot_h >= PANE_THRESHOLD_H
+        && effective_scale == 100
+}
+
 /// Lifecycle tier of a feature flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

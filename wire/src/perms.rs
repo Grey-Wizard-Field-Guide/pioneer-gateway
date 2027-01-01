@@ -356,6 +356,70 @@ pub enum SandboxKind {
     None,
 }
 
+/// Execution security posture for an exact folder or individual chat (`security-postures-preview`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPosture {
+    /// OS kernel sandbox active (Landlock / bwrap) with quiet workspace defaults.
+    #[default]
+    OsSandboxed,
+    /// Unsandboxed execution keeping the agent's asking mode and Gateway secret env-var scrub.
+    HarnessNative,
+    /// Unsandboxed execution permitting harness bypass mode (requires explicit separate confirmation).
+    HarnessNativeNoPrompts,
+}
+
+impl SandboxPosture {
+    pub fn is_unsandboxed(self) -> bool {
+        !matches!(self, Self::OsSandboxed)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OsSandboxed => "OS Sandboxed",
+            Self::HarnessNative => "Harness Native · Agent asks first",
+            Self::HarnessNativeNoPrompts => "No sandbox · No prompts",
+        }
+    }
+
+    pub fn chip_label(self, accept_all: bool) -> &'static str {
+        match (self, accept_all) {
+            (Self::OsSandboxed, true) => "Protected · Accept All",
+            (Self::OsSandboxed, false) => "Protected",
+            (Self::HarnessNative, _) => "Harness Native · Agent asks first",
+            (Self::HarnessNativeNoPrompts, _) => "No sandbox · No prompts",
+        }
+    }
+}
+
+/// Process-truth runtime posture snapshot attached to `SessionEntry` (`Now` vs `After restart`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePosture {
+    pub sandbox_active: bool,
+    pub effective: SandboxPosture,
+    pub configured: SandboxPosture,
+}
+
+/// Persisted sticky per-chat Accept All binding (`security-postures-preview`).
+/// Restored on Gateway startup only when `(session_id, agent_id, folder, posture)` all match
+/// and the session runs with an active OS sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyAcceptAll {
+    pub session_id: String,
+    pub agent_id: AgentId,
+    pub folder: String,
+    pub posture: SandboxPosture,
+}
+
+/// Allowed per-chat config opt-in targets (`security-postures-preview`).
+/// `.mcp.json` and `.git/hooks` remain unconditionally locked and are never accepted here.
+pub const ALLOWED_CHAT_CONFIG_OPT_INS: &[&str] = &[".agents", ".cargo/config.toml"];
+
+/// Whether `target` is a valid per-chat config opt-in target.
+pub fn is_allowed_chat_config_opt_in(target: &str) -> bool {
+    ALLOWED_CHAT_CONFIG_OPT_INS.contains(&target)
+}
+
 impl SandboxKind {
     pub fn label(self) -> &'static str {
         match self {
@@ -865,6 +929,21 @@ pub struct Permissions {
     /// Per-project hardware device overrides keyed by canonicalized folder path (`hardware-device-permissions`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_devices: BTreeMap<String, DeviceOverride>,
+    /// Persisted sticky per-chat Accept All bindings (`security-postures-preview`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sticky_accept_all: Vec<StickyAcceptAll>,
+    /// Exact-folder default execution posture (`security-postures-preview`). Never inherited by subfolders/worktrees/forks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_postures: BTreeMap<String, SandboxPosture>,
+    /// Per-chat execution posture overrides (`security-postures-preview`). Never copied on fork.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chat_postures: BTreeMap<String, SandboxPosture>,
+    /// Folder-scoped opt-ins allowing in-project `.env*` / `.envrc` access (`security-postures-preview`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_env_opt_ins: BTreeMap<String, bool>,
+    /// Per-chat-only opt-ins for specific config paths (`".agents"`, `".cargo/config.toml"`; never copied on fork).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chat_config_opt_ins: BTreeMap<String, Vec<String>>,
 }
 
 impl PermissionsOp {
@@ -890,6 +969,11 @@ impl PermissionsOp {
             PermissionsOp::SetAgentSandbox { enabled, .. } => !*enabled,
             PermissionsOp::SetDeviceDefault { on, .. } => *on,
             PermissionsOp::SetFolderDevice { value, .. } => *value != Some(false),
+            PermissionsOp::SetFolderPosture { posture, .. } => posture.is_unsandboxed(),
+            PermissionsOp::SetChatPosture { posture, .. } => posture.is_some_and(SandboxPosture::is_unsandboxed),
+            PermissionsOp::ApplyPostureToIdle { .. } => false,
+            PermissionsOp::SetProjectEnvOptIn { on, .. } => *on,
+            PermissionsOp::SetChatConfigOptIn { on, .. } => *on,
         }
     }
 }
@@ -983,6 +1067,19 @@ pub enum PermissionsOp {
     SetDeviceDefault { category: DeviceCategory, on: bool },
     /// Set or clear (`None` = inherit app-wide) a per-project hardware device override (`hardware-device-permissions`).
     SetFolderDevice { folder: String, category: DeviceCategory, value: Option<bool> },
+    /// Set exact-folder execution posture (`security-postures-preview`).
+    SetFolderPosture { folder: String, posture: SandboxPosture },
+    /// Set or clear (`None` = inherit exact-folder default) a per-chat execution posture (`security-postures-preview`).
+    SetChatPosture { session_id: String, posture: Option<SandboxPosture> },
+    /// Restart idle sessions whose active runtime posture differs from their configured posture (`security-postures-preview`).
+    ApplyPostureToIdle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+    },
+    /// Toggle folder-scoped opt-in for in-project `.env*` / `.envrc` access (`security-postures-preview`).
+    SetProjectEnvOptIn { folder: String, on: bool },
+    /// Toggle per-chat-only opt-in for `".agents"` or `".cargo/config.toml"` (`security-postures-preview`).
+    SetChatConfigOptIn { session_id: String, target: String, on: bool },
 }
 
 /// How the Editor answered a call itself (`host/pioneer_answered`): the card is marked so.
@@ -1445,5 +1542,53 @@ mod tests {
         meta.insert(DEADLINE_MS_META.into(), serde_json::Value::from(1_700_000_123_456u64));
         assert_eq!(deadline_ms(Some(&meta)), Some(1_700_000_123_456));
         assert_eq!(effective_deadline_ms(Some(&meta)), Some(1_700_000_123_456));
+    }
+
+    #[test]
+    fn security_postures_types_widens_and_config_opt_in_allowlist() {
+        assert_eq!(SandboxPosture::default(), SandboxPosture::OsSandboxed);
+        assert!(!SandboxPosture::OsSandboxed.is_unsandboxed());
+        assert!(SandboxPosture::HarnessNative.is_unsandboxed());
+        assert!(SandboxPosture::HarnessNativeNoPrompts.is_unsandboxed());
+        assert_eq!(SandboxPosture::OsSandboxed.chip_label(false), "Protected");
+        assert_eq!(SandboxPosture::OsSandboxed.chip_label(true), "Protected · Accept All");
+        assert_eq!(SandboxPosture::HarnessNative.chip_label(true), "Harness Native · Agent asks first");
+        assert_eq!(SandboxPosture::HarnessNativeNoPrompts.chip_label(false), "No sandbox · No prompts");
+
+        // Widening checks for posture and opt-in ops.
+        assert!(!PermissionsOp::SetFolderPosture { folder: "/p".into(), posture: SandboxPosture::OsSandboxed }.widens());
+        assert!(PermissionsOp::SetFolderPosture { folder: "/p".into(), posture: SandboxPosture::HarnessNative }.widens());
+        assert!(PermissionsOp::SetFolderPosture { folder: "/p".into(), posture: SandboxPosture::HarnessNativeNoPrompts }.widens());
+        assert!(!PermissionsOp::SetChatPosture { session_id: "s".into(), posture: None }.widens());
+        assert!(!PermissionsOp::SetChatPosture { session_id: "s".into(), posture: Some(SandboxPosture::OsSandboxed) }.widens());
+        assert!(PermissionsOp::SetChatPosture { session_id: "s".into(), posture: Some(SandboxPosture::HarnessNative) }.widens());
+        assert!(!PermissionsOp::ApplyPostureToIdle { folder: None }.widens());
+        assert!(PermissionsOp::SetProjectEnvOptIn { folder: "/p".into(), on: true }.widens());
+        assert!(!PermissionsOp::SetProjectEnvOptIn { folder: "/p".into(), on: false }.widens());
+        assert!(PermissionsOp::SetChatConfigOptIn { session_id: "s".into(), target: ".agents".into(), on: true }.widens());
+        assert!(!PermissionsOp::SetChatConfigOptIn { session_id: "s".into(), target: ".agents".into(), on: false }.widens());
+
+        // Strict allowlist for per-chat config opt-ins: .mcp.json and .git/hooks stay locked.
+        assert!(is_allowed_chat_config_opt_in(".agents"));
+        assert!(is_allowed_chat_config_opt_in(".cargo/config.toml"));
+        assert!(!is_allowed_chat_config_opt_in(".mcp.json"));
+        assert!(!is_allowed_chat_config_opt_in(".git/hooks"));
+        assert!(!is_allowed_chat_config_opt_in(".git/config"));
+
+        // Round-trip & backward-compatible empty omission.
+        let default_json = serde_json::to_string(&Permissions::default()).unwrap();
+        assert!(!default_json.contains("sticky_accept_all"));
+        assert!(!default_json.contains("folder_postures"));
+        assert!(!default_json.contains("chat_postures"));
+        assert!(!default_json.contains("project_env_opt_ins"));
+        assert!(!default_json.contains("chat_config_opt_ins"));
+
+        let rp = RuntimePosture {
+            sandbox_active: false,
+            effective: SandboxPosture::HarnessNative,
+            configured: SandboxPosture::OsSandboxed,
+        };
+        let rp_json = serde_json::to_string(&rp).unwrap();
+        assert_eq!(serde_json::from_str::<RuntimePosture>(&rp_json).unwrap(), rp);
     }
 }

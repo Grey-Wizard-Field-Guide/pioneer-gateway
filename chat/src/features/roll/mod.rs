@@ -604,7 +604,7 @@ pub fn PrototypeInlineSettings(flag: String) -> Element {
                             let cur_num = cur.as_i64().unwrap_or(default).clamp(min, max);
                             let k_input = key.clone();
                             let mut save_input = save_key.clone();
-                            let is_pct = key.ends_with("_pct") && max <= 100;
+                            let is_pct = key.ends_with("_pct") && max <= 200;
                             let range_label = if is_pct {
                                 format!("{min}% to {max}%")
                             } else {

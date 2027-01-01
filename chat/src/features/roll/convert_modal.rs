@@ -488,13 +488,12 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                     // ---- Agent Name ----
                     div { class: "flex flex-col gap-1 min-w-0",
                         label { class: "text-[11.5px] font-semibold text-muted", "Agent Name" }
-                        input {
-                            r#type: "text",
-                            class: "convert-input-name h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg-strong text-[12.5px] outline-none focus:border-blue",
-                            maxlength: "80",
-                            placeholder: "e.g. Release Supervisor",
-                            value: "{name}",
-                            oninput: move |e| name.set(e.value()),
+                        crate::components::VoiceTextInput {
+                            class: "convert-input-name h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg-strong text-[12.5px] outline-none focus:border-blue".to_owned(),
+                            maxlength: Some("80".to_owned()),
+                            placeholder: "e.g. Release Supervisor".to_owned(),
+                            value: name(),
+                            oninput: move |e: FormEvent| name.set(e.value()),
                         }
                     }
 
@@ -520,17 +519,16 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                                 if drafting_scope().as_deref() == Some("role") { "Drafting..." } else { "Draft" }
                             }
                         }
-                        input {
-                            r#type: "text",
+                        crate::components::VoiceTextInput {
                             class: if ai_role() {
-                                "convert-input-role h-8 px-2.5 rounded-[7px] border border-yellow/75 bg-bg text-fg text-[12.5px] outline-none focus:border-blue"
+                                "convert-input-role h-8 px-2.5 rounded-[7px] border border-yellow/75 bg-bg text-fg text-[12.5px] outline-none focus:border-blue".to_owned()
                             } else {
-                                "convert-input-role h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12.5px] outline-none focus:border-blue"
+                                "convert-input-role h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12.5px] outline-none focus:border-blue".to_owned()
                             },
-                            maxlength: "80",
-                            placeholder: "e.g. Release Coordinator",
-                            value: "{role}",
-                            oninput: move |e| {
+                            maxlength: Some("80".to_owned()),
+                            placeholder: "e.g. Release Coordinator".to_owned(),
+                            value: role(),
+                            oninput: move |e: FormEvent| {
                                 role.set(e.value());
                                 ai_role.set(false);
                             },
@@ -559,15 +557,15 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                                 if drafting_scope().as_deref() == Some("core_mission") { "Drafting..." } else { "Draft" }
                             }
                         }
-                        textarea {
+                        crate::components::VoiceTextArea {
                             class: if ai_mission() {
-                                "convert-input-mission min-h-[72px] p-2 rounded-[7px] border border-yellow/75 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y"
+                                "convert-input-mission min-h-[72px] p-2 rounded-[7px] border border-yellow/75 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned()
                             } else {
-                                "convert-input-mission min-h-[72px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y"
+                                "convert-input-mission min-h-[72px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned()
                             },
-                            placeholder: "What this agent owns and what done looks like.",
-                            value: "{core_mission}",
-                            oninput: move |e| {
+                            placeholder: "What this agent owns and what done looks like.".to_owned(),
+                            value: core_mission(),
+                            oninput: move |e: FormEvent| {
                                 core_mission.set(e.value());
                                 ai_mission.set(false);
                             },
@@ -599,15 +597,15 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                         div { class: "text-[11px] text-muted",
                             "Review AI-drafted standing rules carefully before saving; these guide future sessions."
                         }
-                        textarea {
+                        crate::components::VoiceTextArea {
                             class: if ai_rules() {
-                                "convert-input-rules min-h-[110px] p-2.5 rounded-[7px] border border-yellow/75 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y"
+                                "convert-input-rules min-h-[110px] p-2.5 rounded-[7px] border border-yellow/75 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned()
                             } else {
-                                "convert-input-rules min-h-[110px] p-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y"
+                                "convert-input-rules min-h-[110px] p-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned()
                             },
-                            placeholder: "Standing guardrails, verification rules, and constraints.",
-                            value: "{additional_instructions}",
-                            oninput: move |e| {
+                            placeholder: "Standing guardrails, verification rules, and constraints.".to_owned(),
+                            value: additional_instructions(),
+                            oninput: move |e: FormEvent| {
                                 additional_instructions.set(e.value());
                                 ai_rules.set(false);
                             },
@@ -649,13 +647,12 @@ fn ConvertAgentModal(target: ConvertTarget, on_close: EventHandler<()>) -> Eleme
                                     }
                                 }
                             } else {
-                                input {
-                                    r#type: "text",
-                                    class: "convert-input-mailbox h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] outline-none focus:border-blue",
-                                    maxlength: "40",
-                                    placeholder: "Optional new mailbox handle",
-                                    value: "{new_mailbox}",
-                                    oninput: move |e| new_mailbox.set(e.value()),
+                                crate::components::VoiceTextInput {
+                                    class: "convert-input-mailbox h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] outline-none focus:border-blue".to_owned(),
+                                    maxlength: Some("40".to_owned()),
+                                    placeholder: "Optional new mailbox handle".to_owned(),
+                                    value: new_mailbox(),
+                                    oninput: move |e: FormEvent| new_mailbox.set(e.value()),
                                 }
                             }
                         }

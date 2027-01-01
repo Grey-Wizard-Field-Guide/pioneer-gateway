@@ -1,6 +1,6 @@
 # Pioneer Gateway
 
-The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.3`. Run multiple AI coding agents side by side in separate project folders, manage registered agents in the Agent Roster, back up your local Memory, watch every file edit and command in real time, and keep sessions alive after you close the browser.
+The browser Editor and local background service for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine) `0.1.4`. Run multiple AI coding agents side by side in separate project folders, manage registered agents in the Agent Roster, back up your local Memory, watch every file edit and command in real time, and keep sessions alive after you close the browser.
 
 ![The Pioneer Engine workspace: a chat with a coding agent beside the project's files and a formatted README](https://pioneer-engine.com/manual/images/04-split.png)
 
@@ -41,7 +41,7 @@ Open `http://127.0.0.1:8700` on the same machine, or run `pioneer open`.
 
 > **Security notice:** Pioneer has no login. Anyone who can use this computer can open your Editor. It listens on `127.0.0.1` only until you enable **Reachable from your other machines** (off by default). With that switch on, anyone on a network that can reach the port can run agents and commands as your user. Use it only on a private network you trust, such as a personal Tailscale network, and never on public Wi-Fi.
 >
-> **Folder protection & mailboxes:** Folder protection is opt-in under **Settings > Permissions** (off by default). Agent-to-agent mailboxes have no access gate, so keep `~/.pioneer/data/mailbox` private to your user.
+> **Folder protection & mailboxes:** Folder protection is opt-in under **Settings > Permissions** (off by default). Agent-to-agent mailboxes are Gateway-owned storage accessed via Pioneer's `mail_send` and `mail_list` tools; keep `~/.pioneer/data/mailbox` private to your user (when folder protection is enabled, agents are blocked from reading or writing the mailbox directory directly).
 
 To open the Editor from another computer over SSH, forward a local port:
 
@@ -83,7 +83,7 @@ cargo build --release --locked -p host --bin agent-chat-host
 
 ## Pioneer Engine Repositories
 
-Pioneer Engine `0.1.3` consists of four Apache-2.0 repositories:
+Pioneer Engine `0.1.4` consists of four Apache-2.0 repositories:
 
 | Repository | Role |
 | --- | --- |

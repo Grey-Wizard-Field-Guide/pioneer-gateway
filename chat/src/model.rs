@@ -325,15 +325,21 @@ pub enum ChatIntent {
     /// Drop a queued message, or send it now (stopping the running turn first).
     Unqueue { session_id: SessionId, index: usize },
     SendNow { session_id: SessionId, index: usize },
+    /// Stop the running turn now and immediately send the earliest in-flight or queued message.
+    InterruptAndSend { session_id: SessionId },
     /// Dictation into the composer: start listening, stop (keep the words), or throw them away.
     StartDictation,
     /// Dictation started in a specific session/pane (`dictation-queue` ON).
     StartDictationIn { session_id: SessionId, pane: String },
+    /// Dictation into any non-composer text input or textarea (`dictation-everywhere` ON).
+    StartFieldDictation { target_id: u64 },
     StopDictation { discard: bool },
     /// The finished words of dictation `generation` went into the box: they are taken (cleared).
     DictationTaken { generation: u32 },
     /// Clear the visible dictation error banner (global and/or per-session queue error).
     DismissDictationError { session_id: Option<SessionId> },
+    /// Clear a non-composer field dictation error banner.
+    DismissFieldDictationError { target_id: Option<u64> },
     /// Clear the composer's inline config-option error banner for this session.
     DismissConfigError { session_id: SessionId },
     /// Open the new-session picker (the chat's `/new`).
@@ -885,6 +891,8 @@ pub struct SessionLog {
     pub queue_mid: Signal<Vec<bool>>,
     /// Which queued messages are mail, by their sender, parallel to `queue`.
     pub queue_mail: Signal<Vec<Option<String>>>,
+    /// Mid-turn steers currently in flight to the adapter, rendered directly in the thread.
+    pub inflight_steers: Signal<Vec<wire::InflightSteer>>,
     /// Why they couldn't be told mid-turn, when they couldn't.
     pub queue_note: Signal<Option<String>>,
     /// Shown to read only (a terminal run, a Zed thread), and why.
@@ -930,6 +938,9 @@ pub struct SessionLog {
     closed: CopyValue<bool>,
     /// The `messageId` of the agent's last words, when its adapter gives one.
     last_message: CopyValue<Option<String>>,
+    /// The last user message's `message_id`, so distinct back-to-back mid-turn steers never merge
+    /// into a single bubble even when their sequence numbers are adjacent.
+    last_user_msg_id: CopyValue<Option<String>>,
     /// The running turn is held open only by background agents it started (the host's
     /// `TurnNote.held`: Claude's own answer is in): the chat counts as idle, and a message goes
     /// straight in as a new prompt. Reset at each prompt and turn end.
@@ -1023,6 +1034,7 @@ impl SessionLog {
             queue_blocks: CopyValue::new(Vec::new()),
             queue_mid: Signal::new(Vec::new()),
             queue_mail: Signal::new(Vec::new()),
+            inflight_steers: Signal::new(Vec::new()),
             queue_note: Signal::new(None),
             read_only: Signal::new(None),
             folds: Signal::new(folds),
@@ -1040,6 +1052,7 @@ impl SessionLog {
             dictation_caret: Signal::new(None),
             closed: CopyValue::new(false),
             last_message: CopyValue::new(None),
+            last_user_msg_id: CopyValue::new(None),
             held: Signal::new(false),
             shows: Signal::new(Vec::new()),
             rewind: Signal::new(None),
@@ -1165,6 +1178,13 @@ impl SessionLog {
         let from: Vec<Option<String>> = items.iter().map(|m| m.mail.as_ref().map(|x| x.header.from.clone())).collect();
         if *mail.peek() != from {
             mail.set(from);
+        }
+    }
+
+    pub fn set_inflight_steers(&self, steers: &[wire::InflightSteer]) {
+        let mut s = self.inflight_steers;
+        if *s.peek() != steers {
+            s.set(steers.to_vec());
         }
     }
 
@@ -1833,7 +1853,15 @@ impl SessionLog {
                         (Some(seq), Some((_, l))) => *l + 1 == seq,
                         _ => false,
                     };
-                    let joins = matches!(last, Some(sig) if follows && matches!(&*sig.peek(), Row::User { .. }));
+                    let msg_id = c.message_id.as_ref().map(|m| m.0.to_string());
+                    let same_user_msg = match (&msg_id, &*self.last_user_msg_id.peek()) {
+                        (Some(a), Some(b)) => a == b,
+                        (Some(_), None) | (None, Some(_)) => false,
+                        (None, None) => true,
+                    };
+                    let mut lum = self.last_user_msg_id;
+                    lum.set(msg_id);
+                    let joins = matches!(last, Some(sig) if follows && same_user_msg && matches!(&*sig.peek(), Row::User { .. }));
                     match (&c.content, last) {
                         (ContentBlock::Text(t), Some(mut sig)) if joins => {
                             if let Row::User { text, .. } = &mut *sig.write() {
@@ -2066,6 +2094,13 @@ impl SessionLog {
         let mut children = self.children;
         let id = child.entry.peek().session_id.0.to_string();
         children.write().insert(id, child);
+    }
+
+    /// True while any tool row in this session currently holds an unanswered approval gate.
+    pub fn has_pending_gate(&self) -> bool {
+        let rows = self.rows.read();
+        rows.iter()
+            .any(|r| matches!(&*r.read(), Row::Tool(t) if t.gate.is_some()))
     }
 
     /// The agent asked permission for a call: the card opens its gate.

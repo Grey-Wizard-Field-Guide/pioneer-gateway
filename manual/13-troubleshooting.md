@@ -52,7 +52,7 @@ changing them.
 
 ## Opening the Editor over SSH or from another machine
 
-Pioneer 0.1.3 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
+Pioneer 0.1.4 opens straight into the Editor with no pairing link and zero cookies, while still checking `Host` and
 same-origin browser headers so external websites cannot connect.
 
 | What you see | Cause | Fix |
@@ -110,7 +110,7 @@ If an agent is installed outside your login shell's `PATH`, see
 
 ## OS file protection and Permission denied
 
-OS file protection is optional and off by default in Pioneer 0.1.3. When OS file protection is enabled in
+OS file protection is optional and off by default in Pioneer 0.1.4. When OS file protection is enabled in
 [Settings › Permissions](11-settings.md#permissions), Pioneer confines enabled agents and project services with Linux
 Landlock and a filtered `xdg-dbus-proxy` session bus.
 
@@ -152,10 +152,11 @@ If no service starts at all, check that `systemctl --user` works for your user.
 
 | What you see | Cause | Fix |
 |---|---|---|
-| A dim envelope on the receiving chat | The chat has no mailbox. | Click it to give the chat one. |
-| **Settings › Messaging** says **Message delivery: Paused**, or **Technical details** names another folder | Delivery is paused (see **Delivery note** under **Technical details**), or the folder isn't the one the sender writes to. | Fix what **Delivery note** names. The folder is `gateway.mailbox` in `~/.pioneer/config`; restart after changing it. |
-| A bounce note was returned to the sender's mailbox | The message was missing or had an invalid `from:` header (no header, missing `from:`, or `from:` didn't name a mailbox) or was sent to a `to-<name>/` folder no chat holds. | Put `from: <sender-mailbox>` and `to: <receiver-mailbox>` at the top of a new file, verify a chat holds the recipient mailbox, and send again. |
-| Nothing in the mail view's **In** tab | The file isn't where the Gateway reads. | It must be in `to-<name>/` in the mailbox folder, end in `.md`, and not start with `.`. |
+| A dim envelope on the receiving chat, or `mail_send` says the session has no assigned mailbox | The chat has no mailbox yet. | Click the chat's mail button (dim envelope) to give it a mailbox, then call `mail_send` again. |
+| **Settings › Messaging** says **Message delivery: Paused**, or `mail_send` says delivery is disabled | Delivery is paused (see **Delivery note** under **Technical details**). | Fix what **Delivery note** names. The Gateway-owned mailbox folder is `gateway.mailbox` in `~/.pioneer/config`; restart after changing it. |
+| `mail_send` says the recipient mailbox is not registered or is paused | No active chat holds that mailbox slug (or it is paused). | Have the agent call `mail_list` to see active mailbox slugs, or give the receiving chat a mailbox from its mail icon. |
+| A bounce note was returned to the sender's mailbox | An owner-written file dropped directly into the mailbox folder was missing a valid `from:` header or targeted an unheld `to-<name>/` folder. | Have agents send through `mail_send` instead of writing files on disk; for manual owner files, verify `from:` and `to:` name active mailboxes. |
+| Nothing in the mail view's **In** tab | The message wasn't sent through `mail_send` (or a manual file isn't a `.md` file in `to-<name>/`). | Have the sending agent use `mail_send` (agents do not have raw disk access to the Gateway-owned mailbox folder). |
 | "waiting: project not open" | The chat is shut down and its project isn't open. | Open the chat's project tab. |
 | "waiting: archived" | The chat is archived. | Restore it. |
 | "waiting: open in …" | The conversation runs in another program. | Close it there. |

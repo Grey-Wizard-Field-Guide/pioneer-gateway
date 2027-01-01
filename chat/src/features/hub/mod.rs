@@ -201,6 +201,7 @@ fn PioneerHubBody(pane: String) -> Element {
                         rsx! {
                             iframe {
                                 class: "hub-pane-frame",
+                                "data-pioneer-app-frame": "yes",
                                 title: "Pioneer Hub",
                                 src: "{src}",
                             }

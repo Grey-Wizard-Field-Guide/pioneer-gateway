@@ -250,6 +250,10 @@ fn App() -> Element {
     let dictation_id = use_hook(|| Rc::new(Cell::new(0u32)));
     // Per-session FIFO voice dictation queue (`dictation-queue`).
     let dictation_queues: Rc<RefCell<chat::dictation_queue::DictationQueues>> = use_hook(|| Rc::new(RefCell::new(chat::dictation_queue::DictationQueues::new())));
+    // Per-field FIFO voice dictation queue (`dictation-everywhere`).
+    let field_dictation_queues: Rc<RefCell<chat::field_dictation::FieldDictationQueues>> = use_hook(|| Rc::new(RefCell::new(chat::field_dictation::FieldDictationQueues::new())));
+    let mut field_dict_ui = use_signal(chat::field_dictation::FieldDictationUiState::default);
+    use_context_provider(|| chat::components::text_input::FieldDictationUiSignal(field_dict_ui));
     // The dictation last stopped by a release (not Esc) before its microphone opened (`mic-opened-too-late`).
     let stopped_released = use_hook(|| Rc::new(Cell::new(None::<u32>)));
     // Notifications are asked for on the person's first action, never on load.
@@ -262,7 +266,7 @@ fn App() -> Element {
     let host_projects = use_hook(|| Rc::new(RefCell::new(None::<Vec<chat::wire::Project>>)));
     let saved_layout = use_hook(|| Rc::new(RefCell::new(None::<(Vec<chat::wire::WorkspaceTab>, String)>)));
     let showing = use_hook(|| Rc::new(Showing::default()));
-    let queues = use_hook(|| Rc::new(RefCell::new(HashMap::<String, Vec<chat::wire::Queued>>::new())));
+    let queues = use_hook(|| Rc::new(RefCell::new(HashMap::<String, (Vec<chat::wire::Queued>, Vec<chat::wire::InflightSteer>)>::new())));
     // Chats whose turn runs, and whether it is held open only by its background agents.
     let running = use_hook(|| Rc::new(RefCell::new(HashMap::<String, bool>::new())));
     // Permission requests waiting on the person, by chat: a log made later (after a reload, or a
@@ -401,8 +405,9 @@ fn App() -> Element {
         let (queues, running) = (queues.clone(), running.clone());
         Rc::new(move |log: SessionLog| {
             let sid = log.entry.peek().session_id.0.to_string();
-            if let Some(q) = queues.borrow().get(&sid) {
+            if let Some((q, inflight)) = queues.borrow().get(&sid) {
                 log.set_queue(q);
+                log.set_inflight_steers(inflight);
             }
             if let Some(held) = running.borrow().get(&sid).copied() {
                 log.turn_running();
@@ -527,6 +532,7 @@ fn App() -> Element {
     let (host_projects_rx, saved_layout_rx, queues_rx, running_rx, seed_rx, gates_rx) = (host_projects.clone(), saved_layout.clone(), queues.clone(), running.clone(), seed_log.clone(), gates.clone());
     let showing_rx0 = showing.clone();
     let dictation_queues_rx0 = dictation_queues.clone();
+    let field_dictation_queues_rx0 = field_dictation_queues.clone();
     use_future(move || {
         let showing_rx = showing_rx0.clone();
         let (host_projects, saved_layout, queues, running, seed_log, gates) = (host_projects_rx.clone(), saved_layout_rx.clone(), queues_rx.clone(), running_rx.clone(), seed_rx.clone(), gates_rx.clone());
@@ -540,6 +546,7 @@ fn App() -> Element {
         let sub_views_rx = sub_views_rx2.clone();
         let file_links = file_links.clone();
         let dictation_queues_rx = dictation_queues_rx0.clone();
+        let field_dictation_queues_rx = field_dictation_queues_rx0.clone();
         async move {
             let Some(mut rx) = events.borrow_mut().take() else { return };
             let mut states: HashMap<SessionId, SessionState> = HashMap::new();
@@ -638,6 +645,16 @@ fn App() -> Element {
                                 e.set(Some("connection closed while transcribing".into()));
                             }
                         }
+                        let field_affected = field_dictation_queues_rx.borrow_mut().on_link_closed();
+                        if !field_affected.is_empty() || field_dict_ui.peek().active_target.is_some() {
+                            let mut fu = field_dict_ui.write();
+                            fu.active_target = None;
+                            fu.hold_talking = false;
+                            for tid in field_affected {
+                                fu.pending_by_target.remove(&tid);
+                                fu.error_by_target.insert(tid, "connection closed while transcribing".into());
+                            }
+                        }
                         let mut w = dictation.write();
                         w.listening = false;
                         w.asking = false;
@@ -691,9 +708,10 @@ fn App() -> Element {
                     LinkEvent::Message(HostToPage::Queue(q)) => {
                         if let Some(log) = logs.borrow().get(&SessionId::new(q.session_id.clone())) {
                             log.set_queue(&q.items);
+                            log.set_inflight_steers(&q.inflight_steers);
                             log.set_queue_note(q.note.clone());
                         }
-                        queues.borrow_mut().insert(q.session_id, q.items);
+                        queues.borrow_mut().insert(q.session_id, (q.items, q.inflight_steers));
                     }
                     LinkEvent::Message(HostToPage::Turn(t)) => {
                         let sid = SessionId::new(t.session_id.clone());
@@ -973,11 +991,36 @@ fn App() -> Element {
                                     dictation_queues_rx.borrow().pending_for(&sid),
                                 );
                             }
+                        } else {
+                            let fout = field_dictation_queues_rx.borrow_mut().on_host_frame(
+                                d.id,
+                                d.text.clone(),
+                                d.done,
+                                d.error.clone(),
+                            );
+                            if let Some(tid) = fout.target_id {
+                                if fout.is_live_interim {
+                                    if let Some(anc) = fout.live_anchor.as_ref() {
+                                        chat::field_dictation::apply_field_interim(tid, anc, &d.text);
+                                    }
+                                    let mut w = dictation.write();
+                                    if d.id == w.generation && w.listening {
+                                        w.text = d.text;
+                                    }
+                                }
+                                let pending = field_dictation_queues_rx.borrow().pending_for(tid);
+                                chat::field_dictation::apply_field_drain(tid, fout.drained, pending, field_dict_ui);
+                            }
                         }
                         if d.error.is_some() {
                             let mut w = dictation.write();
                             if d.id == w.generation {
                                 w.listening = false;
+                            }
+                            let mut fu = field_dict_ui.write();
+                            if fu.active_generation == d.id {
+                                fu.active_target = None;
+                                fu.hold_talking = false;
                             }
                         }
                     }
@@ -1390,6 +1433,12 @@ fn App() -> Element {
                     }
                 }
             }
+            ChatIntent::InterruptAndSend { session_id } => {
+                if let Some(log) = log_of(&session_id) {
+                    log.stopping();
+                }
+                out.send(&PageToHost::QueueOp { session_id: session_id.0.to_string(), op: chat::wire::QueueOp::InterruptAndSend });
+            }
             ChatIntent::Cancel { session_id } => {
                 if let Some(log) = log_of(&session_id) {
                     log.stopping();
@@ -1682,7 +1731,9 @@ fn App() -> Element {
                     request: chat::wire::CreateDir { parent, name, hidden },
                 });
             }
-            ChatIntent::StartDictation | ChatIntent::StartDictationIn { .. } => {
+            ChatIntent::StartDictation
+            | ChatIntent::StartDictationIn { .. }
+            | ChatIntent::StartFieldDictation { .. } => {
                 if dictation.peek().listening {
                     return;
                 }
@@ -1690,17 +1741,27 @@ fn App() -> Element {
                     ChatIntent::StartDictationIn { session_id, pane } => Some((session_id.clone(), pane.clone())),
                     _ => None,
                 };
+                let target_field = match &intent {
+                    ChatIntent::StartFieldDictation { target_id } => Some(*target_id),
+                    _ => None,
+                };
                 let queue_on = true;
                 let g = dictation_id.get() + 1;
                 dictation_id.set(g);
                 // No model chosen (Settings › Dictation): no microphone, nothing sent; the composer
-                // says to choose one, with a link there, for a while.
+                // (or field pill) says to choose one, with a link there, for a while.
                 if !chat::wire::SpeechTo::of(&settings.peek().settings).chosen() {
                     dictation.set(Dictation { needs_model: true, generation: g, ..Default::default() });
+                    if let Some(tid) = target_field {
+                        field_dict_ui.write().needs_model_target = Some(tid);
+                    }
                     spawn(async move {
                         chat::clock::sleep_ms(12_000).await;
                         if dictation.peek().generation == g && dictation.peek().needs_model {
                             dictation.write().needs_model = false;
+                            if field_dict_ui.peek().needs_model_target == target_field {
+                                field_dict_ui.write().needs_model_target = None;
+                            }
                         }
                     });
                     return;
@@ -1738,6 +1799,21 @@ fn App() -> Element {
                             let mut e = log.dictation_error;
                             e.set(None);
                         }
+                        let mut fu = field_dict_ui.write();
+                        fu.active_target = None;
+                        fu.needs_model_target = None;
+                    } else if let Some(tid) = target_field {
+                        let base = chat::field_dictation::lookup_element(tid)
+                            .and_then(|el| chat::field_dictation::read_field_anchor(&el));
+                        let st = field_dictation_queues.borrow_mut().start_job(g, tid, base);
+                        if let Some(revert_anc) = st.revert_draft_to {
+                            chat::field_dictation::revert_field_to_anchor(tid, &revert_anc);
+                        }
+                        let mut fu = field_dict_ui.write();
+                        fu.active_target = Some(tid);
+                        fu.active_generation = g;
+                        fu.needs_model_target = None;
+                        fu.error_by_target.remove(&tid);
                     }
                 }
                 let fast_start = registry.peek().dev_flags.on(chat::wire::devflags::DICTATION_FAST_START);
@@ -1768,6 +1844,7 @@ fn App() -> Element {
                 let (fast_engine_open, fast_mic_open) = (fast_engine.clone(), fast_mic.clone());
                 let stopped_released = stopped_released.clone();
                 let dq_open = dictation_queues.clone();
+                let fdq_open = field_dictation_queues.clone();
                 let logs_open = logs.clone();
                 if fast_start {
                     spawn(async move {
@@ -1800,6 +1877,12 @@ fn App() -> Element {
                                                     dq_open.borrow().pending_for(&sid),
                                                 );
                                             }
+                                        } else {
+                                            let (tid, fdrained) = fdq_open.borrow_mut().abort_job(g);
+                                            if let Some(tid) = tid {
+                                                let pending = fdq_open.borrow().pending_for(tid);
+                                                chat::field_dictation::apply_field_drain(tid, fdrained, pending, field_dict_ui);
+                                            }
                                         }
                                     }
                                     if released && registry.peek().dev_flags.on(chat::wire::devflags::MIC_OPENED_TOO_LATE) {
@@ -1826,6 +1909,12 @@ fn App() -> Element {
                                                 dq_open.borrow().pending_for(&sid),
                                             );
                                         }
+                                    } else {
+                                        let (tid, fdrained) = fdq_open.borrow_mut().abort_job(g);
+                                        if let Some(tid) = tid {
+                                            let pending = fdq_open.borrow().pending_for(tid);
+                                            chat::field_dictation::apply_field_drain(tid, fdrained, pending, field_dict_ui);
+                                        }
                                     }
                                 }
                                 if released && registry.peek().dev_flags.on(chat::wire::devflags::MIC_OPENED_TOO_LATE) {
@@ -1840,6 +1929,7 @@ fn App() -> Element {
                             }
                             Err(e) => {
                                 link.send(&PageToHost::DictationStop { id: g, discard: true });
+                                let formatted = chat::dictation::format_open_error(&e, &hotkey_label);
                                 if queue_on {
                                     let (sid, drained) = dq_open.borrow_mut().abort_job(g);
                                     if let Some(sid) = sid {
@@ -1850,6 +1940,18 @@ fn App() -> Element {
                                                 dq_open.borrow().pending_for(&sid),
                                             );
                                         }
+                                    } else {
+                                        let (tid, fdrained) = fdq_open.borrow_mut().abort_job(g);
+                                        if let Some(tid) = tid {
+                                            let pending = fdq_open.borrow().pending_for(tid);
+                                            chat::field_dictation::apply_field_drain(tid, fdrained, pending, field_dict_ui);
+                                            let mut fu = field_dict_ui.write();
+                                            fu.error_by_target.insert(tid, formatted.clone());
+                                            if fu.active_generation == g {
+                                                fu.active_target = None;
+                                                fu.hold_talking = false;
+                                            }
+                                        }
                                     }
                                 }
                                 let mut w = dictation.write();
@@ -1857,7 +1959,7 @@ fn App() -> Element {
                                 w.asking = false;
                                 w.receiving_audio = false;
                                 w.slow_open = false;
-                                w.error = Some(chat::dictation::format_open_error(&e, &hotkey_label));
+                                w.error = Some(formatted);
                             }
                         }
                         return;
@@ -1883,6 +1985,12 @@ fn App() -> Element {
                                                 dq_open.borrow().pending_for(&sid),
                                             );
                                         }
+                                    } else {
+                                        let (tid, fdrained) = fdq_open.borrow_mut().abort_job(g);
+                                        if let Some(tid) = tid {
+                                            let pending = fdq_open.borrow().pending_for(tid);
+                                            chat::field_dictation::apply_field_drain(tid, fdrained, pending, field_dict_ui);
+                                        }
                                     }
                                 }
                                 if released && registry.peek().dev_flags.on(chat::wire::devflags::MIC_OPENED_TOO_LATE) {
@@ -1898,6 +2006,7 @@ fn App() -> Element {
                         }
                         Err(e) => {
                             link.send(&PageToHost::DictationStop { id: g, discard: true });
+                            let formatted = chat::dictation::format_open_error(&e, &hotkey_label);
                             if queue_on {
                                 let (sid, drained) = dq_open.borrow_mut().abort_job(g);
                                 if let Some(sid) = sid {
@@ -1908,12 +2017,24 @@ fn App() -> Element {
                                             dq_open.borrow().pending_for(&sid),
                                         );
                                     }
+                                } else {
+                                    let (tid, fdrained) = fdq_open.borrow_mut().abort_job(g);
+                                    if let Some(tid) = tid {
+                                        let pending = fdq_open.borrow().pending_for(tid);
+                                        chat::field_dictation::apply_field_drain(tid, fdrained, pending, field_dict_ui);
+                                        let mut fu = field_dict_ui.write();
+                                        fu.error_by_target.insert(tid, formatted.clone());
+                                        if fu.active_generation == g {
+                                            fu.active_target = None;
+                                            fu.hold_talking = false;
+                                        }
+                                    }
                                 }
                             }
                             let mut w = dictation.write();
                             w.listening = false;
                             w.asking = false;
-                            w.error = Some(chat::dictation::format_open_error(&e, &hotkey_label));
+                            w.error = Some(formatted);
                         }
                     }
                 });
@@ -1933,6 +2054,15 @@ fn App() -> Element {
                         let mut e = log.dictation_error;
                         e.set(None);
                     }
+                }
+            }
+            ChatIntent::DismissFieldDictationError { target_id } => {
+                dictation.write().error = None;
+                let mut fu = field_dict_ui.write();
+                if let Some(tid) = target_id {
+                    fu.error_by_target.remove(&tid);
+                } else {
+                    fu.error_by_target.clear();
                 }
             }
             ChatIntent::StopDictation { discard } => {
@@ -1995,6 +2125,22 @@ fn App() -> Element {
                             drained,
                             dictation_queues.borrow().pending_for(&sid),
                         );
+                    }
+                } else {
+                    let (tid, revert_anc, fdrained) = field_dictation_queues.borrow_mut().stop_recording(g, discard || was_asking);
+                    if let Some(tid) = tid {
+                        if let Some(anc) = revert_anc {
+                            chat::field_dictation::revert_field_to_anchor(tid, &anc);
+                        }
+                        let pending = field_dictation_queues.borrow().pending_for(tid);
+                        chat::field_dictation::apply_field_drain(tid, fdrained, pending, field_dict_ui);
+                    }
+                }
+                {
+                    let mut fu = field_dict_ui.write();
+                    if fu.active_generation == g {
+                        fu.active_target = None;
+                        fu.hold_talking = false;
                     }
                 }
                 let mut w = dictation.write();
@@ -2167,7 +2313,7 @@ fn read_only_log(row: &chat::wire::RecentRow, events: &[chat::wire::HistoryEvent
         elsewhere: None,
         steering: None,
         prompt_caps: None,
-        parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None,
+        parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None, runtime_posture: None,
     };
     let log = SessionLog::new(entry);
     let mut ro = log.read_only;
@@ -2196,7 +2342,7 @@ fn stub_log(sid: &SessionId, why: String) -> SessionLog {
         elsewhere: None,
         steering: None,
         prompt_caps: None,
-        parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None,
+        parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None, runtime_posture: None,
     };
     let log = SessionLog::new(entry);
     let mut ro = log.read_only;

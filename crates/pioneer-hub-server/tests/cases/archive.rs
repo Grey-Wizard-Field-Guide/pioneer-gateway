@@ -95,12 +95,6 @@ async fn lifecycle() {
         assert_eq!(request(&app, PLAN, Some(change), Some(&next)).await.0, 200);
         assert_eq!(seq(), before + 1);
         drop(app);
-        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-            let p = project.join(name);
-            if p.exists() {
-                fs::remove_file(p).unwrap()
-            }
-        }
         app = open();
         assert_eq!(
             request(&app, PLAN, None, None).await,
@@ -174,13 +168,6 @@ async fn reciprocal_link_is_replayable_and_blocks_restore() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["data"]["superseded_by"], b);
     drop(app);
-    let project = data.join("projects/pioneer");
-    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let file = project.join(name);
-        if file.exists() {
-            fs::remove_file(file).unwrap()
-        }
-    }
     let app = open();
     assert_eq!(
         request(&app, a, None, None).await,

@@ -1,7 +1,13 @@
-//! Isolated Workspace Zoom view adapter (`workspace-zoom`).
+//! Isolated Workspace Scale & Zoom view adapter (`workspace-zoom`).
 //!
-//! Pure Per-Pane HUD Zoom: every docked and floating pane owns its own independent scale
-//! (`100%` default; `40%..=150%` in `10%` steps), with zero workspace-wide scale transform.
+//! Two-factor model:
+//! - **Scale** (`15%..=200%`, `5%` steps, `Shift + Wheel`): scales a pane like an image or 3D HUD
+//!   quad strictly inside its slot with zero workspace roll-off.
+//! - **Zoom** (`75%..=150%`, `Alt + Wheel`): reflows text inside the pane without altering outer
+//!   `.pane-slot` dimensions.
+//! - **Threshold Handoff (`380 × 300 px`)**: panes automatically run in Zoom mode above
+//!   `380 × 300 px` and flip to Auto-Scale below `380 × 300 px`.
+//!
 //! Strictly allow-listed imports ONLY (`feat_zoom`, `feature_slots`, `dioxus`, `display_host`,
 //! `keymap`, `safeshare`, `serde_json`). Never touches core UI internals or DOM query APIs directly.
 
@@ -13,11 +19,15 @@ use std::{
 
 use dioxus::prelude::*;
 use feat_zoom::{
-    FLAG, PANE_ZOOM_MAX_PCT, PANE_ZOOM_MIN_PCT, StageGeometry, TabZoomState, ZoomSettings,
-    compute_auto_pcts_at_area, compute_per_pane_hud_zoom, current_pane_eff_pct,
-    elevated_focus_rect, fit_all_panes_in_tab, layout_differs_beyond_zoom_focus,
-    normalize_pane_scales_on_resize, reconcile_all_tabs, reconcile_tab, reset_all_panes_to_100,
-    reset_pane_to_100, set_pane_manual_scale, step_pane_zoom_pct,
+    ALLOWED_TEXT_ZOOM_PCTS, FLAG, ModeToggleOutcome, PANE_SCALE_MAX_PCT, PANE_SCALE_MIN_PCT,
+    PaneMode, StageGeometry, TabZoomState, ZoomSettings, accumulate_wheel_zoom_step,
+    approval_card_answerable_in_place, compute_auto_pcts_at_area,
+    compute_per_pane_hud_zoom_with_mode, current_pane_eff_pct, current_pane_text_zoom_pct,
+    elevated_focus_rect, fit_all_panes_in_tab, inherit_explicit_100pct_for_new_panes,
+    is_valid_text_zoom_pct, layout_differs_beyond_zoom_focus, normalize_pane_scales_on_resize,
+    reconcile_all_tabs, reconcile_tab, reset_all_panes_to_100, reset_pane_scale_to_auto,
+    reset_pane_text_zoom, set_pane_manual_scale, set_pane_text_zoom, step_pane_scale_pct,
+    step_text_zoom_pct, toggle_pane_mode_click,
 };
 
 use super::{
@@ -26,15 +36,14 @@ use super::{
         LayoutSnapshot, LayoutSummary, TileMode, ViewportPresentation, prefers_reduced_motion,
     },
     keymap::{InputPolicy, KeyBinding, KeyChord, KeyScope},
-    roll::api::post_feature,
+    roll::api::{post_feature, put_feature},
 };
 
 const PROTO_ZOOM_CSS: Asset = asset!("/assets/features/proto-zoom.css");
 
-const FLAG_OFF_NOTE: &str = "Note: Turning this prototype off cancels any active 1:1 Focus, clears all per-pane zoom scales, removes the Row 1 Zoom icon, and returns every tab to standard 100% layout right away without changing your saved splits, drafts, or scroll position.";
+const FLAG_OFF_NOTE: &str = "Note: Turning this prototype off cancels any active 1:1 Focus, clears all pane Scales and text Zooms, removes the Row 1 Scale & Zoom icon, and returns every tab to standard 100% layout right away without changing your saved splits, drafts, or scroll position.";
 
-/// Collision-free Workspace Zoom shortcut bindings (per-pane zoom + 1:1 Focus only; retired
-/// global workspace-scale chords `Ctrl+Alt+0/+/-` are removed cleanly).
+/// Collision-free Workspace Scale & Zoom shortcut bindings (per-pane Scale + 1:1 Focus).
 /// Verified against `CORE_BINDINGS`: `Alt + -`, `Alt + \`, and `Alt + [ / ]` stay core.
 pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
     KeyBinding {
@@ -44,8 +53,8 @@ pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
         owner_flag: Some(FLAG),
         shadows: None,
         display_keys: "Ctrl Alt ]",
-        description: "Workspace Zoom: zoom focused pane in (+10%, up to 150%)",
-        where_shown: "Zoom popover / Alt+Wheel over pane",
+        description: "Workspace Scale: scale focused pane up (+5%, up to 200%)",
+        where_shown: "Scale & Zoom popover / Shift+Wheel over pane",
     },
     KeyBinding {
         chord: KeyChord::new(true, false, true, false, "BracketLeft"),
@@ -54,8 +63,8 @@ pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
         owner_flag: Some(FLAG),
         shadows: None,
         display_keys: "Ctrl Alt [",
-        description: "Workspace Zoom: zoom focused pane out (−10%, down to 40%)",
-        where_shown: "Zoom popover / Alt+Wheel over pane",
+        description: "Workspace Scale: scale focused pane down (−5%, down to 15%)",
+        where_shown: "Scale & Zoom popover / Shift+Wheel over pane",
     },
     KeyBinding {
         chord: KeyChord::new(true, false, true, false, "Backslash"),
@@ -64,8 +73,8 @@ pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
         owner_flag: Some(FLAG),
         shadows: None,
         display_keys: "Ctrl Alt \\",
-        description: "Workspace Zoom: reset focused pane to 100%",
-        where_shown: "Pane zoom pill / Zoom popover Reset",
+        description: "Workspace Scale: reset focused pane Scale to automatic threshold",
+        where_shown: "Pane Reset Scale button / Scale & Zoom popover",
     },
     KeyBinding {
         chord: KeyChord::new(true, false, true, false, "Enter"),
@@ -74,7 +83,7 @@ pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
         owner_flag: Some(FLAG),
         shadows: None,
         display_keys: "Ctrl Alt Enter",
-        description: "Workspace Zoom: toggle 1:1 Focus on focused pane",
+        description: "Workspace Scale: toggle 1:1 Focus (Zoom) on focused pane",
         where_shown: "Double-click pane header or Alt+Click",
     },
     KeyBinding {
@@ -84,7 +93,7 @@ pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
         owner_flag: Some(FLAG),
         shadows: None,
         display_keys: "Ctrl Alt Enter",
-        description: "Workspace Zoom: toggle 1:1 Focus on focused pane",
+        description: "Workspace Scale: toggle 1:1 Focus (Zoom) on focused pane",
         where_shown: "Double-click pane header or Alt+Click",
     },
     KeyBinding {
@@ -94,8 +103,8 @@ pub const ZOOM_KEY_BINDINGS: &[KeyBinding] = &[
         owner_flag: Some(FLAG),
         shadows: Some("core.escape"),
         display_keys: "Esc",
-        description: "Workspace Zoom: exit 1:1 Focus back to workspace",
-        where_shown: "Back to workspace button",
+        description: "Workspace Scale: exit 1:1 Focus back to Scale slot",
+        where_shown: "Back to Scale button",
     },
 ];
 
@@ -159,8 +168,22 @@ fn resolve_target_pane_id(layout: &LayoutSummary) -> Option<String> {
 
 fn tab_is_zoomed(tab: &TabZoomState) -> bool {
     tab.focus_pane.is_some()
-        || tab.stage.is_some_and(|s| s.any_scaled)
+        || tab.stage.is_some_and(|s| s.any_scaled || s.pan_x > 0.5 || s.pan_y > 0.5)
         || tab.last_eff_pcts.values().any(|&p| p != 100)
+        || !tab.pane_text_zooms.is_empty()
+}
+
+fn clear_focus_on_scale_action(entry: &mut TabZoomState) -> bool {
+    if entry.focus_pane.is_some() {
+        entry.focus_pane = None;
+        entry.focus_origin_rect = None;
+        entry.focus_exiting = false;
+        entry.anim_gen = entry.anim_gen.wrapping_add(1);
+        entry.wheel_accum.clear();
+        true
+    } else {
+        false
+    }
 }
 
 impl ZoomAdapter {
@@ -224,6 +247,7 @@ impl ZoomAdapter {
             entry.focus_pane = Some(pane_id.to_owned());
             entry.focus_origin_rect = origin_rect;
             entry.focus_exiting = false;
+            entry.wheel_accum.remove(pane_id);
             entry.anim_gen = entry.anim_gen.wrapping_add(1);
             st.popover_open = false;
         }
@@ -241,6 +265,7 @@ impl ZoomAdapter {
                 return;
             }
             entry.anim_gen = entry.anim_gen.wrapping_add(1);
+            entry.wheel_accum.clear();
             if immediate || prefers_reduced_motion() {
                 entry.focus_pane = None;
                 entry.focus_origin_rect = None;
@@ -313,71 +338,85 @@ impl DisplayModeAdapter for ZoomAdapter {
         let _ = self.rev.read();
         self.ensure_settings_loaded();
 
-        let (floor_pct, default_auto_fit, focus_pane, focus_origin_rect, focus_exiting, pane_scales) = {
-            let st = self.inner.borrow();
-            let tab = st.tabs.get(tab_id).cloned().unwrap_or_default();
+        let (
+            default_auto_fit,
+            keep_all_panes_100pct,
+            default_text_zoom_pct,
+            focus_pane,
+            focus_origin_rect,
+            focus_exiting,
+            pane_scales,
+            pane_text_zooms,
+        ) = {
+            let mut st = self.inner.borrow_mut();
+            let auto_def = st.settings.default_auto_fit();
+            let keep_100 = st.settings.keep_all_panes_at_100pct();
+            let def_tz = st.settings.text_zoom_pct();
+            let entry = st.tabs.entry(tab_id.to_owned()).or_default();
+            // Split inheritance in explicit 100% mode: newly split panes inherit 100% Scale.
+            inherit_explicit_100pct_for_new_panes(entry, &layout.docked_pane_ids, auto_def);
             (
-                st.settings.min_zoom_floor_pct,
-                st.settings.default_auto_fit(),
-                tab.focus_pane,
-                tab.focus_origin_rect,
-                tab.focus_exiting,
-                tab.pane_scales,
+                auto_def,
+                keep_100,
+                def_tz,
+                entry.focus_pane.clone(),
+                entry.focus_origin_rect,
+                entry.focus_exiting,
+                entry.pane_scales.clone(),
+                entry.pane_text_zooms.clone(),
             )
         };
 
         let live_focus = focus_pane.filter(|pid| layout.pane_ids.iter().any(|p| p == pid));
-        let eval = compute_per_pane_hud_zoom(
+        let eval = compute_per_pane_hud_zoom_with_mode(
             &layout.docked_pane_ids,
             &layout.leaves,
             &layout.floating_pane_ids,
             layout.squeezed,
             area,
-            floor_pct,
             default_auto_fit,
+            keep_all_panes_100pct,
             &pane_scales,
             live_focus.is_some(),
         );
-
-        {
-            let mut st = self.inner.borrow_mut();
-            if area.0.is_finite() && area.1.is_finite() && area.0 > 1.0 && area.1 > 1.0 {
-                st.last_area_px = Some(area);
-            }
-            let entry = st.tabs.entry(tab_id.to_owned()).or_default();
-            normalize_pane_scales_on_resize(
-                entry,
-                &layout.docked_pane_ids,
-                &eval.auto_pcts,
-                &layout.floating_pane_ids,
-            );
-            entry.stage = Some(eval.stage);
-            entry.last_auto_pcts.clear();
-            entry.last_eff_pcts.clear();
-            entry.last_docked_ids.clear();
-            for ((pid, &auto_pct), &eff_pct) in layout
-                .docked_pane_ids
-                .iter()
-                .zip(eval.auto_pcts.iter())
-                .zip(eval.eff_pcts.iter())
-            {
-                entry.last_docked_ids.insert(pid.clone());
-                entry.last_auto_pcts.insert(pid.clone(), auto_pct);
-                entry.last_eff_pcts.insert(pid.clone(), eff_pct);
-            }
-            for (fpid, &eff_pct) in &eval.floating_eff_pcts {
-                entry.last_eff_pcts.insert(fpid.clone(), eff_pct);
-            }
-        }
+        let area_auto_pcts = compute_auto_pcts_at_area(&layout.leaves, area);
 
         let mut tile_modes = HashMap::with_capacity(layout.pane_ids.len());
+        let mut pane_modes = HashMap::with_capacity(layout.pane_ids.len());
+        let mut pane_text_scales = HashMap::with_capacity(layout.pane_ids.len());
+        let mut approval_gated_panes = HashSet::new();
+        let mut computed_slot_sizes: HashMap<String, (f64, f64)> =
+            HashMap::with_capacity(layout.pane_ids.len());
         let focus_rect = elevated_focus_rect(area);
-        let floating_set: HashSet<&str> =
-            layout.floating_pane_ids.iter().map(String::as_str).collect();
 
         for (i, pid) in layout.docked_pane_ids.iter().enumerate() {
             let live_slot_rect = slot_rect_for_pane(layout, pid, area, &eval.stage, false);
-            if live_focus.as_deref() == Some(pid.as_str()) {
+            let slot_size = eval
+                .slot_sizes
+                .get(i)
+                .copied()
+                .filter(|&(w, h)| w > 0.0 && h > 0.0)
+                .unwrap_or((live_slot_rect.2, live_slot_rect.3));
+            computed_slot_sizes.insert(pid.clone(), slot_size);
+
+            let eff_pct = eval.eff_pcts.get(i).copied().unwrap_or(100);
+            let mode = eval.pane_modes.get(i).copied().unwrap_or(PaneMode::Zoom);
+            let tz = pane_text_zooms
+                .get(pid)
+                .copied()
+                .filter(|&v| is_valid_text_zoom_pct(v))
+                .unwrap_or(default_text_zoom_pct);
+            if is_valid_text_zoom_pct(tz) {
+                pane_text_scales.insert(pid.clone(), tz);
+            }
+
+            let is_elevated = live_focus.as_deref() == Some(pid.as_str());
+            if !approval_card_answerable_in_place(is_elevated, slot_size.0, slot_size.1, eff_pct) {
+                approval_gated_panes.insert(pid.clone());
+            }
+
+            if is_elevated {
+                pane_modes.insert(pid.clone(), PaneMode::Zoom.as_str());
                 let origin = if focus_exiting {
                     Some(live_slot_rect)
                 } else {
@@ -392,7 +431,7 @@ impl DisplayModeAdapter for ZoomAdapter {
                     },
                 );
             } else {
-                let eff_pct = eval.eff_pcts.get(i).copied().unwrap_or(100);
+                pane_modes.insert(pid.clone(), mode.as_str());
                 if eff_pct == 100 {
                     tile_modes.insert(pid.clone(), TileMode::Normal);
                 } else {
@@ -410,7 +449,31 @@ impl DisplayModeAdapter for ZoomAdapter {
 
         for fpid in &layout.floating_pane_ids {
             let live_slot_rect = slot_rect_for_pane(layout, fpid, area, &eval.stage, true);
-            if live_focus.as_deref() == Some(fpid.as_str()) {
+            let slot_size = (live_slot_rect.2, live_slot_rect.3);
+            computed_slot_sizes.insert(fpid.clone(), slot_size);
+
+            let eff_pct = eval.floating_eff_pcts.get(fpid).copied().unwrap_or(100);
+            let mode = eval
+                .floating_pane_modes
+                .get(fpid)
+                .copied()
+                .unwrap_or(PaneMode::Zoom);
+            let tz = pane_text_zooms
+                .get(fpid)
+                .copied()
+                .filter(|&v| is_valid_text_zoom_pct(v))
+                .unwrap_or(default_text_zoom_pct);
+            if is_valid_text_zoom_pct(tz) {
+                pane_text_scales.insert(fpid.clone(), tz);
+            }
+
+            let is_elevated = live_focus.as_deref() == Some(fpid.as_str());
+            if !approval_card_answerable_in_place(is_elevated, slot_size.0, slot_size.1, eff_pct) {
+                approval_gated_panes.insert(fpid.clone());
+            }
+
+            if is_elevated {
+                pane_modes.insert(fpid.clone(), PaneMode::Zoom.as_str());
                 let origin = if focus_exiting {
                     Some(live_slot_rect)
                 } else {
@@ -425,7 +488,7 @@ impl DisplayModeAdapter for ZoomAdapter {
                     },
                 );
             } else {
-                let eff_pct = eval.floating_eff_pcts.get(fpid).copied().unwrap_or(100);
+                pane_modes.insert(fpid.clone(), mode.as_str());
                 if eff_pct == 100 {
                     tile_modes.insert(fpid.clone(), TileMode::Normal);
                 } else {
@@ -440,9 +503,48 @@ impl DisplayModeAdapter for ZoomAdapter {
                 }
             }
         }
-        let _ = floating_set;
 
-        // Pure Per-Pane HUD Zoom invariant: ViewportPresentation.scale is ALWAYS 1.0!
+        {
+            let mut st = self.inner.borrow_mut();
+            if area.0.is_finite() && area.1.is_finite() && area.0 > 1.0 && area.1 > 1.0 {
+                st.last_area_px = Some(area);
+            }
+            let entry = st.tabs.entry(tab_id.to_owned()).or_default();
+            normalize_pane_scales_on_resize(
+                entry,
+                &layout.docked_pane_ids,
+                &area_auto_pcts,
+                &layout.floating_pane_ids,
+            );
+            entry.stage = Some(eval.stage);
+            entry.last_auto_pcts.clear();
+            entry.last_eff_pcts.clear();
+            entry.last_pane_modes.clear();
+            entry.last_slot_sizes = computed_slot_sizes;
+            entry.last_docked_ids.clear();
+            for (((pid, &auto_pct), &eff_pct), &mode) in layout
+                .docked_pane_ids
+                .iter()
+                .zip(eval.auto_pcts.iter())
+                .zip(eval.eff_pcts.iter())
+                .zip(eval.pane_modes.iter())
+            {
+                entry.last_docked_ids.insert(pid.clone());
+                entry.last_auto_pcts.insert(pid.clone(), auto_pct);
+                entry.last_eff_pcts.insert(pid.clone(), eff_pct);
+                entry.last_pane_modes.insert(pid.clone(), mode);
+            }
+            for (fpid, &eff_pct) in &eval.floating_eff_pcts {
+                entry.last_eff_pcts.insert(fpid.clone(), eff_pct);
+                let mode = eval
+                    .floating_pane_modes
+                    .get(fpid)
+                    .copied()
+                    .unwrap_or(PaneMode::Zoom);
+                entry.last_pane_modes.insert(fpid.clone(), mode);
+            }
+        }
+
         ViewportPresentation {
             active: true,
             scaled: eval.stage.any_scaled,
@@ -455,7 +557,11 @@ impl DisplayModeAdapter for ZoomAdapter {
             pan_y: eval.stage.pan_y,
             use_tabs: eval.stage.use_tabs,
             scope_attr: Some("data-proto-zoom"),
+            text_scale_attr: Some("data-pane-text-zoom"),
             tile_modes,
+            pane_modes,
+            pane_text_scales,
+            approval_gated_panes,
             elevated_pane: live_focus,
         }
     }
@@ -536,14 +642,16 @@ impl DisplayModeAdapter for ZoomAdapter {
                     let mut st = self.inner.borrow_mut();
                     let default_auto_fit = st.settings.default_auto_fit();
                     let entry = st.tabs.entry(tab_id.to_owned()).or_default();
+                    let exited_focus = clear_focus_on_scale_action(entry);
                     let cur = current_pane_eff_pct(entry, &pid, default_auto_fit);
-                    let next = step_pane_zoom_pct(cur, dir_in);
+                    let next = step_pane_scale_pct(cur, dir_in);
                     let auto_pct = if is_docked {
                         entry.last_auto_pcts.get(&pid).copied().unwrap_or(100)
                     } else {
                         100
                     };
                     set_pane_manual_scale(entry, &pid, next, is_docked, auto_pct, default_auto_fit)
+                        || exited_focus
                 };
                 if changed {
                     self.bump();
@@ -557,17 +665,11 @@ impl DisplayModeAdapter for ZoomAdapter {
                 let Some(pid) = resolve_target_pane_id(layout) else {
                     return false;
                 };
-                let is_docked = layout.docked_pane_ids.iter().any(|p| p == &pid);
                 let changed = {
                     let mut st = self.inner.borrow_mut();
-                    let default_auto_fit = st.settings.default_auto_fit();
                     let entry = st.tabs.entry(tab_id.to_owned()).or_default();
-                    let auto_pct = if is_docked {
-                        entry.last_auto_pcts.get(&pid).copied().unwrap_or(100)
-                    } else {
-                        100
-                    };
-                    reset_pane_to_100(entry, &pid, is_docked, auto_pct, default_auto_fit)
+                    let exited_focus = clear_focus_on_scale_action(entry);
+                    reset_pane_scale_to_auto(entry, &pid) || exited_focus
                 };
                 if changed {
                     self.bump();
@@ -638,14 +740,15 @@ impl DisplayModeAdapter for ZoomAdapter {
         origin_rect: Option<(f64, f64, f64, f64)>,
         host_ops: &DisplayHostOps,
     ) -> bool {
-        let current = self
-            .inner
-            .borrow()
-            .tabs
-            .get(tab_id)
-            .and_then(|t| t.focus_pane.clone());
+        let (current, exiting) = {
+            let st = self.inner.borrow();
+            match st.tabs.get(tab_id) {
+                Some(t) => (t.focus_pane.clone(), t.focus_exiting),
+                None => (None, false),
+            }
+        };
         if current.as_deref() == Some(pane_id) {
-            self.begin_close_focus(tab_id, false, host_ops);
+            self.begin_close_focus(tab_id, exiting, host_ops);
         } else {
             self.open_focus(tab_id, pane_id, origin_rect, host_ops);
         }
@@ -656,20 +759,71 @@ impl DisplayModeAdapter for ZoomAdapter {
         if !delta.is_finite() || delta.abs() < 0.01 {
             return false;
         }
-        let dir_in = delta < 0.0;
         let changed = {
             let mut st = self.inner.borrow_mut();
             let default_auto_fit = st.settings.default_auto_fit();
             let entry = st.tabs.entry(tab_id.to_owned()).or_default();
+            let Some(dir_in) = accumulate_wheel_zoom_step(&mut entry.wheel_accum, pane_id, delta)
+            else {
+                // Consume Shift+Wheel while accumulating micro-deltas so container doesn't drift.
+                return true;
+            };
             let is_docked = entry.last_docked_ids.contains(pane_id);
             let cur = current_pane_eff_pct(entry, pane_id, default_auto_fit);
-            let next = step_pane_zoom_pct(cur, dir_in);
             let auto_pct = if is_docked {
                 entry.last_auto_pcts.get(pane_id).copied().unwrap_or(100)
             } else {
                 100
             };
-            set_pane_manual_scale(entry, pane_id, next, is_docked, auto_pct, default_auto_fit)
+
+            if clear_focus_on_scale_action(entry) {
+                // Scale action exits 1:1 Focus cleanly so the user watches the grid tile scale live.
+                let target = if dir_in {
+                    step_pane_scale_pct(cur.max(100), true)
+                } else if cur >= 100 {
+                    step_pane_scale_pct(cur, false)
+                } else {
+                    cur
+                };
+                if target != cur {
+                    let _ = set_pane_manual_scale(
+                        entry,
+                        pane_id,
+                        target,
+                        is_docked,
+                        auto_pct,
+                        default_auto_fit,
+                    );
+                }
+                true
+            } else {
+                let next = step_pane_scale_pct(cur, dir_in);
+                set_pane_manual_scale(entry, pane_id, next, is_docked, auto_pct, default_auto_fit)
+            }
+        };
+        if changed {
+            self.bump();
+        }
+        true
+    }
+
+    fn handle_pane_wheel_text_scale(&self, tab_id: &str, pane_id: &str, delta: f64) -> bool {
+        if !delta.is_finite() || delta.abs() < 0.01 {
+            return false;
+        }
+        let changed = {
+            let mut st = self.inner.borrow_mut();
+            let def_tz = st.settings.text_zoom_pct();
+            let entry = st.tabs.entry(tab_id.to_owned()).or_default();
+            let Some(dir_in) =
+                accumulate_wheel_zoom_step(&mut entry.text_zoom_wheel_accum, pane_id, delta)
+            else {
+                return true;
+            };
+            // Alt+Wheel stays in 1:1 Focus when active and reflows text live!
+            let cur = current_pane_text_zoom_pct(entry, pane_id, def_tz);
+            let next = step_text_zoom_pct(cur, dir_in);
+            set_pane_text_zoom(entry, pane_id, next, def_tz)
         };
         if changed {
             self.bump();
@@ -741,7 +895,7 @@ impl DisplayModeAdapter for ZoomAdapter {
             .map(|p| p.title.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Focused pane".to_owned());
-        // Preserve Safe-Share masking on the Focused pane title inside the Zoom popover.
+        // Preserve Safe-Share masking on the focused pane title inside the popover.
         let focused_pane_title = crate::safeshare::m(&raw_focused_title);
 
         let (settings, popover_open, tab_state, eff_area) = {
@@ -756,77 +910,110 @@ impl DisplayModeAdapter for ZoomAdapter {
         };
 
         let default_auto_fit = settings.default_auto_fit();
-        let floor_pct = settings.min_zoom_floor_pct;
+        let keep_all_panes_100pct = settings.keep_all_panes_at_100pct();
+        let default_text_zoom_pct = settings.text_zoom_pct();
         let focus_active = tab_state.focus_pane.as_ref().is_some_and(|fp| {
             snap.layout
                 .as_ref()
                 .is_none_or(|l| l.pane_ids.iter().any(|p| p == fp))
         });
 
-        let (scaled_count, focused_pct, focused_is_docked, focused_auto_pct, docked_ids, auto_pcts_at_area, focus_origin_for_btn) =
-            if let Some(ref l) = snap.layout {
-                let eval = compute_per_pane_hud_zoom(
-                    &l.docked_pane_ids,
-                    &l.leaves,
-                    &l.floating_pane_ids,
-                    l.squeezed,
-                    eff_area,
-                    floor_pct,
-                    default_auto_fit,
-                    &tab_state.pane_scales,
-                    focus_active,
-                );
-                let docked_scaled = eval.eff_pcts.iter().filter(|&&p| p != 100).count();
-                let float_scaled = eval.floating_eff_pcts.values().filter(|&&p| p != 100).count();
-                let total_scaled = docked_scaled + float_scaled;
+        let (
+            scaled_count,
+            pan_active,
+            focused_pct,
+            focused_mode,
+            focused_is_docked,
+            focused_auto_pct,
+            docked_ids,
+            auto_pcts_at_area,
+            focus_origin_for_btn,
+        ) = if let Some(ref l) = snap.layout {
+            let eval = compute_per_pane_hud_zoom_with_mode(
+                &l.docked_pane_ids,
+                &l.leaves,
+                &l.floating_pane_ids,
+                l.squeezed,
+                eff_area,
+                default_auto_fit,
+                keep_all_panes_100pct,
+                &tab_state.pane_scales,
+                focus_active,
+            );
+            let docked_scaled = eval.eff_pcts.iter().filter(|&&p| p != 100).count();
+            let float_scaled = eval.floating_eff_pcts.values().filter(|&&p| p != 100).count();
+            let total_scaled = docked_scaled + float_scaled;
+            let pan_on = eval.stage.pan_x > 0.5 || eval.stage.pan_y > 0.5;
 
-                let docked_idx = l.docked_pane_ids.iter().position(|p| p == &focused_pane_id);
-                let (fpct, fis_docked, fauto) = if let Some(idx) = docked_idx {
-                    (
-                        eval.eff_pcts.get(idx).copied().unwrap_or(100),
-                        true,
-                        eval.auto_pcts.get(idx).copied().unwrap_or(100),
-                    )
-                } else {
-                    (
-                        eval.floating_eff_pcts
-                            .get(&focused_pane_id)
-                            .copied()
-                            .unwrap_or(100),
-                        false,
-                        100,
-                    )
-                };
-                let auto_area = compute_auto_pcts_at_area(&l.leaves, eff_area, floor_pct);
-                let origin = (!focused_pane_id.is_empty()).then(|| {
-                    slot_rect_for_pane(l, &focused_pane_id, eff_area, &eval.stage, !fis_docked)
-                });
+            let docked_idx = l.docked_pane_ids.iter().position(|p| p == &focused_pane_id);
+            let (fpct, fmode, fis_docked, fauto) = if let Some(idx) = docked_idx {
                 (
-                    total_scaled,
-                    fpct,
-                    fis_docked,
-                    fauto,
-                    l.docked_pane_ids.clone(),
-                    auto_area,
-                    origin,
+                    eval.eff_pcts.get(idx).copied().unwrap_or(100),
+                    eval.pane_modes.get(idx).copied().unwrap_or(PaneMode::Zoom),
+                    true,
+                    eval.auto_pcts.get(idx).copied().unwrap_or(100),
                 )
             } else {
-                let sc = tab_state
-                    .last_eff_pcts
-                    .values()
-                    .filter(|&&p| p != 100)
-                    .count();
-                let fpct = current_pane_eff_pct(&tab_state, &focused_pane_id, default_auto_fit);
-                let fis_docked = tab_state.last_docked_ids.contains(&focused_pane_id);
-                let fauto = tab_state
-                    .last_auto_pcts
-                    .get(&focused_pane_id)
-                    .copied()
-                    .unwrap_or(100);
-                (sc, fpct, fis_docked, fauto, Vec::new(), Vec::new(), None)
+                (
+                    eval.floating_eff_pcts
+                        .get(&focused_pane_id)
+                        .copied()
+                        .unwrap_or(100),
+                    eval.floating_pane_modes
+                        .get(&focused_pane_id)
+                        .copied()
+                        .unwrap_or(PaneMode::Zoom),
+                    false,
+                    100,
+                )
             };
+            let auto_area = compute_auto_pcts_at_area(&l.leaves, eff_area);
+            let origin = (!focused_pane_id.is_empty()).then(|| {
+                slot_rect_for_pane(l, &focused_pane_id, eff_area, &eval.stage, !fis_docked)
+            });
+            (
+                total_scaled,
+                pan_on,
+                fpct,
+                fmode,
+                fis_docked,
+                fauto,
+                l.docked_pane_ids.clone(),
+                auto_area,
+                origin,
+            )
+        } else {
+            let sc = tab_state
+                .last_eff_pcts
+                .values()
+                .filter(|&&p| p != 100)
+                .count();
+            let pan_on = tab_state
+                .stage
+                .is_some_and(|s| s.pan_x > 0.5 || s.pan_y > 0.5);
+            let fpct = current_pane_eff_pct(&tab_state, &focused_pane_id, default_auto_fit);
+            let fmode = tab_state
+                .last_pane_modes
+                .get(&focused_pane_id)
+                .copied()
+                .unwrap_or(PaneMode::Zoom);
+            let fis_docked = tab_state.last_docked_ids.contains(&focused_pane_id);
+            let fauto = tab_state
+                .last_auto_pcts
+                .get(&focused_pane_id)
+                .copied()
+                .unwrap_or(100);
+            (sc, pan_on, fpct, fmode, fis_docked, fauto, Vec::new(), Vec::new(), None)
+        };
 
-        let active_look = scaled_count > 0 || focus_active;
+        let focused_text_zoom_pct =
+            current_pane_text_zoom_pct(&tab_state, &focused_pane_id, default_text_zoom_pct);
+        let min_tz = *ALLOWED_TEXT_ZOOM_PCTS.first().unwrap_or(&75);
+        let max_tz = *ALLOWED_TEXT_ZOOM_PCTS.last().unwrap_or(&150);
+        let focused_has_manual_scale = focused_mode == PaneMode::ManualScale
+            || tab_state.pane_scales.contains_key(&focused_pane_id);
+        let active_look =
+            scaled_count > 0 || focus_active || pan_active || focused_text_zoom_pct != 100;
         let btn_cls = if active_look {
             "zoom-icon-btn h-[26px] w-[26px] shrink-0 grid place-items-center rounded-[7px] border border-blue/60 bg-blue/12 text-blue cursor-pointer hover:bg-blue/20"
         } else {
@@ -843,8 +1030,16 @@ impl DisplayModeAdapter for ZoomAdapter {
         let rev_p_minus = self.rev;
         let inner_p_plus = self.inner.clone();
         let rev_p_plus = self.rev;
+        let inner_p_fit = self.inner.clone();
+        let rev_p_fit = self.rev;
         let inner_p_reset = self.inner.clone();
         let rev_p_reset = self.rev;
+        let inner_tz_minus = self.inner.clone();
+        let rev_tz_minus = self.rev;
+        let inner_tz_plus = self.inner.clone();
+        let rev_tz_plus = self.rev;
+        let inner_tz_reset = self.inner.clone();
+        let rev_tz_reset = self.rev;
         let inner_focus = self.inner.clone();
         let rev_focus = self.rev;
         let ops_focus = host_ops.clone();
@@ -852,21 +1047,39 @@ impl DisplayModeAdapter for ZoomAdapter {
         let rev_fit_all = self.rev;
         let inner_reset_all = self.inner.clone();
         let rev_reset_all = self.rev;
+        let inner_mode_single = self.inner.clone();
+        let rev_mode_single = self.rev;
+        let inner_mode_scroll = self.inner.clone();
+        let rev_mode_scroll = self.rev;
 
         let tid_pm = tab_id.clone();
         let pid_pm = focused_pane_id.clone();
         let tid_pp = tab_id.clone();
         let pid_pp = focused_pane_id.clone();
+        let tid_pfit = tab_id.clone();
+        let pid_pfit = focused_pane_id.clone();
         let tid_pr = tab_id.clone();
         let pid_pr = focused_pane_id.clone();
+        let tid_tzm = tab_id.clone();
+        let pid_tzm = focused_pane_id.clone();
+        let tid_tzp = tab_id.clone();
+        let pid_tzp = focused_pane_id.clone();
+        let tid_tzr = tab_id.clone();
+        let pid_tzr = focused_pane_id.clone();
         let tid_pf = tab_id.clone();
         let pid_pf = focused_pane_id.clone();
         let tid_fit = tab_id.clone();
         let docked_fit = docked_ids.clone();
         let auto_fit = auto_pcts_at_area.clone();
         let tid_rst = tab_id.clone();
-        let docked_rst = docked_ids;
-        let auto_rst = auto_pcts_at_area;
+        let docked_rst = docked_ids.clone();
+        let auto_rst = auto_pcts_at_area.clone();
+        let tid_ms = tab_id.clone();
+        let docked_ms = docked_ids.clone();
+        let auto_ms = auto_pcts_at_area.clone();
+        let tid_ma = tab_id.clone();
+        let docked_ma = docked_ids;
+        let auto_ma = auto_pcts_at_area;
 
         rsx! {
             document::Link { rel: "stylesheet", href: PROTO_ZOOM_CSS }
@@ -887,11 +1100,11 @@ impl DisplayModeAdapter for ZoomAdapter {
                 button {
                     r#type: "button",
                     class: "{btn_cls}",
-                    "aria-label": "Workspace Zoom",
+                    "aria-label": "Workspace Scale & Zoom",
                     "aria-expanded": if popover_open { "true" } else { "false" },
                     "data-zoom-scaled-count": "{scaled_count}",
                     "data-zoom-active": if active_look { "yes" } else { "no" },
-                    title: "Workspace Zoom",
+                    title: "Workspace Scale & Zoom",
                     onclick: move |e: MouseEvent| {
                         e.stop_propagation();
                         {
@@ -920,93 +1133,203 @@ impl DisplayModeAdapter for ZoomAdapter {
                         },
                     }
                     div {
-                        class: "zoom-popover fixed top-[44px] right-3 sm:right-[140px] z-[28] w-[min(288px,calc(100vw-24px))] rounded-xl border border-line2 bg-panel p-2.5 flex flex-col gap-2 text-[12px] shadow-[0_16px_42px_rgba(0,0,0,.55)]",
+                        class: "zoom-popover fixed top-[44px] right-3 sm:right-[140px] z-[28] w-[min(316px,calc(100vw-24px))] rounded-xl border border-line2 bg-panel p-2.5 flex flex-col gap-2 text-[12px] shadow-[0_16px_42px_rgba(0,0,0,.55)]",
                         "data-proto-zoom": "yes",
+                        "data-dialog": "display-popover",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         div { class: "flex items-center justify-between px-1",
-                            span { class: "text-fg-strong font-semibold", "Workspace Zoom" }
+                            span { class: "text-fg-strong font-semibold", "Workspace Scale & Zoom" }
                             span { class: "text-faint text-[11px]", "{pane_count} pane(s) · this tab" }
                         }
 
-                        // Section 1: Focused pane (40%..=150% + Reset + 1:1 Focus).
+                        // Section 1: Focused pane Scale (15%..=200%) & independent text Zoom (75%..=150%).
                         if !focused_pane_id.is_empty() {
-                            div { class: "pt-1.5 border-t border-line flex flex-col gap-1.5",
+                            div { class: "pt-1.5 border-t border-line flex flex-col gap-2",
                                 div { class: "flex items-center justify-between gap-2 px-0.5",
                                     span { class: "text-fg-strong font-semibold text-[11.5px] shrink-0", "Focused pane" }
                                     span {
-                                        class: "zoom-focused-title text-fg-dim text-[11px] truncate max-w-[165px]",
+                                        class: "zoom-focused-title text-fg-dim text-[11px] truncate max-w-[180px]",
                                         title: "{focused_pane_title}",
                                         "{focused_pane_title}"
                                     }
                                 }
-                                div { class: "flex items-center gap-1.5 px-0.5",
-                                    button {
-                                        r#type: "button",
-                                        class: "zoom-pane-step-out size-7 shrink-0 grid place-items-center rounded-[7px] border border-line2 bg-card text-fg font-semibold cursor-pointer hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
-                                        disabled: focused_pct <= PANE_ZOOM_MIN_PCT,
-                                        title: "Zoom focused pane out (Ctrl Alt [)",
-                                        onclick: move |_| {
-                                            {
-                                                let mut st = inner_p_minus.borrow_mut();
-                                                let auto_def = st.settings.default_auto_fit();
-                                                let entry = st.tabs.entry(tid_pm.clone()).or_default();
-                                                let cur = current_pane_eff_pct(entry, &pid_pm, auto_def);
-                                                let next = step_pane_zoom_pct(cur, false);
-                                                set_pane_manual_scale(entry, &pid_pm, next, focused_is_docked, focused_auto_pct, auto_def);
-                                            }
-                                            let mut r = rev_p_minus;
-                                            let n = r.peek().wrapping_add(1);
-                                            r.set(n);
-                                            DisplayMountHost::bump_revision_global();
-                                        },
-                                        "−"
+
+                                // Scale (Pane HUD / image scaling: 15%..=200%, Shift+Wheel). Exits 1:1 Focus.
+                                div { class: "flex flex-col gap-1 px-0.5",
+                                    div { class: "flex items-center justify-between text-[11px] text-fg-dim",
+                                        span { class: "font-medium", "Scale (pane HUD)" }
+                                        span { class: "text-faint", "Shift+Wheel" }
                                     }
-                                    div {
-                                        class: "zoom-pane-pct flex-1 h-7 grid place-items-center rounded-[7px] border border-line2 bg-bg text-fg-strong font-mono text-[12px]",
-                                        "data-focused-pane-pct": "{focused_pct}",
-                                        "{focused_pct}%"
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "zoom-pane-step-in size-7 shrink-0 grid place-items-center rounded-[7px] border border-line2 bg-card text-fg font-semibold cursor-pointer hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
-                                        disabled: focused_pct >= PANE_ZOOM_MAX_PCT,
-                                        title: "Zoom focused pane in (Ctrl Alt ])",
-                                        onclick: move |_| {
-                                            {
-                                                let mut st = inner_p_plus.borrow_mut();
-                                                let auto_def = st.settings.default_auto_fit();
-                                                let entry = st.tabs.entry(tid_pp.clone()).or_default();
-                                                let cur = current_pane_eff_pct(entry, &pid_pp, auto_def);
-                                                let next = step_pane_zoom_pct(cur, true);
-                                                set_pane_manual_scale(entry, &pid_pp, next, focused_is_docked, focused_auto_pct, auto_def);
-                                            }
-                                            let mut r = rev_p_plus;
-                                            let n = r.peek().wrapping_add(1);
-                                            r.set(n);
-                                            DisplayMountHost::bump_revision_global();
-                                        },
-                                        "+"
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "zoom-pane-reset h-7 px-2 shrink-0 rounded-[7px] border border-line2 bg-card text-fg-dim text-[11.5px] cursor-pointer hover:text-fg hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
-                                        disabled: focused_pct == 100,
-                                        title: "Reset focused pane to 100% (Ctrl Alt \\)",
-                                        onclick: move |_| {
-                                            {
-                                                let mut st = inner_p_reset.borrow_mut();
-                                                let auto_def = st.settings.default_auto_fit();
-                                                let entry = st.tabs.entry(tid_pr.clone()).or_default();
-                                                reset_pane_to_100(entry, &pid_pr, focused_is_docked, focused_auto_pct, auto_def);
-                                            }
-                                            let mut r = rev_p_reset;
-                                            let n = r.peek().wrapping_add(1);
-                                            r.set(n);
-                                            DisplayMountHost::bump_revision_global();
-                                        },
-                                        "Reset"
+                                    div { class: "flex items-center gap-1",
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-pane-step-out size-7 shrink-0 grid place-items-center rounded-[7px] border border-line2 bg-card text-fg font-semibold cursor-pointer hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
+                                            disabled: focused_pct <= PANE_SCALE_MIN_PCT,
+                                            title: "Scale pane down −5% (Ctrl Alt [)",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_p_minus.borrow_mut();
+                                                    let auto_def = st.settings.default_auto_fit();
+                                                    let entry = st.tabs.entry(tid_pm.clone()).or_default();
+                                                    clear_focus_on_scale_action(entry);
+                                                    let cur = current_pane_eff_pct(entry, &pid_pm, auto_def);
+                                                    let next = step_pane_scale_pct(cur, false);
+                                                    set_pane_manual_scale(entry, &pid_pm, next, focused_is_docked, focused_auto_pct, auto_def);
+                                                }
+                                                let mut r = rev_p_minus;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "−"
+                                        }
+                                        div {
+                                            class: "zoom-pane-pct flex-1 h-7 grid place-items-center rounded-[7px] border border-line2 bg-bg text-fg-strong font-mono text-[12px]",
+                                            "data-focused-pane-pct": "{focused_pct}",
+                                            "{focused_pct}%"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-pane-step-in size-7 shrink-0 grid place-items-center rounded-[7px] border border-line2 bg-card text-fg font-semibold cursor-pointer hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
+                                            disabled: focused_pct >= PANE_SCALE_MAX_PCT,
+                                            title: "Scale pane up +5% (Ctrl Alt ])",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_p_plus.borrow_mut();
+                                                    let auto_def = st.settings.default_auto_fit();
+                                                    let entry = st.tabs.entry(tid_pp.clone()).or_default();
+                                                    clear_focus_on_scale_action(entry);
+                                                    let cur = current_pane_eff_pct(entry, &pid_pp, auto_def);
+                                                    let next = step_pane_scale_pct(cur, true);
+                                                    set_pane_manual_scale(entry, &pid_pp, next, focused_is_docked, focused_auto_pct, auto_def);
+                                                }
+                                                let mut r = rev_p_plus;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "+"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-pane-fit h-7 px-2 shrink-0 rounded-[7px] border border-line2 bg-card text-fg-dim text-[11px] cursor-pointer hover:text-fg hover:border-blue/60",
+                                            title: "Fit focused pane to slot",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_p_fit.borrow_mut();
+                                                    let entry = st.tabs.entry(tid_pfit.clone()).or_default();
+                                                    clear_focus_on_scale_action(entry);
+                                                    entry.pane_scales.insert(pid_pfit.clone(), feat_zoom::PaneScaleState::Fit);
+                                                    entry.explicit_100pct_mode = false;
+                                                    entry.stage = None;
+                                                }
+                                                let mut r = rev_p_fit;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "Fit"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-pane-reset h-7 px-2 shrink-0 rounded-[7px] border border-line2 bg-card text-fg-dim text-[11px] cursor-pointer hover:text-fg hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
+                                            "data-popover-reset-scale": "yes",
+                                            disabled: !focused_has_manual_scale && !focus_active,
+                                            title: "Reset Scale to automatic threshold (Ctrl Alt \\)",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_p_reset.borrow_mut();
+                                                    let entry = st.tabs.entry(tid_pr.clone()).or_default();
+                                                    clear_focus_on_scale_action(entry);
+                                                    reset_pane_scale_to_auto(entry, &pid_pr);
+                                                }
+                                                let mut r = rev_p_reset;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "Reset Scale"
+                                        }
                                     }
                                 }
+
+                                // Zoom (Text reflow: 75%..=150%, Alt+Wheel). Stays in 1:1 Focus when active!
+                                div { class: "flex flex-col gap-1 px-0.5",
+                                    div { class: "flex items-center justify-between text-[11px] text-fg-dim",
+                                        span { class: "font-medium", "Zoom (text reflow)" }
+                                        span { class: "text-faint", "Alt+Wheel" }
+                                    }
+                                    div { class: "flex items-center gap-1",
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-text-step-out h-7 px-2 shrink-0 grid place-items-center rounded-[7px] border border-line2 bg-card text-fg font-semibold text-[11.5px] cursor-pointer hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
+                                            disabled: focused_text_zoom_pct <= min_tz,
+                                            title: "Decrease text Zoom",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_tz_minus.borrow_mut();
+                                                    let def_tz = st.settings.text_zoom_pct();
+                                                    let entry = st.tabs.entry(tid_tzm.clone()).or_default();
+                                                    let cur = current_pane_text_zoom_pct(entry, &pid_tzm, def_tz);
+                                                    let next = step_text_zoom_pct(cur, false);
+                                                    set_pane_text_zoom(entry, &pid_tzm, next, def_tz);
+                                                }
+                                                let mut r = rev_tz_minus;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "A−"
+                                        }
+                                        div {
+                                            class: "zoom-text-pct flex-1 h-7 grid place-items-center rounded-[7px] border border-line2 bg-bg text-fg-strong font-mono text-[12px]",
+                                            "data-focused-text-zoom-pct": "{focused_text_zoom_pct}",
+                                            "{focused_text_zoom_pct}%"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-text-step-in h-7 px-2 shrink-0 grid place-items-center rounded-[7px] border border-line2 bg-card text-fg font-semibold text-[11.5px] cursor-pointer hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
+                                            disabled: focused_text_zoom_pct >= max_tz,
+                                            title: "Increase text Zoom",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_tz_plus.borrow_mut();
+                                                    let def_tz = st.settings.text_zoom_pct();
+                                                    let entry = st.tabs.entry(tid_tzp.clone()).or_default();
+                                                    let cur = current_pane_text_zoom_pct(entry, &pid_tzp, def_tz);
+                                                    let next = step_text_zoom_pct(cur, true);
+                                                    set_pane_text_zoom(entry, &pid_tzp, next, def_tz);
+                                                }
+                                                let mut r = rev_tz_plus;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "A+"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "zoom-text-reset h-7 px-2 shrink-0 rounded-[7px] border border-line2 bg-card text-fg-dim text-[11px] cursor-pointer hover:text-fg hover:border-blue/60 disabled:opacity-45 disabled:cursor-default",
+                                            "data-popover-reset-text-zoom": "yes",
+                                            disabled: focused_text_zoom_pct == default_text_zoom_pct && default_text_zoom_pct == 100,
+                                            title: "Reset text Zoom",
+                                            onclick: move |_| {
+                                                {
+                                                    let mut st = inner_tz_reset.borrow_mut();
+                                                    let def_tz = st.settings.text_zoom_pct();
+                                                    let entry = st.tabs.entry(tid_tzr.clone()).or_default();
+                                                    reset_pane_text_zoom(entry, &pid_tzr, def_tz);
+                                                }
+                                                let mut r = rev_tz_reset;
+                                                let n = r.peek().wrapping_add(1);
+                                                r.set(n);
+                                                DisplayMountHost::bump_revision_global();
+                                            },
+                                            "Reset Zoom"
+                                        }
+                                    }
+                                }
+
                                 button {
                                     r#type: "button",
                                     class: if focus_active {
@@ -1048,7 +1371,7 @@ impl DisplayModeAdapter for ZoomAdapter {
                                         r.set(n);
                                         DisplayMountHost::bump_revision_global();
                                     },
-                                    span { if focus_active { "Exit 1:1 Focus" } else { "1:1 Focus" } }
+                                    span { if focus_active { "Exit 1:1 Focus" } else { "1:1 Focus (Zoom)" } }
                                     span { class: "kbd", "Ctrl Alt ↵" }
                                 }
                             }
@@ -1057,15 +1380,16 @@ impl DisplayModeAdapter for ZoomAdapter {
                         // Section 2: This tab (one-shot bulk actions).
                         div { class: "pt-1.5 border-t border-line flex flex-col gap-1.5",
                             div { class: "px-0.5 text-fg-dim font-medium text-[11px]", "This tab (one-shot)" }
-                            div { class: "flex flex-col gap-1",
+                            div { class: "grid grid-cols-2 gap-1",
                                 button {
                                     r#type: "button",
-                                    class: "zoom-tab-fit-all w-full flex items-center justify-between px-2.5 py-1.5 rounded-[7px] border border-line2 bg-card text-fg cursor-pointer hover:border-blue/60",
+                                    class: "zoom-tab-fit-all px-2 py-1.5 rounded-[7px] border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue/60",
                                     onclick: move |_| {
                                         {
                                             let mut st = inner_fit_all.borrow_mut();
                                             let auto_def = st.settings.default_auto_fit();
                                             let entry = st.tabs.entry(tid_fit.clone()).or_default();
+                                            clear_focus_on_scale_action(entry);
                                             fit_all_panes_in_tab(entry, &docked_fit, &auto_fit, auto_def);
                                             st.popover_open = false;
                                         }
@@ -1074,16 +1398,17 @@ impl DisplayModeAdapter for ZoomAdapter {
                                         r.set(n);
                                         DisplayMountHost::bump_revision_global();
                                     },
-                                    span { "Fit all panes" }
+                                    "Fit all panes"
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "zoom-tab-reset-all w-full flex items-center justify-between px-2.5 py-1.5 rounded-[7px] border border-line2 bg-card text-fg cursor-pointer hover:border-blue/60",
+                                    class: "zoom-tab-reset-all px-2 py-1.5 rounded-[7px] border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue/60",
                                     onclick: move |_| {
                                         {
                                             let mut st = inner_reset_all.borrow_mut();
                                             let auto_def = st.settings.default_auto_fit();
                                             let entry = st.tabs.entry(tid_rst.clone()).or_default();
+                                            clear_focus_on_scale_action(entry);
                                             reset_all_panes_to_100(entry, &docked_rst, &auto_rst, auto_def);
                                             st.popover_open = false;
                                         }
@@ -1092,15 +1417,96 @@ impl DisplayModeAdapter for ZoomAdapter {
                                         r.set(n);
                                         DisplayMountHost::bump_revision_global();
                                     },
-                                    span { "Reset all to 100%" }
+                                    "Reset all to 100%"
+                                }
+                            }
+                        }
+
+                        // Section 3: At 100% Scale (persisted toggle).
+                        div { class: "pt-1.5 border-t border-line flex flex-col gap-1.5",
+                            div { class: "px-0.5 text-fg-dim font-medium text-[11px]", "At 100% Scale" }
+                            div { class: "grid grid-cols-2 gap-1",
+                                button {
+                                    r#type: "button",
+                                    class: if !keep_all_panes_100pct {
+                                        "zoom-mode-single-pane px-2 py-1.5 rounded-[7px] border border-blue/60 bg-blue/15 text-fg-strong font-medium text-[11.5px] cursor-pointer"
+                                    } else {
+                                        "zoom-mode-single-pane px-2 py-1.5 rounded-[7px] border border-line2 bg-card text-fg-dim text-[11.5px] cursor-pointer hover:text-fg hover:border-blue/60"
+                                    },
+                                    "data-mode-100pct": "single_pane",
+                                    "aria-pressed": if !keep_all_panes_100pct { "true" } else { "false" },
+                                    title: "Focus one full-screen pane at 100% Scale when splits are squeezed",
+                                    onclick: move |_| {
+                                        {
+                                            let mut st = inner_mode_single.borrow_mut();
+                                            st.settings.mode_100pct = "single_pane".to_owned();
+                                            let auto_def = st.settings.default_auto_fit();
+                                            for t in st.tabs.values_mut() {
+                                                t.stage = None;
+                                            }
+                                            let entry = st.tabs.entry(tid_ms.clone()).or_default();
+                                            clear_focus_on_scale_action(entry);
+                                            reset_all_panes_to_100(entry, &docked_ms, &auto_ms, auto_def);
+                                        }
+                                        let mut r = rev_mode_single;
+                                        let n = r.peek().wrapping_add(1);
+                                        r.set(n);
+                                        DisplayMountHost::bump_revision_global();
+                                        spawn(async move {
+                                            let _ = put_feature(
+                                                FLAG,
+                                                "settings",
+                                                &serde_json::json!({ "mode_100pct": "single_pane" }),
+                                            )
+                                            .await;
+                                        });
+                                    },
+                                    "Single pane"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if keep_all_panes_100pct {
+                                        "zoom-mode-all-panes px-2 py-1.5 rounded-[7px] border border-blue/60 bg-blue/15 text-fg-strong font-medium text-[11.5px] cursor-pointer"
+                                    } else {
+                                        "zoom-mode-all-panes px-2 py-1.5 rounded-[7px] border border-line2 bg-card text-fg-dim text-[11.5px] cursor-pointer hover:text-fg hover:border-blue/60"
+                                    },
+                                    "data-mode-100pct": "all_panes_scrollbars",
+                                    "aria-pressed": if keep_all_panes_100pct { "true" } else { "false" },
+                                    title: "Keep all split panes visible at 100% Scale with workspace scrollbars",
+                                    onclick: move |_| {
+                                        {
+                                            let mut st = inner_mode_scroll.borrow_mut();
+                                            st.settings.mode_100pct = "all_panes_scrollbars".to_owned();
+                                            let auto_def = st.settings.default_auto_fit();
+                                            for t in st.tabs.values_mut() {
+                                                t.stage = None;
+                                            }
+                                            let entry = st.tabs.entry(tid_ma.clone()).or_default();
+                                            clear_focus_on_scale_action(entry);
+                                            reset_all_panes_to_100(entry, &docked_ma, &auto_ma, auto_def);
+                                        }
+                                        let mut r = rev_mode_scroll;
+                                        let n = r.peek().wrapping_add(1);
+                                        r.set(n);
+                                        DisplayMountHost::bump_revision_global();
+                                        spawn(async move {
+                                            let _ = put_feature(
+                                                FLAG,
+                                                "settings",
+                                                &serde_json::json!({ "mode_100pct": "all_panes_scrollbars" }),
+                                            )
+                                            .await;
+                                        });
+                                    },
+                                    "All panes (scroll)"
                                 }
                             }
                         }
 
                         // Clean 2-line footer hint.
                         div { class: "pt-1.5 border-t border-line text-faint text-[11px] flex flex-col gap-0.5 leading-snug",
-                            div { "1:1 Focus: Double-click header · Alt+Click · Ctrl Alt ↵" }
-                            div { "Zoom pane: Alt+Wheel · Ctrl Alt [ / ] / \\" }
+                            div { "Scale: Shift+Wheel · Focus: Alt+Click or dbl-click header" }
+                            div { "Zoom text: Alt+Wheel · Ctrl Alt [ / ] / \\" }
                         }
                     }
                 }
@@ -1112,9 +1518,14 @@ impl DisplayModeAdapter for ZoomAdapter {
         rsx! {}
     }
 
-    fn render_pane_badge_slot(&self, tab_id: &str, pane_id: &str) -> Element {
+    fn render_pane_badge_slot(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        host_ops: &DisplayHostOps,
+    ) -> Element {
         let _ = self.rev.read();
-        let (eff_pct, is_docked, auto_pct) = {
+        let (eff_pct, mode, is_docked, auto_pct, slot_size, text_zoom_pct) = {
             let st = self.inner.borrow();
             let Some(tab) = st.tabs.get(tab_id) else {
                 return rsx! {};
@@ -1122,42 +1533,166 @@ impl DisplayModeAdapter for ZoomAdapter {
             if tab.focus_pane.as_deref() == Some(pane_id) {
                 return rsx! {};
             }
-            let eff = current_pane_eff_pct(tab, pane_id, st.settings.default_auto_fit());
-            if eff == 100 {
-                return rsx! {};
-            }
+            let auto_def = st.settings.default_auto_fit();
+            let def_tz = st.settings.text_zoom_pct();
+            let eff = current_pane_eff_pct(tab, pane_id, auto_def);
+            let mode = tab
+                .last_pane_modes
+                .get(pane_id)
+                .copied()
+                .unwrap_or(if eff == 100 {
+                    PaneMode::Zoom
+                } else {
+                    PaneMode::AutoScale
+                });
             let docked = tab.last_docked_ids.contains(pane_id);
             let auto = tab.last_auto_pcts.get(pane_id).copied().unwrap_or(100);
-            (eff, docked, auto)
+            let sz = tab
+                .last_slot_sizes
+                .get(pane_id)
+                .copied()
+                .unwrap_or((600.0, 500.0));
+            let tz = current_pane_text_zoom_pct(tab, pane_id, def_tz);
+            (eff, mode, docked, auto, sz, tz)
         };
 
-        let inner = self.inner.clone();
-        let rev = self.rev;
-        let tid = tab_id.to_owned();
-        let pid = pane_id.to_owned();
+        let mode_label = match mode {
+            PaneMode::Zoom => "Zoom 100% ⇄".to_owned(),
+            PaneMode::AutoScale | PaneMode::ManualScale => format!("Scale {eff_pct}% ⇄"),
+        };
+        let mode_title = match mode {
+            PaneMode::Zoom => "Zoom mode (100%) · click to toggle compact Scale mode",
+            PaneMode::AutoScale => "Auto-scaled below 380×300 · click to open 1:1 Focus (Zoom)",
+            PaneMode::ManualScale => {
+                if slot_size.0 < feat_zoom::ZOOM_THRESHOLD_W
+                    || slot_size.1 < feat_zoom::ZOOM_THRESHOLD_H
+                {
+                    "Manually scaled · click to open 1:1 Focus (Zoom)"
+                } else {
+                    "Manually scaled · click to return to Zoom mode (100%)"
+                }
+            }
+        };
+        let pill_cls = match mode {
+            PaneMode::Zoom => "zoom-pane-pill shrink-0 h-5 px-1.5 rounded-[5px] border border-line2 bg-card text-fg-dim text-[10.5px] font-mono font-medium cursor-pointer hover:text-fg hover:border-blue/60 whitespace-nowrap",
+            PaneMode::AutoScale | PaneMode::ManualScale => "zoom-pane-pill shrink-0 h-5 px-1.5 rounded-[5px] border border-blue/55 bg-blue/12 text-blue text-[10.5px] font-mono font-semibold cursor-pointer hover:bg-blue/22 whitespace-nowrap",
+        };
+
+        let inner_mode = self.inner.clone();
+        let rev_mode = self.rev;
+        let ops_mode = host_ops.clone();
+        let tid_mode = tab_id.to_owned();
+        let pid_mode = pane_id.to_owned();
+
+        let inner_rs = self.inner.clone();
+        let rev_rs = self.rev;
+        let tid_rs = tab_id.to_owned();
+        let pid_rs = pane_id.to_owned();
+
+        let inner_rz = self.inner.clone();
+        let rev_rz = self.rev;
+        let tid_rz = tab_id.to_owned();
+        let pid_rz = pane_id.to_owned();
+
         rsx! {
-            button {
-                r#type: "button",
-                class: "zoom-pane-pill display-pane-badge shrink-0 h-5 px-1.5 rounded-[5px] border border-blue/55 bg-blue/12 text-blue text-[10.5px] font-mono font-semibold cursor-pointer hover:bg-blue/22",
+            span {
+                class: "display-pane-badge inline-flex items-center gap-1 shrink-0",
                 "data-proto-zoom": "yes",
-                "data-pane-zoom-pct": "{eff_pct}",
-                title: "Pane zoom ({eff_pct}%) · click to reset to 100%",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    let changed = {
-                        let mut st = inner.borrow_mut();
-                        let auto_def = st.settings.default_auto_fit();
-                        let entry = st.tabs.entry(tid.clone()).or_default();
-                        reset_pane_to_100(entry, &pid, is_docked, auto_pct, auto_def)
-                    };
-                    if changed {
-                        let mut r = rev;
+                button {
+                    r#type: "button",
+                    class: "{pill_cls}",
+                    "data-pane-mode-toggle": "yes",
+                    "data-pane-mode": mode.as_str(),
+                    "data-pane-zoom-pct": "{eff_pct}",
+                    title: "{mode_title}",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        let outcome = {
+                            let mut st = inner_mode.borrow_mut();
+                            let auto_def = st.settings.default_auto_fit();
+                            let entry = st.tabs.entry(tid_mode.clone()).or_default();
+                            toggle_pane_mode_click(
+                                entry,
+                                &pid_mode,
+                                mode,
+                                slot_size.0,
+                                slot_size.1,
+                                is_docked,
+                                auto_pct,
+                                auto_def,
+                            )
+                        };
+                        match outcome {
+                            ModeToggleOutcome::OpenFocus => {
+                                {
+                                    let mut st = inner_mode.borrow_mut();
+                                    let entry = st.tabs.entry(tid_mode.clone()).or_default();
+                                    entry.focus_pane = Some(pid_mode.clone());
+                                    entry.focus_origin_rect = None;
+                                    entry.focus_exiting = false;
+                                    entry.wheel_accum.remove(&pid_mode);
+                                    entry.anim_gen = entry.anim_gen.wrapping_add(1);
+                                    st.popover_open = false;
+                                }
+                                (ops_mode.set_tab_focus)(&tid_mode, &pid_mode);
+                            }
+                            ModeToggleOutcome::Updated => {}
+                        }
+                        let mut r = rev_mode;
                         let n = r.peek().wrapping_add(1);
                         r.set(n);
                         DisplayMountHost::bump_revision_global();
+                    },
+                    "{mode_label}"
+                }
+                if mode == PaneMode::ManualScale {
+                    button {
+                        r#type: "button",
+                        class: "zoom-pane-reset-scale shrink-0 h-5 px-1.5 rounded-[5px] border border-yellow/55 bg-yellow/12 text-yellow text-[10.5px] font-medium cursor-pointer hover:bg-yellow/22 whitespace-nowrap",
+                        "data-pane-reset-scale": "yes",
+                        title: "Reset Scale back to automatic threshold",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let changed = {
+                                let mut st = inner_rs.borrow_mut();
+                                let entry = st.tabs.entry(tid_rs.clone()).or_default();
+                                reset_pane_scale_to_auto(entry, &pid_rs)
+                            };
+                            if changed {
+                                let mut r = rev_rs;
+                                let n = r.peek().wrapping_add(1);
+                                r.set(n);
+                                DisplayMountHost::bump_revision_global();
+                            }
+                        },
+                        "↺ Reset Scale"
                     }
-                },
-                "{eff_pct}%"
+                }
+                if text_zoom_pct != 100 {
+                    button {
+                        r#type: "button",
+                        class: "zoom-pane-reset-text shrink-0 h-5 px-1.5 rounded-[5px] border border-purple/55 bg-purple/12 text-purple text-[10.5px] font-mono font-medium cursor-pointer hover:bg-purple/22 whitespace-nowrap",
+                        "data-pane-reset-text-zoom": "yes",
+                        "data-text-zoom-pct": "{text_zoom_pct}",
+                        title: "Text Zoom {text_zoom_pct}% · click to reset text Zoom",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let changed = {
+                                let mut st = inner_rz.borrow_mut();
+                                let def_tz = st.settings.text_zoom_pct();
+                                let entry = st.tabs.entry(tid_rz.clone()).or_default();
+                                reset_pane_text_zoom(entry, &pid_rz, def_tz)
+                            };
+                            if changed {
+                                let mut r = rev_rz;
+                                let n = r.peek().wrapping_add(1);
+                                r.set(n);
+                                DisplayMountHost::bump_revision_global();
+                            }
+                        },
+                        "↺ Reset Zoom ({text_zoom_pct}%)"
+                    }
+                }
             }
         }
     }
@@ -1168,11 +1703,26 @@ impl DisplayModeAdapter for ZoomAdapter {
         pane_id: &str,
         host_ops: &DisplayHostOps,
     ) -> Element {
+        let _ = self.rev.read();
+        let text_zoom_pct = {
+            let st = self.inner.borrow();
+            let def_tz = st.settings.text_zoom_pct();
+            st.tabs
+                .get(tab_id)
+                .map(|t| current_pane_text_zoom_pct(t, pane_id, def_tz))
+                .unwrap_or(def_tz)
+        };
         let tid = tab_id.to_owned();
         let pid = pane_id.to_owned();
         let inner = self.inner.clone();
         let rev = self.rev;
         let ops = host_ops.clone();
+
+        let tid_rz = tab_id.to_owned();
+        let pid_rz = pane_id.to_owned();
+        let inner_rz = self.inner.clone();
+        let rev_rz = self.rev;
+
         rsx! {
             div {
                 class: "zoom-focus-bar shrink-0 h-7 px-3 flex items-center justify-between gap-2 bg-blue/12 border-b border-blue/40 text-[11.5px] text-fg",
@@ -1180,50 +1730,77 @@ impl DisplayModeAdapter for ZoomAdapter {
                 "data-focus-pane": "{pid}",
                 div { class: "flex items-center gap-2 min-w-0",
                     span { class: "inline-flex items-center gap-1.5 font-medium text-blue shrink-0",
-                        "1:1 Focus"
+                        "1:1 Focus (Zoom)"
                     }
                     span { class: "hidden sm:inline text-faint text-[11px] truncate",
-                        "Double-click header, click outside, or press Esc"
+                        "Alt+Wheel refines text · Shift+Wheel or Esc returns to Scale"
                     }
                 }
-                button {
-                    r#type: "button",
-                    class: "zoom-focus-back shrink-0 inline-flex items-center gap-1.5 h-5 px-2 rounded-md border border-blue/50 bg-card text-fg text-[11px] cursor-pointer hover:border-blue",
-                    title: "Return to workspace slot (Esc)",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        let immediate = prefers_reduced_motion();
-                        let should_focus = {
-                            let mut st = inner.borrow_mut();
-                            if let Some(entry) = st.tabs.get_mut(&tid) {
-                                if entry.focus_pane.is_some() {
-                                    entry.anim_gen = entry.anim_gen.wrapping_add(1);
-                                    if immediate {
-                                        entry.focus_pane = None;
-                                        entry.focus_origin_rect = None;
-                                        entry.focus_exiting = false;
-                                        true
+                div { class: "flex items-center gap-1.5 shrink-0",
+                    if text_zoom_pct != 100 {
+                        button {
+                            r#type: "button",
+                            class: "zoom-focus-reset-text shrink-0 inline-flex items-center gap-1 h-5 px-2 rounded-md border border-purple/55 bg-purple/15 text-purple text-[11px] font-mono cursor-pointer hover:bg-purple/25",
+                            "data-focus-reset-text-zoom": "yes",
+                            "data-pane-reset-text-zoom": "yes",
+                            title: "Reset text Zoom back to default",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                let changed = {
+                                    let mut st = inner_rz.borrow_mut();
+                                    let def_tz = st.settings.text_zoom_pct();
+                                    let entry = st.tabs.entry(tid_rz.clone()).or_default();
+                                    reset_pane_text_zoom(entry, &pid_rz, def_tz)
+                                };
+                                if changed {
+                                    let mut r = rev_rz;
+                                    let n = r.peek().wrapping_add(1);
+                                    r.set(n);
+                                    DisplayMountHost::bump_revision_global();
+                                }
+                            },
+                            "↺ Reset Zoom ({text_zoom_pct}%)"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "zoom-focus-back shrink-0 inline-flex items-center gap-1.5 h-5 px-2 rounded-md border border-blue/50 bg-card text-fg text-[11px] cursor-pointer hover:border-blue",
+                        title: "Return to Scale slot (Esc)",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let immediate = prefers_reduced_motion();
+                            let should_focus = {
+                                let mut st = inner.borrow_mut();
+                                if let Some(entry) = st.tabs.get_mut(&tid) {
+                                    if entry.focus_pane.is_some() {
+                                        entry.anim_gen = entry.anim_gen.wrapping_add(1);
+                                        if immediate {
+                                            entry.focus_pane = None;
+                                            entry.focus_origin_rect = None;
+                                            entry.focus_exiting = false;
+                                            true
+                                        } else {
+                                            entry.focus_exiting = true;
+                                            false
+                                        }
                                     } else {
-                                        entry.focus_exiting = true;
                                         false
                                     }
                                 } else {
                                     false
                                 }
-                            } else {
-                                false
+                            };
+                            if should_focus {
+                                (ops.focus_workspace_container)();
                             }
-                        };
-                        if should_focus {
-                            (ops.focus_workspace_container)();
-                        }
-                        let mut r = rev;
-                        let n = r.peek().wrapping_add(1);
-                        r.set(n);
-                        DisplayMountHost::bump_revision_global();
-                    },
-                    "Back to workspace"
-                    span { class: "kbd", "Esc" }
+                            let mut r = rev;
+                            let n = r.peek().wrapping_add(1);
+                            r.set(n);
+                            DisplayMountHost::bump_revision_global();
+                        },
+                        "Back to Scale"
+                        span { class: "kbd", "Esc" }
+                    }
                 }
             }
         }
@@ -1276,7 +1853,7 @@ mod tests {
             );
         }
 
-        // Remaining per-pane zoom + 1:1 Focus chords resolve uniquely in Normal policy.
+        // Remaining per-pane Scale + 1:1 Focus chords resolve uniquely in Normal policy.
         assert_eq!(reg.active_help_entries(&on).len(), 5);
         for (code, key, expected_cmd) in [
             ("BracketRight", "]", "workspace-zoom.pane-step-in"),

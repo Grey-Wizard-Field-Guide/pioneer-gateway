@@ -62,13 +62,11 @@ impl EventLog {
         for entry in fs::read_dir(&self.project_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             if let Some(num) = entry
                 .file_name()
                 .to_str()
                 .and_then(parse_segment_number)
+                && path.is_file()
             {
                 numbered.push((num, path));
             }

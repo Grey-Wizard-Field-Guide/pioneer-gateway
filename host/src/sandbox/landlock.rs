@@ -62,9 +62,44 @@ pub fn build_ruleset(profile: &SandboxProfile) -> Result<RulesetCreated, String>
         .map_err(|e| format!("landlock create: {e}"))?;
 
     if !profile.rules.is_empty() {
+        let euid = unsafe { libc::geteuid() };
         for rule in &profile.rules {
-            if let Ok(fd) = PathFd::new(&rule.path) {
-                let acc = access_for_path(&rule.path, rule.access, rule.no_symlinks);
+            if rule.no_symlinks {
+                use std::ffi::CString;
+                use std::os::fd::{FromRawFd, OwnedFd};
+                use std::os::unix::ffi::OsStrExt;
+                let Ok(cpath) = CString::new(rule.path.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                let fd = unsafe {
+                    libc::open(
+                        cpath.as_ptr(),
+                        libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    )
+                };
+                if fd < 0 {
+                    continue;
+                }
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd, &mut st) } < 0 {
+                    continue;
+                }
+                let fmt = st.st_mode & libc::S_IFMT;
+                if fmt == libc::S_IFLNK || st.st_uid != euid {
+                    continue;
+                }
+                let mut acc = access_for_path(&rule.path, rule.access, true);
+                if fmt != libc::S_IFDIR {
+                    acc = acc & AccessFs::from_file(TARGET_ABI);
+                }
+                if !acc.is_empty() {
+                    created = created
+                        .add_rule(PathBeneath::new(owned, acc))
+                        .map_err(|e| format!("landlock rule {} ({}): {e}", rule.path.display(), rule.access.label()))?;
+                }
+            } else if let Ok(fd) = PathFd::new(&rule.path) {
+                let acc = access_for_path(&rule.path, rule.access, false);
                 if !acc.is_empty() {
                     created = created
                         .add_rule(PathBeneath::new(fd, acc))
@@ -385,13 +420,20 @@ fn build_unified_abi9_ruleset(
     }
     let ruleset_fd = ruleset_fd as i32;
 
-    // Profile paths: open with `O_PATH | O_CLOEXEC` (no `O_NOFOLLOW`, so symlinked system dirs
+    // Profile paths: normal rules open with `O_PATH | O_CLOEXEC` (so symlinked system dirs
     // like `/bin` -> `/usr/bin` open their target directory inode and `fstat(fd)` sees `S_IFDIR`).
+    // Hardened `no_symlinks` rules open with `O_NOFOLLOW`, reject `S_IFLNK`, and verify owner UID
+    // on the opened fd so a post-check symlink swap can never widen a grant (zero-TOCTOU).
     let add_profile_path = |p: &Path, access: DiskAccess, allow_unix_connect: bool, no_symlinks: bool| -> Result<(), String> {
         let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else {
             return Ok(());
         };
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        let open_flags = if no_symlinks {
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        } else {
+            libc::O_PATH | libc::O_CLOEXEC
+        };
+        let fd = unsafe { libc::open(cpath.as_ptr(), open_flags) };
         if fd < 0 {
             return Ok(());
         }
@@ -401,6 +443,13 @@ fn build_unified_abi9_ruleset(
             return Ok(());
         }
         let fmt = st.st_mode & libc::S_IFMT;
+        if no_symlinks {
+            let uid_ok = expected_uid.is_none_or(|uid| st.st_uid == uid);
+            if fmt == libc::S_IFLNK || !uid_ok {
+                unsafe { libc::close(fd) };
+                return Ok(());
+            }
+        }
         let allowed_access = access_for_abi9_fd(
             access,
             fmt == libc::S_IFDIR,

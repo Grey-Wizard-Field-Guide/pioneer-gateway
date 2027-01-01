@@ -1,7 +1,6 @@
 //! One writer per data root. Rename the synced intent before touching either log.
 //! Recovery may only complete an exact prefix at the recorded offsets.
 use super::*;
-use crate::sqlite_ffi::{SqlParam::Text, SqliteConn};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 const PRE: &str = ".workflow.prepare";
@@ -189,12 +188,6 @@ pub fn commit(log: &EventLog, events: &[EventRecord], record: &Value, cut: u8) -
     }
     finish(dir, cut)
 }
-pub fn project(db: &SqliteConn, row: &Value) -> Result<()> {
-    db.execute(
-        "INSERT INTO workflow_events(seq,record) VALUES(?,?)",
-        &[Text(&row["seq"].to_string()), Text(&row.to_string())],
-    )
-}
 pub fn rebuild(dir: &Path, p: &str) -> Result<Vec<Value>> {
     let path = dir.join(LOG);
     let len = size(&path)?;
@@ -206,15 +199,11 @@ pub fn rebuild(dir: &Path, p: &str) -> Result<Vec<Value>> {
     if len > 0 && !text.ends_with('\n') {
         return Err(invalid());
     }
-    let db = SqliteConn::open(&dir.join("index.sqlite"))?;
-    db.with_transaction(|db|{
- db.execute_batch("CREATE TABLE IF NOT EXISTS workflow_events(seq INTEGER PRIMARY KEY,record TEXT NOT NULL); DELETE FROM workflow_events;")?;
- for (i,line) in text.lines().enumerate(){
- let (r,d):(Value,String)=serde_json::from_str(line)?;
- if r["seq"]!=i+1||r["project"]!=p||hash(&r)!=d{return Err(invalid())}
- project(db,&r)?;}
- db.query_map("SELECT record FROM workflow_events ORDER BY seq",&[],|r|Ok(serde_json::from_str(&r.get_string(0)?)?))
- })
+    text.lines().enumerate().map(|(i,line)|{
+        let (r,d):(Value,String)=serde_json::from_str(line)?;
+        if r["seq"]!=i+1||r["project"]!=p||hash(&r)!=d{return Err(invalid())}
+        Ok(r)
+    }).collect()
 }
 #[test]
 fn recover_each_boundary() {
@@ -247,10 +236,6 @@ fn recover_each_boundary() {
         for _ in 0..2 {
             let guard = start(root, true).unwrap();
             assert_eq!(log.read_all().unwrap(), events);
-            let index = dir.join("index.sqlite");
-            if index.exists() {
-                fs::remove_file(index).unwrap();
-            }
             let (hub, _) = HubState::open_with_lock(
                 root,
                 guard,

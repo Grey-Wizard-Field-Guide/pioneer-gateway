@@ -12,6 +12,7 @@ pub mod components;
 pub mod copies;
 pub mod dictation;
 pub mod dictation_queue;
+pub mod field_dictation;
 pub mod drafts;
 pub mod esc;
 pub mod features;
@@ -38,7 +39,7 @@ pub mod workspace;
 
 pub use components::{
     AgentIcon, ChatPage, Composer, MessageRow, NewSessionPicker, SessionRail,
-    Thread, TopStatus,
+    Thread, TopStatus, UniversalDictationOverlay, VoiceTextArea, VoiceTextInput,
 };
 pub use model::{ChatIntent, LinkState, Row, SessionLog, ToolLine, TurnState};
 pub use wire;

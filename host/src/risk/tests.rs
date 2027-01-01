@@ -854,7 +854,7 @@ fn phase1_accepts_run_command_wrapper_metadata_and_edits_and_legacy_command_rule
 }
 
 #[test]
-fn phase1_mailbox_md_writes_are_changes_and_other_outside_writes_stay_dangerous() {
+fn phase1_mailbox_md_writes_stay_dangerous_because_mail_is_gateway_owned() {
     let mut t = setup("phase1-mailbox");
     let mbox = t.places.home.join("agent-mailbox");
     std::fs::create_dir_all(mbox.join("to-core")).unwrap();
@@ -871,15 +871,15 @@ fn phase1_mailbox_md_writes_are_changes_and_other_outside_writes_stay_dangerous(
     // Without mailbox configured, writing there is strictly Dangerous.
     assert_eq!(judge_edits(&[msg.clone()], &t.places).risk(), Risk::Dangerous);
 
-    // With Pioneer's mailbox configured: editing/writing `.md` files inside `<mailbox>/` or `<mailbox>/to-*/`
-    // is Risk::Changes under phase1 so Accept all allows sending mail seamlessly.
+    // Even with Pioneer's mailbox configured: raw filesystem writes into `<mailbox>/` stay strictly
+    // Risk::Dangerous under phase1 (agents send mail via Gateway MCP `mail_send`, never raw disk writes).
     t.places.mailbox = Some(resolved(&mbox));
-    assert_eq!(judge_edits(&[msg.clone()], &t.places).risk(), Risk::Changes);
-    assert_eq!(judge_edits(&[readme.clone()], &t.places).risk(), Risk::Changes);
-    assert_eq!(judge_phase1(&format!("echo hello > {}", msg.display()), &t.places).risk(), Risk::Changes);
+    assert_eq!(judge_edits(&[msg.clone()], &t.places).risk(), Risk::Dangerous);
+    assert_eq!(judge_edits(&[readme.clone()], &t.places).risk(), Risk::Dangerous);
+    assert_eq!(judge_phase1(&format!("echo hello > {}", msg.display()), &t.places).risk(), Risk::Dangerous);
     assert_eq!(
         judge_phase1(&format!("cat <<'EOF' > {}\nfrom: agent\nEOF", msg.display()), &t.places).risk(),
-        Risk::Changes
+        Risk::Dangerous
     );
 
     // Flag off: writing outside projects remains Dangerous.
@@ -1085,4 +1085,100 @@ fn phase1_systemctl_user_reads_are_changes_and_mutations_stay_dangerous() {
         let j = judge_phase1(cmd, &t.places);
         assert_eq!(j.risk(), Risk::Dangerous, "{cmd} must stay Dangerous: {j:?}");
     }
+}
+
+#[test]
+fn subject_with_posture_allows_unknown_scalars_under_sandbox_and_rejects_exec_fragments_and_containers() {
+    let mk = |raw: serde_json::Value| -> agent_client_protocol_schema::v1::RequestPermissionRequest {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "tc1",
+                "title": "Run command",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": raw
+            },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        }))
+        .unwrap()
+    };
+
+    // Benign unknown scalar keys (String, Number, Bool, Null):
+    let benign = mk(serde_json::json!({
+        "CommandLine": "cargo test",
+        "uiHint": "quiet",
+        "retryCount": 2,
+        "streamOutput": true,
+        "optionalNote": null
+    }));
+    // Flag OFF (`allow_unknown_scalar_keys = false`): still fails closed!
+    assert!(matches!(subject_with(&benign, None, true), Some(Err(_))));
+    // Flag ON + live sandbox (`allow_unknown_scalar_keys = true`): accepted & recorded for audit!
+    let (subj, keys) = subject_with_posture(&benign, None, true, true)
+        .expect("some")
+        .expect("ok");
+    assert_eq!(subj, Subject::Command("cargo test".into()));
+    for expected in ["uiHint", "retryCount", "streamOutput", "optionalNote"] {
+        assert!(keys.iter().any(|k| k == expected), "missing audit key {expected} in {keys:?}");
+    }
+
+    // Execution-altering key fragments ALWAYS fail closed even when scalar:
+    for bad_key in [
+        "extraEnv",
+        "environmentVars",
+        "customShell",
+        "interpreterName",
+        "stdinText",
+        "runAsUser",
+        "privilegedMode",
+        "targetHost",
+        "containerId",
+        "useSudo",
+        "elevatedFlag",
+        "remoteTarget",
+    ] {
+        let req = mk(serde_json::json!({
+            "CommandLine": "echo ok",
+            bad_key: "val"
+        }));
+        assert!(
+            matches!(subject_with_posture(&req, None, true, true), Some(Err(_))),
+            "exec-altering key {bad_key} must fail closed"
+        );
+    }
+
+    // Unknown folder-bearing keys ALWAYS fail closed:
+    for folder_key in ["altDir", "targetPath", "chdirTo", "rootFolder"] {
+        let req = mk(serde_json::json!({
+            "CommandLine": "echo ok",
+            folder_key: "/tmp"
+        }));
+        assert!(
+            matches!(subject_with_posture(&req, None, true, true), Some(Err(_))),
+            "folderish key {folder_key} must fail closed"
+        );
+    }
+
+    // Any unknown Object or Array value ALWAYS fails closed:
+    let with_obj = mk(serde_json::json!({
+        "CommandLine": "echo ok",
+        "extraMeta": { "a": 1 }
+    }));
+    assert!(matches!(subject_with_posture(&with_obj, None, true, true), Some(Err(_))));
+    let with_arr = mk(serde_json::json!({
+        "CommandLine": "echo ok",
+        "extraFlags": ["--foo"]
+    }));
+    assert!(matches!(subject_with_posture(&with_arr, None, true, true), Some(Err(_))));
+
+    // Conflicting commands STILL fail closed:
+    let conflict = mk(serde_json::json!({
+        "CommandLine": "echo safe",
+        "cmd": "rm -rf /"
+    }));
+    assert!(matches!(subject_with_posture(&conflict, None, true, true), Some(Err(_))));
 }

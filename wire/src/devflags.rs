@@ -184,6 +184,15 @@ pub const PIONEER_HUB_PREVIEW: &str = "pioneer-hub-preview";
 /// never-silent chat registration, and Agent Roster row context menus.
 pub const CONTEXT_MENU_RETHINK: &str = "context-menu-rethink";
 
+/// Default-in voice dictation across all text inputs and textareas (Agent Create/Edit,
+/// modals, dialogs, settings, and embedded Pioneer Apps) via shared text-input primitives.
+pub const DICTATION_EVERYWHERE: &str = "dictation-everywhere";
+
+/// Security postures & quiet permissions: per-launch verified scratch binding, unknown scalar
+/// command metadata under live sandbox, sticky per-chat Accept All, calm Level 0 Harness Native
+/// opt-out, scoped worktree resets, and rendered-page config opt-ins.
+pub const SECURITY_POSTURES_PREVIEW: &str = "security-postures-preview";
+
 /// Every shared flag known to this build (one entry per line to keep parallel merges conflict-free).
 pub const KNOWN: &[FlagSpec] = &[
     FlagSpec { name: MAIL_SIGNED_BY_ITS_MAILBOX, label: "Mail signed by its mailbox", summary: "Every delivered mail tells its chat the mailbox it holds, unheld mail returns to its sender once, and unsigned mail is listed until dismissed.", tier: FlagTier::Graduated, owner_story: "core-0.1.0", surface: &[UiSurface::Background], conflicts_with: &[] },
@@ -213,6 +222,8 @@ pub const KNOWN: &[FlagSpec] = &[
     FlagSpec { name: RUST_PROJECT_SCCACHE, label: "Shared project Rust cache", summary: "Shares compiled Rust crates across sibling worktrees of the same project using a kernel-confined per-project sccache daemon.", tier: FlagTier::Prototype, owner_story: "rust-project-sccache", surface: &[UiSurface::Settings, UiSurface::Background], conflicts_with: &[] },
     FlagSpec { name: PIONEER_HUB_PREVIEW, label: "Pioneer Hub", summary: "Open an existing Pioneer Hub planning board in a workspace pane. It cannot create a new board, so it is only useful if you already have a Hub folder.", tier: FlagTier::Prototype, owner_story: "pioneer-hub-preview", surface: &[UiSurface::WorkspacePane, UiSurface::Sidebar, UiSurface::Settings], conflicts_with: &[] },
     FlagSpec { name: CONTEXT_MENU_RETHINK, label: "Contextual right-click menus", summary: "Collapses chat and pane right-click menus into 10 focused rows with keyboard and viewport-aware flyout submenus, enables Register as Agent on shut-down chats, removes misplaced sidebar clutter, and adds right-click menus to Agent Roster rows.", tier: FlagTier::Prototype, owner_story: "context-menu-rethink", surface: &[UiSurface::Sidebar, UiSurface::WorkspacePane, UiSurface::Overlay], conflicts_with: &[] },
+    FlagSpec { name: DICTATION_EVERYWHERE, label: "Voice dictation in every text input", summary: "Enables voice dictation by default across every text input and textarea in Pioneer (starting with Agent Create and Edit descriptor fields, modals, dialogs, settings, and embedded apps) with cursor-preserving insertion and inline mic controls.", tier: FlagTier::Prototype, owner_story: "dictation-everywhere", surface: &[UiSurface::Composer, UiSurface::Overlay, UiSurface::Settings, UiSurface::WorkspacePane], conflicts_with: &[] },
+    FlagSpec { name: SECURITY_POSTURES_PREVIEW, label: "Security postures & quiet permissions", summary: "Removes routine sandbox prompts, persists sticky per-chat Accept All across restarts, adds a calm Harness Native opt-out, allows safe secondary-worktree resets, and adds explicit project config opt-ins.", tier: FlagTier::Prototype, owner_story: "security-postures-preview", surface: &[UiSurface::TopBar, UiSurface::WorkspacePane, UiSurface::Settings, UiSurface::Background], conflicts_with: &[] },
 ];
 
 /// Shared graduated flags enabled by default on clean installs (when `PIONEER_CHAT_DEV_FLAGS` is unset

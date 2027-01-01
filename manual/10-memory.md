@@ -21,6 +21,21 @@ their own conversation files on disk are read cleanly during background sweeps.
 - **Renaming a chat** sends the new name to the memory. A chat never sent yet takes the name with its first
   send.
 
+## Recalling past conversations from any chat
+
+When Memory is enabled, every chat in Pioneer 0.1.4 (Linux x86_64) receives two built-in read-only tools on Pioneer's
+per-session MCP server:
+
+- **`memory_search`:** searches past conversations in this chat's project by meaning (`question`, optional `scope` and
+  `k` up to 10) and returns bounded snippets framed as untrusted historical context.
+- **`memory_express`:** renders a bounded summary (`budget` 200–4000, `focus` `"recent"` or `"uniform"`) of a specific
+  session returned by `memory_search`.
+
+All memory queries sent through these tools are mediated by the Gateway and scoped server-side to the calling chat's
+project and Privacy Mode. Enabling Privacy Mode in any live window hides private-project memories from these two tools
+in every chat. On Linux in Pioneer 0.1.4, agents are instructed to use Pioneer's Memory tools, while direct loopback
+access to the local Memory store is not yet blocked at the OS sandbox layer.
+
 ### When the memory works
 
 Each chat is saved the moment it happens. Summaries and search come later: the memory works through new chats once an

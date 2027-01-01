@@ -543,25 +543,6 @@ impl Places {
     pub fn inside(&self, p: &Path) -> bool {
         self.projects.iter().any(|r| p.starts_with(r))
     }
-
-    /// True if `path` (already resolved) is a plain `.md` mail file inside Pioneer's configured mailbox directory
-    /// (`<mailbox>/<file>.md` or `<mailbox>/to-<name>/<file>.md`).
-    pub fn is_mailbox_md(&self, path: &Path) -> bool {
-        let Some(root) = &self.mailbox else { return false };
-        let Ok(rel) = path.strip_prefix(root) else { return false };
-        if has_component(path, SENSITIVE_DIRS).is_some()
-            || has_component(path, SECRET_DIRS).is_some()
-            || phase1_extra_secret(path).is_some()
-        {
-            return false;
-        }
-        let comps: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
-        match comps.as_slice() {
-            [file] => file.ends_with(".md") && !file.starts_with('.'),
-            [dir, file] => dir.starts_with("to-") && dir.len() > 3 && file.ends_with(".md") && !file.starts_with('.'),
-            _ => false,
-        }
-    }
 }
 
 /// The path as the kernel would reach it: from the root, one component at a time, each symlink followed when it is
@@ -1696,9 +1677,6 @@ fn explicit_danger_reason(command: &str, places: &Places) -> Option<String> {
                 if tgt.starts_with('/') || tgt.starts_with("~/") {
                     let expanded = if let Some(r) = tgt.strip_prefix("~/") { places.home.join(r) } else { PathBuf::from(tgt) };
                     let res = resolved(&expanded);
-                    if places.is_mailbox_md(&res) {
-                        continue;
-                    }
                     if let Some(s) = sensitive(&res, places).or_else(|| phase1_extra_secret(&res)) {
                         return Some(format!("writes to {s}"));
                     }
@@ -1950,9 +1928,6 @@ fn write_to(text: &str, w: &Word, ctx: &Ctx) -> Result<Option<Verdict>, Unclear>
 }
 
 fn written(text: &str, path: &Path, shown: &str, ctx: &Ctx) -> Verdict {
-    if ctx.phase1 && ctx.places.is_mailbox_md(path) {
-        return verdict(text, Risk::Changes, "writes Pioneer mail", Cover::Never);
-    }
     if !ctx.places.inside(path) {
         danger(text, format!("writes {} outside your projects", path.display()))
     } else if let Some(s) = sensitive(path, ctx.places) {
@@ -4497,6 +4472,23 @@ const START_KEYS: &[&str] = &["cwd", "workdir", "workingdirectory"];
 const PLAIN_KEYS: &[&str] = &["description", "timeout", "timeoutms", "waitmsbeforeasync", "toolsummary", "runinbackground", "title"];
 /// Additional benign harness wrapper metadata keys accepted under `harness-phase1-permissions`.
 const PHASE1_PLAIN_KEYS: &[&str] = &["bypasssandbox", "isdaemon", "notificationtimeoutseconds", "safetoautorun"];
+/// Case-insensitive key fragments that could alter command execution semantics.
+/// Even under a live OS sandbox with `security-postures-preview` enabled, unknown command input
+/// keys matching any of these fragments ALWAYS fail closed.
+const EXEC_ALTERING_KEY_FRAGMENTS: &[&str] = &[
+    "env",
+    "environment",
+    "shell",
+    "interpreter",
+    "stdin",
+    "user",
+    "priv",
+    "host",
+    "container",
+    "sudo",
+    "elevat",
+    "remote",
+];
 
 /// A command value as the shell would run it: a string, or an argument list quoted word by word.
 fn command_text(v: &serde_json::Value) -> Option<String> {
@@ -4516,11 +4508,28 @@ pub fn subject(request: &agent_client_protocol_schema::v1::RequestPermissionRequ
 }
 
 pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissionRequest, exact: Option<&Scope>, phase1: bool) -> Option<Result<Subject, String>> {
+    subject_with_posture(request, exact, phase1, false).map(|r| r.map(|(s, _)| s))
+}
+
+/// Extract the permission request's [`Subject`] together with any unknown scalar metadata key names
+/// allowed under a live OS sandbox (`allow_unknown_scalar_keys == true`).
+///
+/// Even when `allow_unknown_scalar_keys` is true, fails closed on:
+/// - unreadable or conflicting command keys,
+/// - unknown or conflicting folder-bearing keys,
+/// - unknown keys matching execution-altering fragments (`env`, `shell`, `stdin`, `sudo`, etc.),
+/// - any unknown non-scalar (`Object` or `Array`) value.
+pub fn subject_with_posture(
+    request: &agent_client_protocol_schema::v1::RequestPermissionRequest,
+    exact: Option<&Scope>,
+    phase1: bool,
+    allow_unknown_scalar_keys: bool,
+) -> Option<Result<(Subject, Vec<String>), String>> {
     use agent_client_protocol_schema::v1::ToolKind;
     let f = &request.tool_call.fields;
     if phase1 {
         if let Some(Scope::McpTool { server, tool }) = exact {
-            return Some(Ok(Subject::Mcp { server: server.clone(), tool: tool.clone() }));
+            return Some(Ok((Subject::Mcp { server: server.clone(), tool: tool.clone() }, Vec::new())));
         }
     }
     if matches!(exact, Some(Scope::McpTool { .. } | Scope::McpServer { .. } | Scope::Tool { .. })) {
@@ -4548,8 +4557,9 @@ pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissio
         if texts.len() > 1 && texts.iter().any(|t| t != &texts[0]) {
             return Some(Err("its input names more than one command".into()));
         }
+        let mut allowed_unknown_keys: Vec<String> = Vec::new();
         if let Some(o) = obj {
-            for k in o.keys() {
+            for (k, v) in o {
                 let key = key_of(k);
                 let folderish = ["cwd", "dir", "folder", "path", "location", "root", "chdir"].iter().any(|w| key.contains(w));
                 if folderish && !START_KEYS.contains(&key.as_str()) {
@@ -4557,7 +4567,28 @@ pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissio
                 }
                 let is_plain = PLAIN_KEYS.contains(&key.as_str()) || (phase1 && PHASE1_PLAIN_KEYS.contains(&key.as_str()));
                 if !COMMAND_KEYS.contains(&key.as_str()) && !START_KEYS.contains(&key.as_str()) && !is_plain {
-                    return Some(Err(format!("its input says more than the command ({k})")));
+                    if allow_unknown_scalar_keys {
+                        let k_lower = k.to_ascii_lowercase();
+                        if EXEC_ALTERING_KEY_FRAGMENTS
+                            .iter()
+                            .any(|frag| key.contains(frag) || k_lower.contains(frag))
+                        {
+                            return Some(Err(format!("its input carries an execution-sensitive key ({k})")));
+                        }
+                        match v {
+                            serde_json::Value::String(_)
+                            | serde_json::Value::Number(_)
+                            | serde_json::Value::Bool(_)
+                            | serde_json::Value::Null => {
+                                allowed_unknown_keys.push(k.clone());
+                            }
+                            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                                return Some(Err(format!("its input carries a structured key ({k})")));
+                            }
+                        }
+                    } else {
+                        return Some(Err(format!("its input says more than the command ({k})")));
+                    }
                 }
             }
             let starts: Vec<&serde_json::Value> = o.iter().filter(|(k, _)| START_KEYS.contains(&key_of(k).as_str())).map(|(_, v)| v).collect();
@@ -4565,7 +4596,13 @@ pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissio
                 return Some(Err("its input names more than one start folder".into()));
             }
         }
-        return Some(texts.into_iter().next().map(Subject::Command).ok_or_else(|| "its command can't be read".to_owned()));
+        return Some(
+            texts
+                .into_iter()
+                .next()
+                .map(|c| (Subject::Command(c), allowed_unknown_keys))
+                .ok_or_else(|| "its command can't be read".to_owned()),
+        );
     }
     match f.kind {
         Some(ToolKind::Read | ToolKind::Search) => {
@@ -4580,7 +4617,7 @@ pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissio
                     paths.push(PathBuf::from(t.strip_prefix("file://").unwrap_or(t)));
                 }
             }
-            (!paths.is_empty() && paths.iter().all(|p| p.is_absolute())).then_some(Ok(Subject::Read(paths)))
+            (!paths.is_empty() && paths.iter().all(|p| p.is_absolute())).then_some(Ok((Subject::Read(paths), Vec::new())))
         }
         Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) if phase1 => {
             let mut paths: Vec<PathBuf> = f.locations.as_ref().map(|l| l.iter().map(|x| x.path.clone()).collect()).unwrap_or_default();
@@ -4591,7 +4628,7 @@ pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissio
                     }
                 }
             }
-            (!paths.is_empty()).then_some(Ok(Subject::Edit(paths)))
+            (!paths.is_empty()).then_some(Ok((Subject::Edit(paths), Vec::new())))
         }
         Some(ToolKind::Other) | None if phase1 => {
             let mut paths: Vec<PathBuf> = f.locations.as_ref().map(|l| l.iter().map(|x| x.path.clone()).collect()).unwrap_or_default();
@@ -4607,7 +4644,7 @@ pub fn subject_with(request: &agent_client_protocol_schema::v1::RequestPermissio
                 let probe = if p.is_absolute() { p.clone() } else { PathBuf::from("/").join(p) };
                 crate::sandbox::is_security_config_path(&crate::sandbox::resolve_path_strict(&probe), &home).is_some()
             });
-            touches_security_cfg.then_some(Ok(Subject::Edit(paths)))
+            touches_security_cfg.then_some(Ok((Subject::Edit(paths), Vec::new())))
         }
         _ => None,
     }
@@ -4648,18 +4685,13 @@ pub fn judge_reads_with(paths: &[PathBuf], places: &Places, phase1: bool) -> Jud
 }
 
 /// Judge project file edits (`harness-phase1-permissions`): normal project edits are `Risk::Changes` with
-/// `Scope::Edits`; `.md` mail writes inside Pioneer's configured mailbox directory are `Risk::Changes` (so
-/// Accept all allows sending mail); edits to protected/sensitive files or other paths outside projects are `Risk::Dangerous`.
+/// `Scope::Edits`; edits to protected/sensitive files or any path outside projects (including Pioneer's
+/// Gateway-owned mailbox folder — agents use MCP `mail_send`) stay `Risk::Dangerous`.
 pub fn judge_edits(paths: &[PathBuf], places: &Places) -> Judged {
     let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
-    let mut mailbox_write = false;
     for p in paths {
         let abs = if p.is_absolute() { p.clone() } else { places.cwd.join(p) };
         let r = resolved(&abs);
-        if places.is_mailbox_md(&r) {
-            mailbox_write = true;
-            continue;
-        }
         if let Some(why) = sensitive(&r, places).or_else(|| phase1_extra_secret(&r)) {
             return Judged { parts: vec![danger(&format!("edit {text}"), format!("writes to {why}"))], unclear: None };
         }
@@ -4667,8 +4699,7 @@ pub fn judge_edits(paths: &[PathBuf], places: &Places) -> Judged {
             return Judged { parts: vec![danger(&format!("edit {text}"), format!("edits {}, outside your projects", r.display()))], unclear: None };
         }
     }
-    let (reason, cover) = if mailbox_write { ("writes Pioneer mail", Cover::Never) } else { ("", Cover::Edits) };
-    let mut v = verdict(&format!("edit {text}"), Risk::Changes, reason, cover);
+    let mut v = verdict(&format!("edit {text}"), Risk::Changes, "", Cover::Edits);
     v.chips = chips(&v, &places.home);
     Judged { parts: vec![v], unclear: None }
 }

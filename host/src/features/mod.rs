@@ -740,14 +740,14 @@ pub(crate) mod tests {
             .header("Origin", &base)
             .header("Sec-Fetch-Site", "same-origin")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(json!({ "default_behavior": "manual_only", "min_zoom_floor_pct": 50 }).to_string())
+            .body(json!({ "default_behavior": "manual_only", "default_text_zoom_pct": 125 }).to_string())
             .send()
             .await
             .unwrap();
         assert_eq!(put_s.status(), StatusCode::OK);
         let put_body: Value = serde_json::from_str(&put_s.text().await.unwrap()).unwrap();
         assert_eq!(put_body["result"]["values"]["default_behavior"], "manual_only");
-        assert_eq!(put_body["result"]["values"]["min_zoom_floor_pct"], 50);
+        assert_eq!(put_body["result"]["values"]["default_text_zoom_pct"], 125);
 
         // 6. Toggle OFF fails closed (404) again immediately.
         let back_off = client
@@ -839,7 +839,12 @@ pub(crate) mod tests {
         assert_eq!(z_man.tier, feature_slots::FeatureTier::Prototype);
         assert!(z_cat.conflicts_with.is_empty() && z_man.conflicts_with.is_empty());
         assert_eq!(z_cat.surface.len(), z_man.surfaces.len());
-        assert_eq!(z_man.settings.len(), 2);
+        assert_eq!(z_man.settings.len(), 3);
+        let z_keys: Vec<&str> = z_man.settings.iter().map(|s| s.key).collect();
+        assert_eq!(
+            z_keys,
+            vec!["default_behavior", "mode_100pct", "default_text_zoom_pct"]
+        );
         assert!(handler_for(wire::devflags::WORKSPACE_ZOOM).is_some());
 
         let rt_cat = catalog
@@ -879,7 +884,7 @@ pub(crate) mod tests {
         assert_eq!(off_err.http_status(), 404);
         assert_eq!(off_err.json_rpc_code(), feature_slots::FEATURE_DISABLED_CODE);
 
-        // Turn Flag ON -> GET returns defaults (2 settings, no show_hover_callout).
+        // Turn Flag ON -> GET returns defaults (3 settings, no retired keys).
         state
             .dev_flags
             .write()
@@ -887,16 +892,21 @@ pub(crate) mod tests {
             .set_prototype(wire::devflags::WORKSPACE_ZOOM, true);
         let got = dispatch_call(&state, &req_get).await.unwrap();
         assert_eq!(got.result["values"]["default_behavior"], "auto_fit");
-        assert_eq!(got.result["values"]["min_zoom_floor_pct"], 40);
+        assert_eq!(got.result["values"]["mode_100pct"], "single_pane");
+        assert_eq!(got.result["values"]["default_text_zoom_pct"], 100);
         assert!(got.result["values"].get("show_hover_callout").is_none());
+        assert!(got.result["values"].get("min_zoom_floor_pct").is_none());
 
-        // Bad PUTs -> 400 (unknown key, retired show_hover_callout, non-integer floor, out-of-set floor).
+        // Bad PUTs -> 400 (unknown key, retired show_hover_callout / min_zoom_floor_pct, invalid values).
         for bad in [
             json!({ "unknown_field": 1 }),
             json!({ "show_hover_callout": true }),
-            json!({ "min_zoom_floor_pct": 45 }),
-            json!({ "min_zoom_floor_pct": "50" }),
+            json!({ "min_zoom_floor_pct": 40 }),
+            json!({ "min_zoom_floor_pct": 50 }),
+            json!({ "default_text_zoom_pct": 80 }),
+            json!({ "default_text_zoom_pct": "125" }),
             json!({ "default_behavior": "invalid" }),
+            json!({ "mode_100pct": "invalid" }),
         ] {
             let err = dispatch_call(
                 &state,
@@ -919,36 +929,39 @@ pub(crate) mod tests {
                 method: "settings".into(),
                 params: json!({
                     "default_behavior": "manual_only",
-                    "min_zoom_floor_pct": 50,
+                    "default_text_zoom_pct": 125,
                 }),
             },
         )
         .await
         .unwrap();
-        assert_eq!(put.result["values"]["min_zoom_floor_pct"], 50);
+        assert_eq!(put.result["values"]["default_text_zoom_pct"], 125);
 
         let re_get = dispatch_call(&state, &req_get).await.unwrap();
         assert_eq!(re_get.result["values"]["default_behavior"], "manual_only");
-        assert_eq!(re_get.result["values"]["min_zoom_floor_pct"], 50);
+        assert_eq!(re_get.result["values"]["default_text_zoom_pct"], 125);
         assert!(re_get.result["values"].get("show_hover_callout").is_none());
+        assert!(re_get.result["values"].get("min_zoom_floor_pct").is_none());
 
-        // Legacy disk JSON containing retired `show_hover_callout` migrates cleanly with corrupt_fallback=false.
+        // Legacy disk JSON containing retired `show_hover_callout` & `min_zoom_floor_pct` migrates cleanly.
         let path = feature_store_path(&state_dir, wire::devflags::WORKSPACE_ZOOM);
         std::fs::write(
             &path,
-            r#"{"settings":{"default_behavior":"manual_only","min_zoom_floor_pct":60,"show_hover_callout":false}}"#,
+            r#"{"settings":{"default_behavior":"manual_only","min_zoom_floor_pct":60,"show_hover_callout":false,"mode_100pct":"all_panes_scrollbars"}}"#,
         )
         .unwrap();
         let migrated = dispatch_call(&state, &req_get).await.unwrap();
         assert_eq!(migrated.result["values"]["default_behavior"], "manual_only");
-        assert_eq!(migrated.result["values"]["min_zoom_floor_pct"], 60);
+        assert_eq!(migrated.result["values"]["mode_100pct"], "all_panes_scrollbars");
+        assert_eq!(migrated.result["values"]["default_text_zoom_pct"], 100);
         assert_eq!(migrated.result["corrupt_fallback"], false);
 
         // Corrupt JSON on disk falls back cleanly to defaults.
         std::fs::write(&path, "{ corrupt json").unwrap();
         let fallback = dispatch_call(&state, &req_get).await.unwrap();
         assert_eq!(fallback.result["values"]["default_behavior"], "auto_fit");
-        assert_eq!(fallback.result["values"]["min_zoom_floor_pct"], 40);
+        assert_eq!(fallback.result["values"]["mode_100pct"], "single_pane");
+        assert_eq!(fallback.result["values"]["default_text_zoom_pct"], 100);
 
         let _ = std::fs::remove_dir_all(&root);
     }

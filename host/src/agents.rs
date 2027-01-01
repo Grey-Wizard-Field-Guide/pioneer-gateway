@@ -79,6 +79,7 @@ enum Overrides {
 /// Per-session sandbox snapshot passed to policy triage.
 struct SessionSandboxCtx<'a> {
     sandbox_active_in_process: bool,
+    effective_posture: wire::perms::SandboxPosture,
     frozen_access_model: Option<&'a crate::sandbox::SessionAccessModel>,
     footprint_rw: &'a [PathBuf],
     footprint_ro: &'a [PathBuf],
@@ -118,10 +119,12 @@ fn by_clean_core(
     sb_ctx: &SessionSandboxCtx<'_>,
     req: RequestPermissionRequest,
 ) -> Overrides {
-    use crate::policy::{BoundaryTriager, RiskTriager, TriageContext, TriageDecision};
+    use crate::policy::{BoundaryOptions, BoundaryTriager, RiskTriager, TriageContext, TriageDecision};
 
     let req = crate::perms::unmarked(req);
-    if !crate::perms::offers_allow_once(&req) {
+    let postures_on = host.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW);
+    let has_allow_once = crate::perms::offers_allow_once(&req);
+    if !has_allow_once {
         return Overrides::Own(req);
     }
     let state = host.perms.lock().unwrap().state().clone();
@@ -134,9 +137,8 @@ fn by_clean_core(
     }
     let was_guarded = crate::acp_core::v1::was_raw_input_guarded(&req);
     let scope = crate::perms::exact_scope(&req, def).or_else(|| mcp_scope_phase1(&req, &servers));
-    // Guard `#1979`: if a command/edit/delete/move/other tool call arrives with missing or stripped
-    // `rawInput` (including when `DefaultOnError` silently drops malformed `rawInput` to `None`),
-    // fail closed to manual approval — NEVER auto-allow, not even under `Accept all`.
+    // Guard malformed or missing `rawInput`: fail closed to manual approval — NEVER auto-allow,
+    // not even under `Accept all`.
     if let Some(reason) = crate::acp_core::v1::raw_input_missing_fail_closed(&req, scope.as_ref()) {
         let card = wire::perms::RiskCard {
             risk: wire::perms::Risk::Dangerous,
@@ -155,9 +157,47 @@ fn by_clean_core(
         let req = crate::perms::risk_card(req, &card, false);
         return Overrides::Card(req, None, None, None, None);
     }
-    let subject = match crate::risk::subject_with(&req, scope.as_ref(), true) {
-        Some(Ok(subj)) => subj,
+    let allow_unknown_scalars = postures_on && sb_ctx.sandbox_active_in_process;
+    let folder_path = std::path::Path::new(folder);
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let opt_ins = crate::perms::session_opt_ins_for(&state, chat, folder_path, postures_on);
+    let build_model = || -> crate::sandbox::SessionAccessModel {
+        let worktrees = crate::risk::worktrees_cached(folder_path);
+        let effective_devices = crate::perms::effective_devices_for_folder(
+            &state,
+            folder_path,
+            &worktrees,
+            true,
+        );
+        // Raw mailbox storage is strictly Gateway-owned; agents use MCP `mail_list` / `mail_send`.
+        crate::sandbox::SessionAccessModel::for_session_with_devices(
+            folder_path,
+            &worktrees,
+            sb_ctx.footprint_rw,
+            sb_ctx.footprint_ro,
+            None,
+            &state.disk_grants,
+            &state.projects,
+            &home,
+            effective_devices,
+        )
+        .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(def.footprint))
+    };
+
+    let subject = match crate::risk::subject_with_posture(&req, scope.as_ref(), true, allow_unknown_scalars) {
+        Some(Ok((subj, allowed_unknown_keys))) => {
+            if !allowed_unknown_keys.is_empty() {
+                eprintln!(
+                    "permissions: allowed unknown scalar command keys under live sandbox: {:?}",
+                    allowed_unknown_keys
+                );
+            }
+            subj
+        }
         Some(Err(why)) => {
+            if postures_on && sb_ctx.effective_posture == wire::perms::SandboxPosture::HarnessNative {
+                return Overrides::Own(req);
+            }
             let card = wire::perms::RiskCard {
                 risk: wire::perms::Risk::Dangerous,
                 reason: why.clone(),
@@ -176,10 +216,74 @@ fn by_clean_core(
             return Overrides::Card(req, None, None, None, None);
         }
         None => {
+            if postures_on {
+                // Inspect any path-bearing fields on generic `ToolKind::Other` calls before allowing
+                // under Accept All or HarnessNativeNoPrompts so sensitive files, security configs,
+                // and outside-project writes ALWAYS fail closed.
+                let mut generic_paths: Vec<PathBuf> = req
+                    .tool_call
+                    .fields
+                    .locations
+                    .as_ref()
+                    .map(|l| l.iter().map(|x| x.path.clone()).collect())
+                    .unwrap_or_default();
+                if let Some(raw) = req.tool_call.fields.raw_input.as_ref() {
+                    for p in crate::sandbox::extract_path_bearing_values(raw) {
+                        if !generic_paths.contains(&p) {
+                            generic_paths.push(p);
+                        }
+                    }
+                }
+                let owned_generic;
+                let model = match sb_ctx.frozen_access_model {
+                    Some(frozen) if sb_ctx.sandbox_active_in_process => frozen,
+                    _ => {
+                        owned_generic = build_model();
+                        &owned_generic
+                    }
+                };
+                let scratches = crate::sandbox::resolve_session_scratch(
+                    def.footprint,
+                    sb_ctx.isolated_dir,
+                    &home,
+                    sb_ctx.raw_wire_sid,
+                );
+                let mut blocked_generic = was_guarded;
+                for p in &generic_paths {
+                    let abs = if p.is_absolute() { p.clone() } else { model.project.join(p) };
+                    let dec = model.evaluate_write_with_opt_ins(
+                        &abs,
+                        sb_ctx.sandbox_active_in_process,
+                        &scratches,
+                        &opt_ins,
+                    );
+                    if !matches!(dec, crate::sandbox::PathDecision::Allow) {
+                        blocked_generic = true;
+                        break;
+                    }
+                }
+                if sb_ctx.effective_posture == wire::perms::SandboxPosture::HarnessNative {
+                    return Overrides::Own(req);
+                }
+                if !blocked_generic
+                    && (sb_ctx.effective_posture == wire::perms::SandboxPosture::HarnessNativeNoPrompts
+                        || state.accepting_all(chat))
+                {
+                    if let Some(answer) = allow_option_of(&req) {
+                        let _ = host.to_page.send(HostToPage::PioneerAnswered(wire::perms::PioneerAnswered {
+                            session_id: req.session_id.0.to_string(),
+                            tool_call_id: req.tool_call.tool_call_id.0.to_string(),
+                            by: wire::perms::AnsweredBy::AcceptAll,
+                            reason: None,
+                        }));
+                        return Overrides::Answered(answer);
+                    }
+                }
+            }
             // Non-command/read/edit/MCP tool call (e.g. generic built-in): check saved exact scope or prompt cleanly.
             let decided = wire::perms::decide(&state, agent, chat, scope.as_ref(), true, true);
             return match decided {
-                wire::perms::Decide::Allow(by) => match option_of(&req, PermissionOptionKind::AllowOnce) {
+                wire::perms::Decide::Allow(by) => match allow_option_of(&req) {
                     Some(answer) => {
                         let _ = host.to_page.send(HostToPage::PioneerAnswered(wire::perms::PioneerAnswered {
                             session_id: req.session_id.0.to_string(),
@@ -203,36 +307,12 @@ fn by_clean_core(
         crate::risk::Subject::Command(c) => c.clone(),
         _ => String::new(),
     };
-    let folder_path = std::path::Path::new(folder);
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     let service_ports = host.service_ports_for(folder);
     let owned_model;
-    let model: &crate::sandbox::SessionAccessModel = match sb_ctx.frozen_access_model {
+    let model = match sb_ctx.frozen_access_model {
         Some(frozen) if sb_ctx.sandbox_active_in_process => frozen,
         _ => {
-            let worktrees = crate::risk::worktrees_cached(folder_path);
-            let effective_devices = crate::perms::effective_devices_for_folder(
-                &state,
-                folder_path,
-                &worktrees,
-                true,
-            );
-            let strict_comms = crate::features::teams_comms::session_in_strict_comms_team(
-                &host.state_dir,
-                chat,
-            );
-            owned_model = crate::sandbox::SessionAccessModel::for_session_with_devices(
-                folder_path,
-                &worktrees,
-                sb_ctx.footprint_rw,
-                sb_ctx.footprint_ro,
-                (!strict_comms).then_some(host.mail_cfg.folder.as_path()),
-                &state.disk_grants,
-                &state.projects,
-                &home,
-                effective_devices,
-            )
-            .with_scratch_scoped_runtime(crate::sandbox::footprint_has_session_scratch(def.footprint));
+            owned_model = build_model();
             &owned_model
         }
     };
@@ -242,14 +322,60 @@ fn by_clean_core(
         &home,
         sb_ctx.raw_wire_sid,
     );
-    let action = crate::policy::boundary::classify_action_with_opts(
+    let exclusive_secondary_worktree = postures_on
+        && request_start_folder_matches_worktree(&req, folder_path)
+        && host.is_exclusive_secondary_worktree(chat, folder_path, &home);
+    let action = crate::policy::boundary::classify_action_full(
         &subject,
         model,
         &service_ports,
         sb_ctx.sandbox_active_in_process,
-        &scratches,
-        true,
+        &BoundaryOptions {
+            scratches: &scratches,
+            improved_chips: true,
+            exclusive_secondary_worktree,
+            opt_ins,
+            protected_boundary: &host.protected_boundary,
+        },
     );
+    // Level 0 (`HarnessNative` / `HarnessNativeNoPrompts`): STILL enforce `HardBlock` and
+    // `ProdInfra` `BreakGlass`, while routing routine actions cleanly to the harness's own
+    // approval flow (`HarnessNative`) or auto-allowing (`HarnessNativeNoPrompts`).
+    if postures_on && sb_ctx.effective_posture.is_unsandboxed() {
+        let enforce_ceiling = matches!(
+            &action.kind,
+            crate::policy::ActionKind::HardBlock { .. }
+                | crate::policy::ActionKind::BreakGlass {
+                    info: wire::perms::BreakGlassInfo {
+                        category: wire::perms::BreakGlassCategory::ProdInfra,
+                        ..
+                    },
+                    ..
+                }
+        );
+        if !enforce_ceiling {
+            return match sb_ctx.effective_posture {
+                wire::perms::SandboxPosture::HarnessNative => Overrides::Own(req),
+                wire::perms::SandboxPosture::HarnessNativeNoPrompts => {
+                    if !was_guarded {
+                        if let Some(answer) = allow_option_of(&req) {
+                            let _ = host.to_page.send(HostToPage::PioneerAnswered(
+                                wire::perms::PioneerAnswered {
+                                    session_id: req.session_id.0.to_string(),
+                                    tool_call_id: req.tool_call.tool_call_id.0.to_string(),
+                                    by: wire::perms::AnsweredBy::AcceptAll,
+                                    reason: None,
+                                },
+                            ));
+                            return Overrides::Answered(answer);
+                        }
+                    }
+                    Overrides::Own(req)
+                }
+                wire::perms::SandboxPosture::OsSandboxed => unreachable!(),
+            };
+        }
+    }
     let projects: Vec<PathBuf> = state.projects.iter().map(PathBuf::from).collect();
     let sandbox_on = state.sandbox_effective_for(agent);
     let ctx = TriageContext {
@@ -272,9 +398,9 @@ fn by_clean_core(
     while let TriageDecision::DeferToSupervisor { fallback, .. } = decision {
         decision = *fallback;
     }
-    // Guard `#1979`: if a malformed non-object `rawInput` was intercepted pre-deserialization and
-    // wrapped into `{"CommandLine": ...}`, never allow it to silently auto-allow as ProjectDefault
-    // or AcceptAll — preserve BreakGlass diagnosis when present, else fail closed to manual approval.
+    // If a malformed non-object `rawInput` was intercepted pre-deserialization and wrapped into
+    // `{"CommandLine": ...}`, never allow it to silently auto-allow as ProjectDefault or AcceptAll —
+    // preserve BreakGlass diagnosis when present, else fail closed to manual approval.
     if was_guarded && matches!(decision, TriageDecision::Allow { .. }) {
         let reason = "Tool call carried malformed non-object rawInput — manual approval required".to_owned();
         let card = wire::perms::RiskCard {
@@ -296,7 +422,7 @@ fn by_clean_core(
     }
 
     match decision {
-        TriageDecision::Allow { by, .. } => match option_of(&req, PermissionOptionKind::AllowOnce) {
+        TriageDecision::Allow { by, .. } => match allow_option_of(&req) {
             Some(answer) => {
                 let _ = host.to_page.send(HostToPage::PioneerAnswered(wire::perms::PioneerAnswered {
                     session_id: req.session_id.0.to_string(),
@@ -369,6 +495,9 @@ fn by_clean_core(
             Overrides::Card(req, None, None, None, Some(fg))
         }
         TriageDecision::Prompt { card, break_glass: None, folder_grant: None } => {
+            if postures_on && !has_allow_once {
+                return Overrides::Own(req);
+            }
             let offered = crate::perms::offered(&card);
             let req = crate::perms::risk_card(req, &card, true);
             Overrides::Card(req, scope, Some(offered), None, None)
@@ -477,6 +606,10 @@ pub struct AgentConnection {
     /// This opening's number (`Transcripts::next_opening`): which connection a session's entry holds, so one
     /// that ended is told apart from the one that replaced it.
     pub opening: u32,
+    /// True when OS kernel sandboxing (Landlock / bwrap) is active on this running process.
+    pub sandbox_active: bool,
+    /// Effective security posture captured when this process spawned.
+    pub effective_posture: wire::perms::SandboxPosture,
 }
 
 /// What an "always" answer to this request would cover, from the extension the asking agent's own entry names for it
@@ -734,6 +867,32 @@ fn option_of(request: &RequestPermissionRequest, kind: PermissionOptionKind) -> 
         })
 }
 
+/// Verify that any explicit start-folder key (`cwd`, `workdir`, etc.) in `request`'s `raw_input`
+/// canonicalizes to the chat's own `worktree_folder`. Any foreign or invalid start folder returns
+/// `false` so scoped destructive git commands (`git reset --hard`, `git clean -f`) never bypass
+/// manual approval by running in another directory.
+fn request_start_folder_matches_worktree(
+    request: &RequestPermissionRequest,
+    worktree_folder: &std::path::Path,
+) -> bool {
+    match crate::risk::start_folder(request, worktree_folder) {
+        Ok(sf) => {
+            crate::sandbox::resolve_path_strict(&sf)
+                == crate::sandbox::resolve_path_strict(worktree_folder)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Pick the agent's `AllowOnce` option strictly.
+///
+/// Pioneer NEVER automatically selects `PermissionOptionKind::AllowAlways` on the user's behalf:
+/// if a request offers no `AllowOnce` option, this returns `None` so Pioneer shows the approval
+/// card cleanly to the owner.
+fn allow_option_of(request: &RequestPermissionRequest) -> Option<RequestPermissionResponse> {
+    option_of(request, PermissionOptionKind::AllowOnce)
+}
+
 impl AgentConnection {
     /// Start the agent for `folder`, `initialize` it, open a session there with `session/new`, and
     /// forward everything it streams to the pages as it arrives.
@@ -779,7 +938,34 @@ impl AgentConnection {
         let (program, args) = prepared_argv.split_first().ok_or_else(|| AgentError("empty command".into(), None))?;
         let mut launch_args: Vec<String> = args.iter().cloned().collect();
         let mut launch_envs: HashMap<String, String> = prepared_env.into_iter().collect();
-        let sandbox_on = host.perms.lock().unwrap().state().sandbox_effective_for(&spec.entry.id);
+        let postures_on = host.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW);
+        let folder_path_pre = std::path::Path::new(&folder.path);
+        let is_private_folder = host.folder_is_private(folder_path_pre);
+        let chat_key_for_posture = alias
+            .as_ref()
+            .map(|a| a.chat.0.as_ref())
+            .or_else(|| match &open {
+                Open::Load(sid) => Some(sid.0.as_ref()),
+                _ => None,
+            });
+        let (global_sandbox_on, configured_posture) = {
+            let perms = host.perms.lock().unwrap();
+            let s = perms.state();
+            (
+                s.sandbox_effective_for(&spec.entry.id),
+                crate::perms::effective_posture_for(
+                    s,
+                    chat_key_for_posture,
+                    folder_path_pre,
+                    is_private_folder,
+                    postures_on,
+                ),
+            )
+        };
+        let sandbox_on = global_sandbox_on
+            && (!postures_on || configured_posture == wire::perms::SandboxPosture::OsSandboxed);
+        let clamp_bypass_mode = sandbox_on
+            || (postures_on && configured_posture == wire::perms::SandboxPosture::HarnessNative);
         let def = spec.def();
         // A running turn is told something by another prompt (its entry's route), not the extension, where its entry
         // offers mid-turn messages.
@@ -798,7 +984,7 @@ impl AgentConnection {
                 .or(app)
                 .or_else(|| spec.entry.modes.first().map(|m| m.id.clone()))
                 .unwrap_or_else(|| "ask_first".into());
-            let mode = if sandbox_on && wire::perms::is_bypass_mode(&mode) {
+            let mode = if clamp_bypass_mode && wire::perms::is_bypass_mode(&mode) {
                 "ask_first".into()
             } else {
                 mode
@@ -906,7 +1092,9 @@ impl AgentConnection {
         // Declarative pre-tool security hook:
         // install/update `hooks.json` inside the agent's read-only config dir BEFORE Landlock/bwrap
         // freezes the sandbox, and activate the guard via its declared env var.
-        if !stand_in_active {
+        // Skipped for Level 0 (`HarnessNative*`) sessions so unsandboxed chats never load OS-sandbox hooks.
+        let skip_pre_tool_hook = postures_on && configured_posture.is_unsandboxed();
+        if !stand_in_active && !skip_pre_tool_hook {
             if let Some(hook) = def.pre_tool_hook {
                 if let Some(iso) = isolated_dir.as_deref() {
                     for rel in def.footprint.isolated_rw {
@@ -1126,6 +1314,9 @@ impl AgentConnection {
                         if !fp.rw_paths.contains(&lease.tmp_dir) {
                             fp.rw_paths.push(lease.tmp_dir.clone());
                         }
+                        if !fp.ro_paths.contains(&lease.empty_conf) {
+                            fp.ro_paths.push(lease.empty_conf.clone());
+                        }
                         sccache_u_dir = Some(lease.socket_dir.clone());
                         sccache_lease = Some(lease);
                     }
@@ -1214,6 +1405,37 @@ impl AgentConnection {
                 )));
             }
         }
+        // Per-launch verified-session file for brand-new `Open::New` / `Open::Fork` scratch-scoped
+        // agents: mount ONLY `<state_dir>/runtime-sessions/<nonce>/` strictly Landlock-RO to this
+        // chat (never parent `runtime-sessions/`) and pass `PIONEER_VERIFIED_SESSION_FILE` so
+        // `--pre-tool-guard` reads the host-written session ID as soon as `session/new` completes.
+        let (runtime_session_dir, runtime_session_guard) = if postures_on
+            && sandbox_on
+            && !stand_in_active
+            && crate::sandbox::footprint_has_session_scratch(def.footprint)
+        {
+            match crate::agent::make_runtime_session_dir(&host.state_dir) {
+                Ok(dir) => {
+                    if let Open::Load(ref sid) = open {
+                        let _ = crate::agent::write_verified_session_file(&dir, sid.0.as_ref());
+                    }
+                    launch_envs.insert(
+                        crate::sandbox::VERIFIED_SESSION_FILE_ENV_VAR.to_owned(),
+                        dir.join("sid").display().to_string(),
+                    );
+                    if !fp.ro_paths.contains(&dir) {
+                        fp.ro_paths.push(dir.clone());
+                    }
+                    (Some(dir.clone()), TempDirGuard(Some(dir)))
+                }
+                Err(e) => {
+                    eprintln!("sandbox: failed to create per-launch runtime session dir: {e}");
+                    (None, TempDirGuard(None))
+                }
+            }
+        } else {
+            (None, TempDirGuard(None))
+        };
         let footprint_rw = fp.rw_paths.clone();
         let footprint_ro = fp.ro_paths.clone();
         let (final_program, final_args) = if sandbox_on {
@@ -1230,24 +1452,14 @@ impl AgentConnection {
                     crate::perms::effective_devices_for_folder(s, folder_path, &worktrees, true),
                 )
             };
-            let mut strict_candidates: Vec<&str> = Vec::new();
-            if let Some(ref al) = alias {
-                strict_candidates.push(al.chat.0.as_ref());
-            }
-            if let Open::Load(ref sid) = open {
-                strict_candidates.push(sid.0.as_ref());
-            }
-            let strict_comms = strict_comms_override
-                || crate::features::teams_comms::any_session_in_strict_comms_team(
-                    &host.state_dir,
-                    &strict_candidates,
-                );
+            // Raw mailbox storage is strictly Gateway-owned; agents use MCP `mail_list` / `mail_send`.
+            let _ = strict_comms_override;
             let access_model = crate::sandbox::SessionAccessModel::for_session_with_devices(
                 folder_path,
                 &worktrees,
                 &fp.rw_paths,
                 &fp.ro_paths,
-                (!strict_comms).then_some(host.mail_cfg.folder.as_path()),
+                None,
                 &disk_grants,
                 &projects,
                 &home,
@@ -1468,6 +1680,7 @@ impl AgentConnection {
             held: held_p,
             mcp_names: mcp_names_p,
             sandbox_active_in_process,
+            effective_posture: configured_posture,
             frozen_access_model,
             footprint_rw,
             footprint_ro,
@@ -1476,6 +1689,7 @@ impl AgentConnection {
         let build_guard_for_ctx = build_token_guard.clone();
         tokio::spawn(async move {
             let _npm_cache_guard = npm_cache_guard;
+            let _runtime_session_guard = runtime_session_guard;
             let _build_token_guard = build_token_guard;
             let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
             let ready_err = ready_tx.clone();
@@ -1495,7 +1709,10 @@ impl AgentConnection {
                 prior_entry,
                 prior_options,
                 recorded_settings_before,
-                sandbox_on,
+                sandbox_active_in_process,
+                clamp_bypass_mode,
+                effective_posture: configured_posture,
+                runtime_session_dir,
                 rewinding,
                 forking,
                 wire: wire_r,
@@ -1554,21 +1771,49 @@ impl AgentConnection {
                                 for notif in translated {
                                     handle_canonical_notification(&nctx_v2, notif).await;
                                 }
-                                if let Some(crate::acp_core::v2::V2LifecycleEvent::Idle { stop_reason }) = lifecycle {
-                                    let active = v2_turn_n.lock().unwrap().take();
-                                    if let Some(turn) = active {
-                                        let sid = held_v2
-                                            .lock()
-                                            .unwrap()
-                                            .clone()
-                                            .unwrap_or_else(|| SessionId::new(v2_n.session_id.0.clone()));
-                                        let resp = agent_client_protocol_schema::v1::PromptResponse::new(stop_reason);
-                                        if !nctx_v2.host.superseded(&sid, turn.prompt_no) {
-                                            let outcome = Ok(serde_json::to_value(&resp).unwrap_or_default());
-                                            let _ = nctx_v2.host.to_page.send(HostToPage::Response { id: turn.id, outcome });
-                                            end_turn(&nctx_v2.host, &sid, Ok(resp)).await;
+                                match lifecycle {
+                                    Some(crate::acp_core::v2::V2LifecycleEvent::Active) => {
+                                        // Autonomous v2 follow-up turns (for example a queued steer
+                                        // promoted after turn 1 completes) emit `StateUpdate::Running`
+                                        // when no host-initiated `v2_turn` is registered yet. Track a
+                                        // synthetic active turn so the UI shows Working and the
+                                        // closing `Idle` runs `end_turn()` cleanly.
+                                        let held_sid = held_v2.lock().unwrap().clone();
+                                        if let Some(sid) = held_sid.filter(|s| !nctx_v2.host.is_loading(s) && !nctx_v2.host.is_replaying(s)) {
+                                            let started = {
+                                                let mut slot = v2_turn_n.lock().unwrap();
+                                                if slot.is_none() {
+                                                    let prompt_no = nctx_v2.host.prompt_sent(&sid);
+                                                    let id = RequestId::Str(format!("v2-auto-{prompt_no}"));
+                                                    *slot = Some(crate::acp_core::V2ActiveTurn { id, prompt_no });
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            if started {
+                                                nctx_v2.host.touch(&sid, Some(SessionState::Working)).await;
+                                                nctx_v2.host.turn_started(&sid);
+                                            }
                                         }
                                     }
+                                    Some(crate::acp_core::v2::V2LifecycleEvent::Idle { stop_reason }) => {
+                                        let active = v2_turn_n.lock().unwrap().take();
+                                        if let Some(turn) = active {
+                                            let sid = held_v2
+                                                .lock()
+                                                .unwrap()
+                                                .clone()
+                                                .unwrap_or_else(|| SessionId::new(v2_n.session_id.0.clone()));
+                                            let resp = agent_client_protocol_schema::v1::PromptResponse::new(stop_reason);
+                                            if !nctx_v2.host.superseded(&sid, turn.prompt_no) {
+                                                let outcome = Ok(serde_json::to_value(&resp).unwrap_or_default());
+                                                let _ = nctx_v2.host.to_page.send(HostToPage::Response { id: turn.id, outcome });
+                                                end_turn(&nctx_v2.host, &sid, Ok(resp)).await;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                                 Ok(())
                             },
@@ -1868,9 +2113,27 @@ impl AgentConnection {
             prompt_caps: Some(prompt_caps),
             // A fork's parent is filled in by the host (`HostState::fork`); here, where its history ends.
             parent: copied.map(|seq| wire::ForkParent { session_id: SessionId::new(""), name: String::new(), at: crate::now_rfc3339(), seq, under: true }),
-            tasks: vec![], agent_session, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None,
+            tasks: vec![], agent_session, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None, runtime_posture: None,
         };
-        Ok((Self { session_id: chat_session_id, commands: cmd_tx, opening }, entry))
+        if host.perms.lock().unwrap().reconcile_sticky_for_session(
+            chat_session_id.0.as_ref(),
+            &spec.entry.id,
+            &folder.path,
+            configured_posture,
+            sandbox_active_in_process,
+        ) {
+            host.permissions_changed();
+        }
+        Ok((
+            Self {
+                session_id: chat_session_id,
+                commands: cmd_tx,
+                opening,
+                sandbox_active: sandbox_active_in_process,
+                effective_posture: configured_posture,
+            },
+            entry,
+        ))
     }
 
     /// Pass one page message for this session to the agent (prompt, cancel, mode, permission answer).
@@ -1881,7 +2144,16 @@ impl AgentConnection {
     #[cfg(test)]
     pub fn test_channel(session_id: SessionId) -> (Self, mpsc::UnboundedReceiver<PageToHost>) {
         let (commands, rx) = mpsc::unbounded_channel();
-        (Self { session_id, commands, opening: 1 }, rx)
+        (
+            Self {
+                session_id,
+                commands,
+                opening: 1,
+                sandbox_active: false,
+                effective_posture: wire::perms::SandboxPosture::OsSandboxed,
+            },
+            rx,
+        )
     }
 }
 
@@ -1919,6 +2191,7 @@ struct PermCtx {
     held: Arc<Mutex<Option<SessionId>>>,
     mcp_names: Arc<Mutex<Vec<String>>>,
     sandbox_active_in_process: bool,
+    effective_posture: wire::perms::SandboxPosture,
     frozen_access_model: Option<Arc<crate::sandbox::SessionAccessModel>>,
     footprint_rw: Vec<PathBuf>,
     footprint_ro: Vec<PathBuf>,
@@ -1949,7 +2222,10 @@ struct SessionStartCtx {
     prior_entry: Option<SessionId>,
     prior_options: Option<Vec<SessionConfigOption>>,
     recorded_settings_before: Vec<(agent_slots::AtOpen, String)>,
-    sandbox_on: bool,
+    sandbox_active_in_process: bool,
+    clamp_bypass_mode: bool,
+    effective_posture: wire::perms::SandboxPosture,
+    runtime_session_dir: Option<PathBuf>,
     rewinding: Option<(String, u64)>,
     forking: Arc<std::sync::atomic::AtomicBool>,
     wire: Arc<Mutex<Option<String>>>,
@@ -2268,6 +2544,7 @@ async fn handle_canonical_permission(
     let known_mcp = ctx.mcp_names.lock().unwrap().clone();
     let sb_ctx = SessionSandboxCtx {
         sandbox_active_in_process: ctx.sandbox_active_in_process,
+        effective_posture: ctx.effective_posture,
         frozen_access_model: ctx.frozen_access_model.as_deref(),
         footprint_rw: &ctx.footprint_rw,
         footprint_ro: &ctx.footprint_ro,
@@ -2355,11 +2632,13 @@ async fn run_initialized_session(
     mcp.extend(workspace_mcp_servers(&ctx.cwd, &init.v1_caps, &mcp, &trusted));
     *ctx.mcp_names.lock().unwrap() = mcp.iter().map(mcp_server_name).filter(|s| !s.is_empty()).collect();
     let flags_now = ctx.host.dev_flags_snapshot();
-    let worded = crate::standing::guided(
+    let memory_tools_on = crate::memory_mcp::memory_mcp_store_url(&ctx.host).is_some();
+    let worded = crate::standing::guided_with_memory(
         crate::standing::text(),
         &flags_now,
         &ctx.host.mail_cfg,
         &ctx.host.stack_cfg,
+        memory_tools_on,
     );
     let opening = crate::standing::Opening::new(&init.v1_caps, ctx.instruction_route, ctx.cwd.clone(), mcp.clone())
         .worded(&worded);
@@ -2448,6 +2727,11 @@ async fn run_initialized_session(
         }
     };
     *ctx.verified_wire_sid.lock().unwrap() = Some(session_id.0.to_string());
+    if let Some(ref rt_dir) = ctx.runtime_session_dir {
+        if let Err(e) = crate::agent::write_verified_session_file(rt_dir, session_id.0.as_ref()) {
+            eprintln!("sandbox: failed to write verified session file: {e}");
+        }
+    }
     ctx.host.learn_modes(&ctx.agent, modes.as_ref(), options.as_deref());
     let chosen_key = ctx
         .prior_entry
@@ -2484,7 +2768,7 @@ async fn run_initialized_session(
             .or_else(|| modes.as_ref().map(|m| m.available_modes.iter().any(|x| x.id.0.as_ref() == w)))
             .unwrap_or(false)
     };
-    let clean_core_mode = ctx.sandbox_on;
+    let clean_core_mode = ctx.clamp_bypass_mode;
     let want = want
         .filter(|w| fresh_chat || offered(w))
         .filter(|w| !clean_core_mode || !wire::perms::is_bypass_mode(w));
@@ -2748,6 +3032,8 @@ async fn run_initialized_session(
         ctx.steer_by_prompt,
         ctx.host_settled,
         ctx.v2_turn,
+        ctx.effective_posture,
+        ctx.sandbox_active_in_process,
     )
     .await
 }
@@ -2807,6 +3093,8 @@ async fn run_commands(
     steer_by_prompt: bool,
     host_settled: Arc<Mutex<std::collections::HashSet<String>>>,
     v2_turn: crate::acp_core::V2TurnState,
+    effective_posture: wire::perms::SandboxPosture,
+    sandbox_active_in_process: bool,
 ) -> Result<(), agent_client_protocol::Error> {
     // Steering by prompt (`SteerRoute::Prompt`): the steers still unanswered, and the turn's own answer when it
     // came before theirs. The turn ends once all of them have answered, with the last answer.
@@ -2944,7 +3232,7 @@ async fn run_commands(
                     });
                 }
             }
-            PageToHost::Steer { text, prompt, .. } if steer_by_prompt => {
+            PageToHost::Steer { steer_id, turn_epoch, text, prompt, .. } if steer_by_prompt => {
                 let h = host.clone();
                 let sid = session_id.clone();
                 let prompt = if prompt.is_empty() { vec![agent_client_protocol_schema::v1::ContentBlock::from(text)] } else { prompt };
@@ -2965,11 +3253,11 @@ async fn run_commands(
                             }
                             Ok(())
                         })?;
-                        host.steered(&session_id, prompt, Ok("injected".into())).await;
+                        host.steered(&session_id, &steer_id, turn_epoch, prompt, Ok("injected".into())).await;
                     }
                     crate::acp_core::AcpClient::V2(cx) => {
-                        // ACP v2 concurrent `session/prompt` returns `{ messageId }` immediately on
-                        // acceptance and steers the active turn (claude-agent-acp 0.117+, codex-acp 2.14+).
+                        // ACP v2 concurrent `session/prompt` returns `{ messageId }` once the
+                        // adapter accepts/inserts the steer into the active turn or follow-up turn.
                         let v2_blocks = crate::acp_core::v2::translate_prompt_blocks(&prompt);
                         let v2_req = agent_client_protocol::v2::schema::PromptRequest::new(
                             agent_client_protocol::v2::schema::SessionId::new(wire_sid.0.clone()),
@@ -2985,13 +3273,13 @@ async fn run_commands(
                                     Err(e.message.clone())
                                 }
                             };
-                            h.steered(&sid, prompt, outcome).await;
+                            h.steered(&sid, &steer_id, turn_epoch, prompt, outcome).await;
                             Ok(())
                         })?;
                     }
                 }
             }
-            PageToHost::Steer { text, prompt, .. } => {
+            PageToHost::Steer { steer_id, turn_epoch, text, prompt, .. } => {
                 let host = host.clone();
                 let sid = session_id.clone();
                 let prompt = if prompt.is_empty() { vec![agent_client_protocol_schema::v1::ContentBlock::from(text)] } else { prompt };
@@ -3004,11 +3292,11 @@ async fn run_commands(
                     Ok(m) => {
                         client.send_untyped_request(m, async move |result| {
                             let outcome = result.map_err(|e| e.message.clone()).map(|v| v.get("outcome").and_then(|o| o.as_str()).unwrap_or("").to_owned());
-                            host.steered(&sid, prompt, outcome).await;
+                            host.steered(&sid, &steer_id, turn_epoch, prompt, outcome).await;
                             Ok(())
                         })?;
                     }
-                    Err(e) => host.steered(&session_id, prompt, Err(e.to_string())).await,
+                    Err(e) => host.steered(&session_id, &steer_id, turn_epoch, prompt, Err(e.to_string())).await,
                 }
             }
             // One of this chat's sub-agents (the host's Stop, `cancellable_children`): its own id, as the agent
@@ -3245,10 +3533,20 @@ async fn run_commands(
                             option_of(&w.request, PermissionOptionKind::AllowOnce)
                         }
                         crate::perms::Kept::AcceptAll => {
-                            // Keyed on this connection's own chat and agent, never on an id the agent named.
-                            host.perms.lock().unwrap().accept_all(&session_id.0, &agent);
+                            // Keyed on this connection's own chat, agent, folder, and posture.
+                            let persist = host.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW);
+                            if let Err(e) = host.perms.lock().unwrap().accept_all_sticky(
+                                &session_id.0,
+                                &agent,
+                                &folder.path,
+                                effective_posture,
+                                sandbox_active_in_process,
+                                persist,
+                            ) {
+                                eprintln!("permissions: sticky accept-all was not saved: {e}");
+                            }
                             host.permissions_changed();
-                            option_of(&w.request, PermissionOptionKind::AllowOnce)
+                            allow_option_of(&w.request)
                         }
                         crate::perms::Kept::Nothing if wire::perms::is_pioneer_option(&picked) => option_of(&w.request, PermissionOptionKind::AllowOnce),
                         crate::perms::Kept::Nothing => None,
@@ -4006,6 +4304,7 @@ mod phase1_mcp_tests {
         });
         let sb_ctx = SessionSandboxCtx {
             sandbox_active_in_process: false,
+            effective_posture: wire::perms::SandboxPosture::OsSandboxed,
             frozen_access_model: None,
             footprint_rw: &[],
             footprint_ro: &[],
@@ -4182,6 +4481,7 @@ mod phase1_mcp_tests {
         let model_on = crate::sandbox::SessionAccessModel::for_session(&proj_on, &[], &[], &[], None, &[], &[], &home);
         let sb_on = SessionSandboxCtx {
             sandbox_active_in_process: true,
+            effective_posture: wire::perms::SandboxPosture::OsSandboxed,
             frozen_access_model: Some(&model_on),
             footprint_rw: &[],
             footprint_ro: &[],
@@ -4239,6 +4539,7 @@ mod phase1_mcp_tests {
         let model_off = crate::sandbox::SessionAccessModel::for_session(&proj_off, &[], &[], &[], None, &[], &[], &home);
         let sb_off = SessionSandboxCtx {
             sandbox_active_in_process: true,
+            effective_posture: wire::perms::SandboxPosture::OsSandboxed,
             frozen_access_model: Some(&model_off),
             footprint_rw: &[],
             footprint_ro: &[],
@@ -4325,6 +4626,7 @@ mod phase1_mcp_tests {
             chosen: Default::default(),
             ran_in: None,
             held: None,
+            runtime_posture: None,
         });
         let (conn, mut rx) = AgentConnection::test_channel(sid.clone());
         host.connections.write().await.insert(sid.clone(), conn);
@@ -4333,6 +4635,7 @@ mod phase1_mcp_tests {
         let model = crate::sandbox::SessionAccessModel::for_session(&proj, &[], &[], &[], None, &[], &[], &home);
         let sb_ctx = SessionSandboxCtx {
             sandbox_active_in_process: true,
+            effective_posture: wire::perms::SandboxPosture::OsSandboxed,
             frozen_access_model: Some(&model),
             footprint_rw: &[],
             footprint_ro: &[],
@@ -4627,7 +4930,7 @@ mod phase1_mcp_tests {
             )),
         );
         let _ = host.transcripts.update(&host_prompt);
-        host.steered(&sid, vec![ContentBlock::from("live mid-turn steer")], Ok("injected".into()))
+        host.steered(&sid, "", 0, vec![ContentBlock::from("live mid-turn steer")], Ok("injected".into()))
             .await;
         while page_rx.try_recv().is_ok() {}
 
@@ -4816,6 +5119,337 @@ mod phase1_mcp_tests {
             }
         }
         assert!(saw_answered, "PageToHost::Cancel must broadcast HostToPage::Answered for cleared ACP gates");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn security_postures_by_clean_core_scalars_allow_always_other_and_level0_and_private_refusal() {
+        use agent_client_protocol_schema::v1::{
+            PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
+            ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pioneer-postures-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state_dir = tmp.join("state");
+        let proj = tmp.join("proj");
+        let priv_proj = tmp.join("priv-proj");
+        for d in [&state_dir, &proj, &priv_proj] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mk_host = |flags: &[&str]| {
+            let cfg = crate::server::HostConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                allowed_hosts: Vec::new(),
+                config_home: tmp.clone(),
+                allowed_hosts_override: false,
+                page_dir: tmp.clone(),
+                registry: crate::registry::AgentRegistry::default(),
+                recent_folders: Vec::new(),
+                recent_file: None,
+                state_dir: state_dir.clone(),
+                checkout: PathBuf::new(),
+                memory: false,
+                memory_store: crate::memory::Memory::starting(None),
+                root: proj.clone(),
+                mail: crate::mail::MailConfig {
+                    folder: tmp.join("mail"),
+                    folder_from: "test".into(),
+                    delivers: false,
+                    why_not: None,
+                },
+                service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+                service_shared: tmp.join("svc"),
+                labs_dir: None,
+                native_ws_token: false,
+                stack: crate::bootstrap::StackConfig::default(),
+                dictation: crate::bootstrap::DictationConfig::default(),
+                dev: false,
+                dev_flags: wire::DevFlags::parse(flags.iter().copied()).0,
+            };
+            crate::server::HostState::new(&cfg)
+        };
+
+        let host_on = mk_host(&[wire::devflags::SECURITY_POSTURES_PREVIEW]);
+        let host_off = mk_host(&[]);
+        let agent = wire::AgentId("claude".into());
+        let def = crate::agent::AGENTS.iter().find(|d| d.id == "claude").unwrap();
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+        let model = crate::sandbox::SessionAccessModel::for_session(&proj, &[], &[], &[], None, &[], &[], &home);
+        let folder = proj.to_string_lossy().into_owned();
+
+        // 1. Unknown scalar key under live sandbox: auto-allows when flag ON, fails closed when flag OFF.
+        let scalar_req = RequestPermissionRequest::new(
+            SessionId::new("c1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-scalar"),
+                ToolCallUpdateFields::new()
+                    .title("cargo test")
+                    .kind(ToolKind::Execute)
+                    .raw_input(serde_json::json!({ "CommandLine": "cargo test", "uiHint": "quiet" })),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let sb_sandboxed = SessionSandboxCtx {
+            sandbox_active_in_process: true,
+            effective_posture: wire::perms::SandboxPosture::OsSandboxed,
+            frozen_access_model: Some(&model),
+            footprint_rw: &[],
+            footprint_ro: &[],
+            isolated_dir: None,
+            raw_wire_sid: None,
+        };
+        assert!(matches!(
+            by_clean_core(&host_on, &agent, def, "c1", &folder, &[], &sb_sandboxed, scalar_req.clone()),
+            Overrides::Answered(_)
+        ));
+        assert!(matches!(
+            by_clean_core(&host_off, &agent, def, "c1", &folder, &[], &sb_sandboxed, scalar_req),
+            Overrides::Card(..)
+        ));
+
+        // 2. AllowAlways-only request NEVER auto-answers (shows approval card to owner cleanly),
+        //    while harmless ToolKind::Other with AllowOnce auto-answers under Accept All!
+        host_on.perms.lock().unwrap().accept_all("c1", &agent);
+        let allow_always_only = RequestPermissionRequest::new(
+            SessionId::new("c1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-aa"),
+                ToolCallUpdateFields::new()
+                    .title("Custom tool")
+                    .kind(ToolKind::Other)
+                    .raw_input(serde_json::json!({ "note": "harmless" })),
+            ),
+            vec![
+                PermissionOption::new(
+                    PermissionOptionId::new("always_ok"),
+                    "Allow always",
+                    PermissionOptionKind::AllowAlways,
+                ),
+                PermissionOption::new(
+                    PermissionOptionId::new("reject_once"),
+                    "Reject once",
+                    PermissionOptionKind::RejectOnce,
+                ),
+            ],
+        );
+        assert!(
+            allow_option_of(&allow_always_only).is_none(),
+            "allow_option_of must NEVER auto-select AllowAlways"
+        );
+        assert!(matches!(
+            by_clean_core(&host_on, &agent, def, "c1", &folder, &[], &sb_sandboxed, allow_always_only),
+            Overrides::Own(_)
+        ));
+        let harmless_allow_once = RequestPermissionRequest::new(
+            SessionId::new("c1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-ao"),
+                ToolCallUpdateFields::new()
+                    .title("Custom tool")
+                    .kind(ToolKind::Other)
+                    .raw_input(serde_json::json!({ "note": "harmless" })),
+            ),
+            vec![
+                PermissionOption::new(
+                    PermissionOptionId::new("once_ok"),
+                    "Allow once",
+                    PermissionOptionKind::AllowOnce,
+                ),
+                PermissionOption::new(
+                    PermissionOptionId::new("always_ok"),
+                    "Allow always",
+                    PermissionOptionKind::AllowAlways,
+                ),
+            ],
+        );
+        assert!(matches!(
+            allow_option_of(&harmless_allow_once),
+            Some(ref resp) if matches!(&resp.outcome, RequestPermissionOutcome::Selected(s) if s.option_id.0.as_ref() == "once_ok")
+        ));
+        assert!(matches!(
+            by_clean_core(&host_on, &agent, def, "c1", &folder, &[], &sb_sandboxed, harmless_allow_once),
+            Overrides::Answered(_)
+        ));
+
+        // Foreign `cwd` in `raw_input` MUST disable exclusive secondary worktree allowance!
+        let foreign_cwd_req = RequestPermissionRequest::new(
+            SessionId::new("c1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-cwd"),
+                ToolCallUpdateFields::new()
+                    .title("git reset --hard HEAD")
+                    .kind(ToolKind::Execute)
+                    .raw_input(serde_json::json!({
+                        "CommandLine": "git reset --hard HEAD",
+                        "cwd": priv_proj.display().to_string(),
+                    })),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        assert!(!request_start_folder_matches_worktree(&foreign_cwd_req, &proj));
+        let matching_cwd_req = RequestPermissionRequest::new(
+            SessionId::new("c1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-cwd-ok"),
+                ToolCallUpdateFields::new()
+                    .title("git reset --hard HEAD")
+                    .kind(ToolKind::Execute)
+                    .raw_input(serde_json::json!({
+                        "CommandLine": "git reset --hard HEAD",
+                        "cwd": proj.display().to_string(),
+                    })),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        assert!(request_start_folder_matches_worktree(&matching_cwd_req, &proj));
+
+        // ToolKind::Other targeting `.mcp.json` STILL fails closed even under Accept All!
+        let other_mcp = RequestPermissionRequest::new(
+            SessionId::new("c1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-mcp"),
+                ToolCallUpdateFields::new()
+                    .title("Edit config")
+                    .kind(ToolKind::Other)
+                    .raw_input(serde_json::json!({ "Path": ".mcp.json" })),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        assert!(matches!(
+            by_clean_core(&host_on, &agent, def, "c1", &folder, &[], &sb_sandboxed, other_mcp),
+            Overrides::Card(_, _, _, Some((bg, _)), _) if bg.category == wire::perms::BreakGlassCategory::SecurityConfig
+        ));
+
+        // 3. Level 0 HarnessNative vs HarnessNativeNoPrompts:
+        //    - Routine command (`docker ps`): HarnessNative -> Overrides::Own; HarnessNativeNoPrompts -> Answered.
+        //    - ProdInfra BreakGlass (`curl -X POST http://127.0.0.1:8700/x`): BOTH still enforce BreakGlass!
+        let docker_req = RequestPermissionRequest::new(
+            SessionId::new("c-l0"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-docker"),
+                ToolCallUpdateFields::new()
+                    .title("docker ps")
+                    .kind(ToolKind::Execute)
+                    .raw_input(serde_json::json!({ "CommandLine": "docker ps" })),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let prod_req = RequestPermissionRequest::new(
+            SessionId::new("c-l0"),
+            ToolCallUpdate::new(
+                ToolCallId::new("tc-prod"),
+                ToolCallUpdateFields::new()
+                    .title("curl prod")
+                    .kind(ToolKind::Execute)
+                    .raw_input(serde_json::json!({ "CommandLine": "curl -X POST http://127.0.0.1:8700/wipe -d '{}'" })),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let sb_native = SessionSandboxCtx {
+            sandbox_active_in_process: false,
+            effective_posture: wire::perms::SandboxPosture::HarnessNative,
+            frozen_access_model: None,
+            footprint_rw: &[],
+            footprint_ro: &[],
+            isolated_dir: None,
+            raw_wire_sid: None,
+        };
+        let sb_noprompts = SessionSandboxCtx {
+            effective_posture: wire::perms::SandboxPosture::HarnessNativeNoPrompts,
+            ..sb_native
+        };
+        assert!(matches!(
+            by_clean_core(&host_on, &agent, def, "c-l0", &folder, &[], &sb_native, docker_req.clone()),
+            Overrides::Own(_)
+        ));
+        assert!(matches!(
+            by_clean_core(&host_on, &agent, def, "c-l0", &folder, &[], &sb_noprompts, docker_req),
+            Overrides::Answered(_)
+        ));
+        for ctx_l0 in [&sb_native, &sb_noprompts] {
+            assert!(matches!(
+                by_clean_core(&host_on, &agent, def, "c-l0", &folder, &[], ctx_l0, prod_req.clone()),
+                Overrides::Card(_, _, _, Some((bg, _)), _) if bg.category == wire::perms::BreakGlassCategory::ProdInfra
+            ));
+        }
+
+        // 4. Private project refuses HarnessNative via permissions_op, and unrendered calls are refused.
+        host_on.workspace.lock().unwrap().store.projects.push(wire::Project {
+            id: "priv-1".into(),
+            name: "Private".into(),
+            folders: vec![priv_proj.display().to_string()],
+            private: true,
+            ..Default::default()
+        });
+        assert!(
+            host_on
+                .permissions_op(
+                    wire::perms::PermissionsOp::SetFolderPosture {
+                        folder: priv_proj.display().to_string(),
+                        posture: wire::perms::SandboxPosture::HarnessNative,
+                    },
+                    true,
+                    None,
+                )
+                .is_err(),
+            "private project folder must refuse HarnessNative"
+        );
+        assert!(
+            host_on
+                .permissions_op(
+                    wire::perms::PermissionsOp::SetFolderPosture {
+                        folder: proj.display().to_string(),
+                        posture: wire::perms::SandboxPosture::HarnessNative,
+                    },
+                    false,
+                    None,
+                )
+                .is_err(),
+            "unrendered connection must refuse posture change"
+        );
+        assert!(
+            host_on
+                .permissions_op(
+                    wire::perms::PermissionsOp::SetFolderPosture {
+                        folder: proj.display().to_string(),
+                        posture: wire::perms::SandboxPosture::HarnessNative,
+                    },
+                    true,
+                    None,
+                )
+                .is_ok(),
+            "rendered connection allows posture change on non-private folder"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

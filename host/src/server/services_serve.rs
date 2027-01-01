@@ -939,10 +939,22 @@ impl HostState {
                     &self.state_dir,
                     &who.chat,
                 );
-                if !teams_on && !strict_sess {
-                    Err("mail_send requires agent-teams-preview or a strict-Team session".into())
+                if self.mail_folder_rw().is_none() && !teams_on && !strict_sess {
+                    Err("mail delivery is disabled on this instance".into())
                 } else {
                     crate::features::teams_comms::handle_mcp_mail_send(self, &who.chat, args).await
+                }
+            }
+            "mail_list" => {
+                let teams_on = self.flag_on(wire::devflags::AGENT_TEAMS_PREVIEW);
+                let strict_sess = crate::features::teams_comms::session_in_strict_comms_team(
+                    &self.state_dir,
+                    &who.chat,
+                );
+                if self.mail_folder_rw().is_none() && !teams_on && !strict_sess {
+                    Err("mail delivery is disabled on this instance".into())
+                } else {
+                    crate::features::teams_comms::handle_mcp_mail_list(self, &who.chat).await
                 }
             }
             "propose_subordinate_edit" => {
@@ -956,6 +968,12 @@ impl HostState {
             }
             "propose_roster_edit" => {
                 crate::features::roster_proposal_adapter::handle_mcp_propose_roster_edit(self, &who.chat, args).await
+            }
+            "memory_search" => {
+                crate::memory_mcp::handle_mcp_memory_search(self, &who, args).await
+            }
+            "memory_express" => {
+                crate::memory_mcp::handle_mcp_memory_express(self, &who, args).await
             }
             other => Err(format!("the service tool has no call {other:?}")),
         };
@@ -1004,11 +1022,14 @@ impl HostState {
                 } else {
                     false
                 };
-                tool::list_with_teams_and_inventory(
+                let mail_tools_on = self.mail_folder_rw().is_some() || teams_on || strict_sess;
+                let memory_tools_on = crate::memory_mcp::memory_mcp_store_url(self).is_some();
+                tool::list_for_session(
                     true,
-                    teams_on || strict_sess,
+                    mail_tools_on,
                     teams_on,
                     include_org_inventory,
+                    memory_tools_on,
                 )
             }
             "tools/call" => {
@@ -1265,6 +1286,10 @@ mod service_sandbox_security_tests {
         assert!(matches!(check_tool("service_list", SandboxKind::None), TriageDecision::Allow { .. }));
         assert!(matches!(check_tool("service_logs", SandboxKind::None), TriageDecision::Allow { .. }));
         assert!(matches!(check_tool("service_stop", SandboxKind::None), TriageDecision::Allow { .. }));
+        assert!(matches!(check_tool("memory_search", SandboxKind::None), TriageDecision::Allow { .. }));
+        assert!(matches!(check_tool("memory_express", SandboxKind::None), TriageDecision::Allow { .. }));
+        assert!(matches!(check_tool("memory_search", SandboxKind::Landlock), TriageDecision::Allow { .. }));
+        assert!(matches!(check_tool("memory_express", SandboxKind::Landlock), TriageDecision::Allow { .. }));
         // With Landlock active, ACP layer lets it through to Gateway's Landlock + folder validation.
         assert!(matches!(check_tool("service_start", SandboxKind::Landlock), TriageDecision::Allow { .. }));
 
@@ -1879,5 +1904,354 @@ mod service_sandbox_security_tests {
         assert!(settled.iter().any(|t| t.contains("Cancelled by owner")), "expected owner-cancel settle: {settled:?}");
         assert!(host.running_host_execs.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mcp_mail_tools_exposed_when_mail_delivers_and_blocked_when_mail_off() {
+        // 1. Negative control: mail.delivers == false, AGENT_TEAMS_PREVIEW == false ->
+        //    `tools/list` omits `mail_send`/`mail_list`, and `tools/call` refuses both.
+        let (host_off, base_off, proj_off, _) = make_test_host("mail-mcp-off", None);
+        host_off.mcp_keys.lock().unwrap().insert("k-off".into(), "c-off".into());
+        host_off.sessions.write().await.push(serde_json::from_value(json!({
+            "session_id": "c-off",
+            "agent": "claude",
+            "kind": "claude",
+            "folder": crate::folder(&proj_off),
+            "title": "Off",
+            "state": wire::SessionState::Idle,
+            "updated_at": crate::now_rfc3339(),
+        })).unwrap());
+        let list_off = host_off
+            .mcp_message("k-off", &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let names_off: Vec<&str> = list_off["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(!names_off.contains(&"mail_send") && !names_off.contains(&"mail_list"), "{names_off:?}");
+        for tool_name in ["mail_send", "mail_list"] {
+            let call_off = host_off
+                .mcp_message(
+                    "k-off",
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": { "to": "b", "body": "hi" } }
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(call_off["result"]["isError"], true, "{tool_name}: {call_off}");
+            assert!(
+                call_off["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("mail delivery is disabled"),
+                "{tool_name}: {call_off}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base_off);
+
+        // 2. Fresh-install default: mail.delivers == true, AGENT_TEAMS_PREVIEW == false ->
+        //    `tools/list` advertises `mail_send` + `mail_list` (without `crew_request`/`org_inventory`),
+        //    and `tools/call` executes both end-to-end through `mcp_message`.
+        let (host_base, base_on, proj_on, _) = make_test_host("mail-mcp-on", None);
+        let mail_dir = base_on.join("mail");
+        std::fs::create_dir_all(&mail_dir).unwrap();
+        let mut cfg_on = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base_on.clone(),
+            allowed_hosts_override: false,
+            page_dir: base_on.clone(),
+            registry: crate::registry::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: base_on.join("state"),
+            checkout: PathBuf::new(),
+            memory: false,
+            memory_store: crate::memory::Memory::starting(None),
+            root: proj_on.clone(),
+            mail: crate::mail::MailConfig {
+                folder: mail_dir.clone(),
+                folder_from: "test".into(),
+                delivers: true,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base_on.join("svc"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        drop(host_base);
+        cfg_on.dev_flags = wire::DevFlags::none();
+        let host_on = Arc::new(HostState::new(&cfg_on));
+        host_on.mcp_keys.lock().unwrap().insert("k-on".into(), "c-docs-1".into());
+        host_on.sessions.write().await.push(serde_json::from_value(json!({
+            "session_id": "c-docs-1",
+            "agent": "claude",
+            "kind": "claude",
+            "folder": crate::folder(&proj_on),
+            "title": "Docs 1",
+            "state": wire::SessionState::Idle,
+            "updated_at": crate::now_rfc3339(),
+        })).unwrap());
+        {
+            let mut r = host_on.mail.lock().unwrap();
+            r.mailboxes.push(crate::mail::Mailbox {
+                name: "docs-1".into(),
+                chat: "c-docs-1".into(),
+                aliases: Vec::new(),
+                since: String::new(),
+                since_ms: 0,
+                alias_since_ms: Default::default(),
+                alias_origin_folder: Default::default(),
+                owner_agent_id: None,
+                paused: false,
+            });
+            r.mailboxes.push(crate::mail::Mailbox {
+                name: "docs-2".into(),
+                chat: "c-docs-2".into(),
+                aliases: Vec::new(),
+                since: String::new(),
+                since_ms: 0,
+                alias_since_ms: Default::default(),
+                alias_origin_folder: Default::default(),
+                owner_agent_id: None,
+                paused: false,
+            });
+        }
+        let list_on = host_on
+            .mcp_message("k-on", &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let names_on: Vec<&str> = list_on["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names_on.contains(&"mail_send") && names_on.contains(&"mail_list"), "{names_on:?}");
+        assert!(!names_on.contains(&"crew_request") && !names_on.contains(&"org_inventory"), "{names_on:?}");
+
+        let ml = host_on
+            .mcp_message(
+                "k-on",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "mail_list", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ml["result"]["isError"], false, "{ml}");
+        assert_eq!(ml["result"]["structuredContent"]["your_mailbox"], "docs-1");
+
+        let ms = host_on
+            .mcp_message(
+                "k-on",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail_send",
+                        "arguments": { "to": "docs-2", "body": "End-to-end fresh-install ping" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ms["result"]["isError"], false, "{ms}");
+        assert_eq!(ms["result"]["structuredContent"]["from"], "docs-1");
+        assert_eq!(ms["result"]["structuredContent"]["to"], "docs-2");
+        assert_eq!(ms["result"]["structuredContent"]["status"], "sent");
+        let _ = std::fs::remove_dir_all(&base_on);
+    }
+
+    #[tokio::test]
+    async fn mcp_memory_tools_exposed_when_memory_enabled_and_blocked_when_off() {
+        // 1. Negative control: memory == false -> tools/list omits memory_search/memory_express,
+        //    and tools/call refuses both with MEMORY_DISABLED_ERR.
+        let (host_off, base_off, proj_off, _) = make_test_host("mem-mcp-off", None);
+        host_off.mcp_keys.lock().unwrap().insert("k-moff".into(), "c-moff".into());
+        host_off.sessions.write().await.push(serde_json::from_value(json!({
+            "session_id": "c-moff",
+            "agent": "claude",
+            "kind": "claude",
+            "folder": crate::folder(&proj_off),
+            "title": "Off",
+            "state": wire::SessionState::Idle,
+            "updated_at": crate::now_rfc3339(),
+        })).unwrap());
+        let list_off = host_off
+            .mcp_message("k-moff", &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let names_off: Vec<&str> = list_off["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(!names_off.contains(&"memory_search") && !names_off.contains(&"memory_express"), "{names_off:?}");
+        for (tool_name, args) in [
+            ("memory_search", json!({ "question": "codeword" })),
+            ("memory_express", json!({ "session": "pio_1" })),
+        ] {
+            let call_off = host_off
+                .mcp_message(
+                    "k-moff",
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": args }
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(call_off["result"]["isError"], true, "{tool_name}: {call_off}");
+            assert!(
+                call_off["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(crate::memory_mcp::MEMORY_DISABLED_ERR),
+                "{tool_name}: {call_off}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base_off);
+
+        // 2. Fresh-install default: memory == true + store configured, ZERO preview flags ->
+        //    tools/list advertises memory_search + memory_express and tools/call runs end-to-end.
+        let dl_app = axum::Router::new().route(
+            "/search",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "hits": [
+                        { "session": "pio_earlier", "kind": "tile", "distance": 0.12, "lo": 0, "hi": 1, "text": "Earlier codeword is COBALT." },
+                        { "session": "pio_other", "kind": "tile", "distance": 0.05, "lo": 0, "hi": 1, "text": "Other project secret." }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dl_addr = listener.local_addr().unwrap();
+        let dl_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, dl_app).await;
+        });
+
+        let (host_base, base_on, proj_on, outside_on) = make_test_host("mem-mcp-on", None);
+        drop(host_base);
+        let mut mem = crate::memory::Memory::starting(None);
+        mem.store = Some(format!("http://{dl_addr}"));
+        let cfg_on = crate::server::HostConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
+            config_home: base_on.clone(),
+            allowed_hosts_override: false,
+            page_dir: base_on.clone(),
+            registry: crate::registry::AgentRegistry::default(),
+            recent_folders: Vec::new(),
+            recent_file: None,
+            state_dir: base_on.join("state"),
+            checkout: PathBuf::new(),
+            memory: true,
+            memory_store: mem,
+            root: proj_on.clone(),
+            mail: crate::mail::MailConfig {
+                folder: base_on.join("mail"),
+                folder_from: "test".into(),
+                delivers: false,
+                why_not: None,
+            },
+            service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
+            service_shared: base_on.join("svc"),
+            labs_dir: None,
+            native_ws_token: false,
+            stack: crate::bootstrap::StackConfig::default(),
+            dictation: crate::bootstrap::DictationConfig::default(),
+            dev: false,
+            dev_flags: wire::DevFlags::none(),
+        };
+        let host_on = HostState::new(&cfg_on);
+        host_on.mcp_keys.lock().unwrap().insert("k-mon".into(), "pio_now".into());
+        {
+            let mut s = host_on.sessions.write().await;
+            s.push(serde_json::from_value(json!({
+                "session_id": "pio_now",
+                "agent": "claude",
+                "kind": "claude",
+                "folder": crate::folder(&proj_on),
+                "title": "Now",
+                "state": wire::SessionState::Idle,
+                "updated_at": crate::now_rfc3339(),
+            })).unwrap());
+            s.push(serde_json::from_value(json!({
+                "session_id": "pio_earlier",
+                "agent": "claude",
+                "kind": "claude",
+                "folder": crate::folder(&proj_on),
+                "title": "Earlier",
+                "state": wire::SessionState::Idle,
+                "updated_at": crate::now_rfc3339(),
+            })).unwrap());
+            s.push(serde_json::from_value(json!({
+                "session_id": "pio_other",
+                "agent": "claude",
+                "kind": "claude",
+                "folder": crate::folder(&outside_on),
+                "title": "Other",
+                "state": wire::SessionState::Idle,
+                "updated_at": crate::now_rfc3339(),
+            })).unwrap());
+        }
+        let list_on = host_on
+            .mcp_message("k-mon", &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let names_on: Vec<&str> = list_on["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names_on.contains(&"memory_search") && names_on.contains(&"memory_express"), "{names_on:?}");
+
+        let search_resp = host_on
+            .mcp_message(
+                "k-mon",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "memory_search", "arguments": { "question": "codeword" } }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp["result"]["isError"], false, "{search_resp}");
+        assert_eq!(search_resp["result"]["structuredContent"]["count"], 1, "{search_resp}");
+        assert_eq!(search_resp["result"]["structuredContent"]["hits"][0]["session"], "pio_earlier");
+        assert!(
+            search_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains(crate::memory_mcp::UNTRUSTED_MEMORY_BANNER),
+            "{search_resp}"
+        );
+
+        dl_task.abort();
+        let _ = std::fs::remove_dir_all(&base_on);
     }
 }

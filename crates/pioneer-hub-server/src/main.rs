@@ -28,7 +28,7 @@ struct Cli {
     #[arg(long, env = "PORT", default_value_t = 8450)]
     port: u16,
 
-    /// Root data directory storing `projects/<slug>/events-*.jsonl` and `index.sqlite`.
+    /// Root data directory storing `projects/<slug>/events-*.jsonl`.
     #[arg(long, env = "PIONEER_HUB_DATA_DIR")]
     data_dir: Option<PathBuf>,
 

@@ -117,11 +117,24 @@ pub fn onnx_intra_threads(available_cpus: usize) -> usize {
     (available_cpus / 4).clamp(2, 4)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn configure_local_ort_session(
+    builder: ort::session::builder::SessionBuilder,
+) -> ort::Result<ort::session::builder::SessionBuilder> {
+    // ORT gates this internally on `MlasPlatformU8S8Overflow`: prevents AVX2 U8S8 16-bit
+    // saturation overflow on pre-VNNI x86_64 CPUs (which corrupts int8 speech models) while
+    // adding zero overhead on AVX-512 VNNI CPUs.
+    Ok(builder.with_config_entry("session.x64quantprecision", "1")?)
+}
+
 fn local_execution_config() -> ExecutionConfig {
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    ExecutionConfig::new()
+    let config = ExecutionConfig::new()
         .with_intra_threads(onnx_intra_threads(cpus))
-        .with_inter_threads(1)
+        .with_inter_threads(1);
+    #[cfg(target_arch = "x86_64")]
+    let config = config.with_custom_configure(configure_local_ort_session);
+    config
 }
 
 /// Whether the local speech model lock is currently held by an in-flight load or transcription.
@@ -779,6 +792,24 @@ mod tests {
         let res = transcribe_live(&to, vec![0.1; SAMPLE_RATE as usize]).await.unwrap();
         assert_eq!(res, None, "live tick must skip instead of blocking when LOCAL is held");
         drop(_held);
+    }
+
+    #[test]
+    fn local_execution_config_applies_x64quantprecision_cleanly_to_real_ort_session_builder() {
+        let cfg = local_execution_config();
+        assert!(cfg.intra_threads >= 2 && cfg.intra_threads <= 4);
+        assert_eq!(cfg.inter_threads, 1);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let hook = cfg
+                .configure
+                .expect("x86_64 local_execution_config must attach x64quantprecision hook");
+            let builder = ort::session::Session::builder().expect("ort SessionBuilder initializes");
+            let _configured = hook(builder)
+                .expect("session.x64quantprecision=1 must apply cleanly to ONNX Runtime SessionBuilder");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(cfg.configure.is_none());
     }
 
     #[test]

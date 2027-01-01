@@ -30,6 +30,7 @@ use crate::{agents::AgentConnection, folders::FolderStore, registry::AgentRegist
 
 mod mailserve;
 mod services_serve;
+pub(crate) use services_serve::Asker;
 
 /// How the host is started.
 #[derive(Debug, Clone)]
@@ -230,6 +231,29 @@ pub(crate) enum McpInFlight {
     Cancelled,
 }
 
+/// One mid-turn steer currently dispatched to the agent adapter and awaiting its async RPC ack.
+#[derive(Debug, Clone)]
+struct InflightSteerRecord {
+    steer_id: String,
+    queue_ids: Vec<String>,
+    text: String,
+    blocks: Vec<agent_client_protocol_schema::v1::ContentBlock>,
+    mail: Vec<(String, wire::mail::MailMeta)>,
+    mail_from: Option<String>,
+}
+
+impl InflightSteerRecord {
+    fn to_wire(&self) -> wire::InflightSteer {
+        wire::InflightSteer {
+            steer_id: self.steer_id.clone(),
+            queue_ids: self.queue_ids.clone(),
+            text: self.text.clone(),
+            blocks: self.blocks.clone(),
+            mail_from: self.mail_from.clone(),
+        }
+    }
+}
+
 pub struct HostState {
     pub registry: AgentRegistry,
     /// Shared live development and prototype flags (`wire::devflags`): all backend consumers read
@@ -249,6 +273,10 @@ pub struct HostState {
     published: std::sync::Mutex<crate::publish::Published>,
     /// The running agents, by their session id.
     pub connections: RwLock<HashMap<SessionId, AgentConnection>>,
+    /// Live runtime posture snapshot (`(sandbox_active, effective_posture)`) for running sessions.
+    live_postures: std::sync::Mutex<HashMap<SessionId, (bool, wire::perms::SandboxPosture)>>,
+    /// Gateway-state protected boundary rules (`<state_dir>/protected-boundary.json`).
+    pub protected_boundary: crate::policy::ProtectedBoundaryConfig,
     permission_ids: AtomicU64,
     /// The folder list (`folders.json`); each folder's own settings are in `settings`.
     pub folders: std::sync::Mutex<FolderStore>,
@@ -329,9 +357,18 @@ pub struct HostState {
     /// Sessions where the user explicitly requested cancel (`PageToHost::Cancel`, shutdown, or Stop and send)
     /// during the current turn, cleared when the turn finishes or a new turn starts.
     cancel_requested: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Sessions where `QueueOp::SendNow` ("Stop and send") requested stopping the active turn so
-    /// `turn_finished` drains the promoted queued message immediately (unlike plain Escape cancel).
+    /// Sessions where `QueueOp::SendNow` or `QueueOp::InterruptAndSend` ("Stop & send now")
+    /// requested stopping the active turn so `turn_finished` drains the promoted queued message
+    /// immediately (unlike plain Escape cancel).
     send_now_pending: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Specific queued item id to promote to the front when `turn_finished` drains after Stop & send now.
+    send_now_promote: std::sync::Mutex<HashMap<String, String>>,
+    /// Per-session monotonic turn epoch bumped on `turn_started` and `turn_finished` so late
+    /// `-32800` cancel rejections from an earlier turn never clobber a newer turn or flash errors.
+    turn_epochs: std::sync::Mutex<HashMap<String, u64>>,
+    steer_ids: AtomicU64,
+    /// Mid-turn steers currently in flight per session (FIFO order), surfaced immediately to pages.
+    inflight_steers: std::sync::Mutex<HashMap<String, Vec<InflightSteerRecord>>>,
     /// Per-session monotonic restart epoch: bumped on
     /// `restart_session_with_continue`, external `shutdown()`, and manual user prompt/queue arrival
     /// so any concurrent user action cancels an in-flight auto-continue prompt cleanly.
@@ -914,6 +951,7 @@ impl HostState {
 
     pub fn new(cfg: &HostConfig) -> Arc<Self> {
         crate::sandbox::register_gateway_state_dir(&cfg.state_dir);
+        crate::sandbox::register_gateway_mail_dir(&cfg.mail.folder);
         // Reconcile any incomplete crash-safe Agent Roster disk-move journal before loading
         // RollStore or mail::Records so disk and stores always start consistent.
         if let Err(e) = crate::features::roster_proposal_adapter::reconcile_roster_apply_journal(
@@ -1031,6 +1069,10 @@ impl HostState {
             running: std::sync::Mutex::new(Default::default()),
             cancel_requested: std::sync::Mutex::new(Default::default()),
             send_now_pending: std::sync::Mutex::new(Default::default()),
+            send_now_promote: std::sync::Mutex::new(HashMap::new()),
+            turn_epochs: std::sync::Mutex::new(HashMap::new()),
+            steer_ids: AtomicU64::new(1),
+            inflight_steers: std::sync::Mutex::new(HashMap::new()),
             restart_epochs: std::sync::Mutex::new(HashMap::new()),
             sandbox_autodeny: std::sync::Mutex::new(HashMap::new()),
             auth_retry_active: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1056,6 +1098,12 @@ impl HostState {
             confirms: std::sync::Mutex::new(crate::confirm::Confirms::default()),
             settings: std::sync::Mutex::new(loaded_settings),
             perms: std::sync::Mutex::new(crate::perms::Perms::load(&cfg.state_dir)),
+            live_postures: std::sync::Mutex::new(HashMap::new()),
+            protected_boundary: crate::policy::ProtectedBoundaryConfig::load_or_init(
+                &cfg.state_dir,
+                crate::about::instance().as_deref(),
+                &crate::policy::boundary::dev_unprotected_ports_from_env(),
+            ),
             sandbox: {
                 let sb = crate::sandbox::ActiveSandbox::detect();
                 eprintln!("sandbox: {} ({})", sb.info.kind.label(), sb.info.detail);
@@ -1122,9 +1170,11 @@ impl HostState {
                 a
             },
         });
-        // Sweep dead-PID per-session disk caches and legacy `/tmp/pioneer-npm-cache-*` folders safely,
-        // and pre-create standard benign `~/.cache` subdirs once (keeping SessionAccessModel pure).
+        // Sweep dead-PID per-session disk caches, orphaned per-launch runtime-session dirs,
+        // and legacy `/tmp/pioneer-npm-cache-*` folders safely, and pre-create standard benign
+        // `~/.cache` subdirs once (keeping SessionAccessModel pure).
         crate::agent::sweep_stale_session_caches(&cfg.state_dir);
+        crate::agent::sweep_stale_runtime_sessions(&cfg.state_dir);
         crate::sandbox::model::ensure_standard_cache_subdirs(&cfg.config_home);
         // The agents on Pioneer's own folders, for every reader of their records (nothing with the flag off).
         state.publish_agent_folders();
@@ -1232,6 +1282,21 @@ impl HostState {
             let listed: Vec<String> = state.folders.lock().unwrap().listed_paths();
             state.workspace.lock().unwrap().seed_default_project(&seed_chats, &listed);
         }
+        // Restore sticky per-chat Accept All bindings that strictly match loaded sessions when
+        // `security-postures-preview` and OS file protection are active, so startup UI immediately
+        // displays active Accept All badges.
+        {
+            let sessions_snap = state.sessions.try_read().map(|s| s.clone()).unwrap_or_default();
+            let projects_snap = state.workspace.lock().unwrap().store.projects.clone();
+            let postures_on = state.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW);
+            let sb_avail = state.sandbox.info.kind != wire::perms::SandboxKind::None;
+            state.perms.lock().unwrap().restore_sticky_accept_all(
+                &sessions_snap,
+                &projects_snap,
+                postures_on,
+                sb_avail,
+            );
+        }
         state
     }
 
@@ -1243,6 +1308,10 @@ impl HostState {
         } else {
             l.remove(session.0.as_ref());
         }
+    }
+
+    pub fn is_loading(&self, session: &SessionId) -> bool {
+        self.loading.lock().unwrap().contains(session.0.as_ref())
     }
 
     /// Some connected page shows this chat now.
@@ -2255,7 +2324,7 @@ impl HostState {
                                 elsewhere: None,
                                 steering: None,
                                 prompt_caps: None,
-                                parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, held: None,
+                                parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, held: None, runtime_posture: None,
                                 // Listed by its agent on the folder it runs on now.
                                 ran_in: self.ran_in_now(&spec.entry.id),
                             });
@@ -2456,6 +2525,7 @@ impl HostState {
                 return Err(StartErr { words: e.0, refused: e.1 });
             }
         };
+        self.record_live_posture(session, conn.sandbox_active, conn.effective_posture);
         self.connections.write().await.insert(session.clone(), conn);
         self.idle_touch(session.0.as_ref());
         self.mirror_running_here(session, true);
@@ -2492,6 +2562,7 @@ impl HostState {
     /// command it had stopped and no longer followed. Its record's identities are let go (read again when it
     /// next opens).
     async fn closed(&self, session: &SessionId) {
+        self.clear_live_posture(session);
         let mut notes = Vec::new();
         let mut subs = Vec::new();
         self.update_entry(session, |e| {
@@ -2512,6 +2583,10 @@ impl HostState {
         for s in subs {
             self.transcripts.forget(&s);
         }
+        // Any mid-turn steer still marked in flight on a dropped or shut-down connection will
+        // never get an adapter RPC reply: restore it to queued (and its mail ledger back to
+        // "queued") immediately so nothing stalls.
+        self.restore_inflight_steers(session.0.as_ref());
     }
 
     /// A chat's agent connection ended: if it is the one the chat holds, the chat is no longer running
@@ -2901,15 +2976,162 @@ impl HostState {
     /// `config_options`, without mutating `self.sessions` so `settings_record_for` still treats
     /// untouched imported sessions as unrecorded.
     fn project_for_page(&self, list: &[SessionEntry]) -> Vec<SessionEntry> {
+        let postures_on = self.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW);
+        let (perms_snap, projects_snap, live_snap) = if postures_on {
+            (
+                Some(self.perms.lock().unwrap().state().clone()),
+                Some(self.workspace.lock().unwrap().store.projects.clone()),
+                Some(self.live_postures.lock().unwrap().clone()),
+            )
+        } else {
+            (None, None, None)
+        };
         list.iter()
             .map(|e| {
                 let mut out = e.clone();
                 if out.state == SessionState::Closed && out.config_options.is_none() {
                     out.config_options = self.seeded_config_options_for(&out.agent, list);
                 }
+                if let (Some(perms), Some(projects), Some(live)) = (&perms_snap, &projects_snap, &live_snap) {
+                    let fp = std::path::Path::new(&out.folder.path);
+                    let is_private = crate::perms::folder_is_private(fp, projects);
+                    let configured = crate::perms::effective_posture_for(
+                        perms,
+                        Some(out.session_id.0.as_ref()),
+                        fp,
+                        is_private,
+                        true,
+                    );
+                    let (sandbox_active, effective) = live
+                        .get(&out.session_id)
+                        .copied()
+                        .unwrap_or((false, configured));
+                    out.runtime_posture = Some(wire::perms::RuntimePosture {
+                        sandbox_active,
+                        effective,
+                        configured,
+                    });
+                } else {
+                    out.runtime_posture = None;
+                }
                 out
             })
             .collect()
+    }
+
+    pub(crate) fn record_live_posture(
+        &self,
+        session: &SessionId,
+        sandbox_active: bool,
+        effective: wire::perms::SandboxPosture,
+    ) {
+        self.live_postures
+            .lock()
+            .unwrap()
+            .insert(session.clone(), (sandbox_active, effective));
+    }
+
+    pub(crate) fn clear_live_posture(&self, session: &SessionId) {
+        self.live_postures.lock().unwrap().remove(session);
+    }
+
+    /// True if `folder` equals, sits inside, or contains (is a parent directory of) any folder
+    /// belonging to a `private: true` project.
+    pub fn folder_is_private(&self, folder: &std::path::Path) -> bool {
+        let w = self.workspace.lock().unwrap();
+        crate::perms::folder_is_private(folder, &w.store.projects)
+    }
+
+    /// True if `folder` is a linked secondary git worktree AND no other live unarchived chat uses
+    /// a folder equal to, inside (`other.starts_with(wt)`), or above (`wt.starts_with(other)`) it.
+    pub fn is_exclusive_secondary_worktree(
+        &self,
+        chat_id: &str,
+        folder: &std::path::Path,
+        home: &std::path::Path,
+    ) -> bool {
+        if !crate::sandbox::is_secondary_git_worktree(folder, home) {
+            return false;
+        }
+        let Ok(list) = self.sessions.try_read() else {
+            return false;
+        };
+        let target_r = crate::sandbox::resolve_path_strict(folder);
+        !list.iter().any(|s| {
+            if s.session_id.0.as_ref() == chat_id
+                || s.archived_at.is_some()
+                || s.state == SessionState::Closed
+                || s.folder.path.is_empty()
+            {
+                return false;
+            }
+            let other_r = crate::sandbox::resolve_path_strict(std::path::Path::new(&s.folder.path));
+            other_r == target_r || other_r.starts_with(&target_r) || target_r.starts_with(&other_r)
+        })
+    }
+
+    /// Restart all live idle sessions whose running runtime posture differs from their configured
+    /// posture (optionally filtered to one canonical folder), without interrupting streaming turns.
+    pub async fn apply_posture_to_idle(
+        self: &Arc<Self>,
+        folder_filter: Option<String>,
+    ) -> usize {
+        if !self.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW) {
+            return 0;
+        }
+        let norm_filter = folder_filter
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| crate::sandbox::resolve_path_strict(std::path::Path::new(f)));
+        let perms = self.perms.lock().unwrap().state().clone();
+        let projects = self.workspace.lock().unwrap().store.projects.clone();
+        let live_postures = self.live_postures.lock().unwrap().clone();
+        let running = self.running.lock().unwrap().clone();
+        let connected_ids: std::collections::HashSet<SessionId> =
+            self.connections.read().await.keys().cloned().collect();
+        let to_restart: Vec<SessionId> = self
+            .sessions
+            .read()
+            .await
+            .iter()
+            .filter(|e| {
+                connected_ids.contains(&e.session_id)
+                    && e.state == SessionState::Idle
+                    && e.archived_at.is_none()
+                    && !running.contains(e.session_id.0.as_ref())
+            })
+            .filter(|e| {
+                if let Some(ref nf) = norm_filter {
+                    crate::sandbox::resolve_path_strict(std::path::Path::new(&e.folder.path)) == *nf
+                } else {
+                    true
+                }
+            })
+            .filter(|e| {
+                let fp = std::path::Path::new(&e.folder.path);
+                let is_private = crate::perms::folder_is_private(fp, &projects);
+                let configured = crate::perms::effective_posture_for(
+                    &perms,
+                    Some(e.session_id.0.as_ref()),
+                    fp,
+                    is_private,
+                    true,
+                );
+                let desired_sb = perms.sandbox_effective_for(&e.agent)
+                    && configured == wire::perms::SandboxPosture::OsSandboxed
+                    && self.sandbox.info.kind != wire::perms::SandboxKind::None;
+                match live_postures.get(&e.session_id) {
+                    Some(&(sb_active, eff)) => eff != configured || sb_active != desired_sb,
+                    None => false,
+                }
+            })
+            .map(|e| e.session_id.clone())
+            .collect();
+        let count = to_restart.len();
+        for sid in to_restart {
+            tokio::spawn(self.restart_session(sid));
+        }
+        count
     }
 
     /// Apply a `SetConfigOption` choice while a chat's agent is shut down: validates the option &
@@ -3171,6 +3393,16 @@ impl HostState {
         sp.project_ranges = project_ranges;
         sp.project_service_ports = project_service_ports;
         sp.custom_protected = custom_protected;
+        for &port in &self.protected_boundary.protected_ports {
+            if port > 0 && !sp.is_dev_unprotected(port) {
+                if !sp.infra_protected.contains(&port) {
+                    sp.infra_protected.push(port);
+                }
+                if !sp.strict_infra_ports.contains(&port) {
+                    sp.strict_infra_ports.push(port);
+                }
+            }
+        }
         sp
     }
 
@@ -3981,6 +4213,30 @@ impl HostState {
                 return Err(format!("{folder} is not a folder (give its full path)"));
             }
         }
+        if let wire::perms::PermissionsOp::SetFolderPosture { folder, posture } = &op {
+            if posture.is_unsandboxed() && self.folder_is_private(std::path::Path::new(folder)) {
+                return Err("Harness Native cannot be enabled on a private project folder".into());
+            }
+        }
+        if let wire::perms::PermissionsOp::SetChatPosture { session_id, posture } = &op {
+            if posture.is_some_and(wire::perms::SandboxPosture::is_unsandboxed) {
+                match self.sessions.try_read() {
+                    Ok(list) => {
+                        if let Some(sess) = list.iter().find(|s| s.session_id.0.as_ref() == session_id) {
+                            if self.folder_is_private(std::path::Path::new(&sess.folder.path)) {
+                                return Err("Harness Native cannot be enabled on a private project chat".into());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        return Err(
+                            "cannot verify private-folder status while sessions are busy; please retry"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         // A change applied at once is the newest intent: any pending widening of the same thing goes.
         let target = crate::confirm::Held::Permissions { op: op.clone() }.target();
         if self.confirms.lock().unwrap().drop_target(&target) {
@@ -3990,6 +4246,47 @@ impl HostState {
         let done = self.perms.lock().unwrap().apply(&op);
         self.permissions_changed();
         done.map(|_| serde_json::json!({}))
+    }
+
+    /// Async wrapper for `host/permissions_op` supporting `ApplyPostureToIdle`, authoritative
+    /// private-folder checks on `SetChatPosture`, and live `runtime_posture` session broadcasts.
+    pub async fn permissions_op_async(
+        self: &Arc<Self>,
+        op: wire::perms::PermissionsOp,
+        rendered: bool,
+        page: Option<u64>,
+    ) -> Result<serde_json::Value, String> {
+        if !rendered {
+            eprintln!("permissions: a change from a connection the Editor did not render, refused: {op:?}");
+            return Err("not changed: only a click in the Editor's page changes permissions".into());
+        }
+        if let wire::perms::PermissionsOp::ApplyPostureToIdle { folder } = op {
+            let restarted = self.apply_posture_to_idle(folder).await;
+            return Ok(serde_json::json!({ "restarted": restarted }));
+        }
+        if let wire::perms::PermissionsOp::SetChatPosture { ref session_id, posture } = op {
+            if posture.is_some_and(wire::perms::SandboxPosture::is_unsandboxed) {
+                let list = self.sessions.read().await;
+                if let Some(sess) = list.iter().find(|s| s.session_id.0.as_ref() == session_id) {
+                    if self.folder_is_private(std::path::Path::new(&sess.folder.path)) {
+                        return Err("Harness Native cannot be enabled on a private project chat".into());
+                    }
+                }
+            }
+        }
+        let affects_posture = matches!(
+            op,
+            wire::perms::PermissionsOp::SetFolderPosture { .. }
+                | wire::perms::PermissionsOp::SetChatPosture { .. }
+                | wire::perms::PermissionsOp::SetSandboxEnabled { .. }
+                | wire::perms::PermissionsOp::SetAgentSandbox { .. }
+        );
+        let res = self.permissions_op(op, rendered, page)?;
+        if affects_posture && self.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW) {
+            let list = self.sessions.read().await;
+            self.publish_sessions(&list);
+        }
+        Ok(res)
     }
 
     /// Re-read the folder state and tell the pages.
@@ -4260,6 +4557,25 @@ impl HostState {
         }
         if pfw_changed && self.flag_on(wire::devflags::PROJECT_FIRST_WORKSPACES) {
             self.seed_default_project_async().await;
+        }
+        let postures_flag_key = format!("prototype.{}", wire::devflags::SECURITY_POSTURES_PREVIEW);
+        if keys.iter().any(|k| k == &postures_flag_key) {
+            let postures_on = self.flag_on(wire::devflags::SECURITY_POSTURES_PREVIEW);
+            let sessions_snap = self.sessions.read().await.clone();
+            let projects_snap = self.workspace.lock().unwrap().store.projects.clone();
+            let sb_avail = self.sandbox.info.kind != wire::perms::SandboxKind::None;
+            if postures_on {
+                self.perms.lock().unwrap().restore_sticky_accept_all(
+                    &sessions_snap,
+                    &projects_snap,
+                    true,
+                    sb_avail,
+                );
+            } else {
+                self.perms.lock().unwrap().clear_sticky_in_memory();
+            }
+            self.permissions_changed();
+            self.publish_sessions(&sessions_snap);
         }
         let gov_flag_key = format!("prototype.{}", wire::devflags::AGENT_BUILD_GOVERNANCE);
         let gov_changed = keys.iter().any(|k| k.starts_with("governance.") || k == &gov_flag_key);
@@ -4623,6 +4939,11 @@ impl HostState {
         if archived && self.connections.read().await.contains_key(session) {
             self.shutdown(session).await;
         }
+        if archived {
+            self.restore_inflight_steers(session.0.as_ref());
+            self.turn_epochs.lock().unwrap().remove(session.0.as_ref());
+            self.send_now_promote.lock().unwrap().remove(session.0.as_ref());
+        }
         let at = archived.then(crate::now_rfc3339);
         self.update_entry(session, |e| e.archived_at = at).await;
     }
@@ -4747,6 +5068,7 @@ impl HostState {
                 // Its own session, in the folder its agent runs on now (`None` with the flag off, as before).
                 ran_in: fork_in,
                 held: None,
+                runtime_posture: None,
                 ..entry.clone()
             };
             // Its icon is a copy of its original's: a picture copied into the fork's own place.
@@ -4759,6 +5081,7 @@ impl HostState {
             crate::fork::place(&mut list);
             fork
         };
+        self.record_live_posture(&fork.session_id, conn.sandbox_active, conn.effective_posture);
         self.connections.write().await.insert(fork.session_id.clone(), conn);
         self.idle_touch(fork.session_id.0.as_ref());
         self.mark_dirty();
@@ -4823,6 +5146,7 @@ impl HostState {
         if let Some(c) = self.connections.write().await.remove(chat) {
             drop(c);
             self.mirror_running_here(chat, false);
+            self.restore_inflight_steers(chat.0.as_ref());
         }
         self.update_entry(chat, |e| e.state = SessionState::Starting).await;
         let open = match at.clone() {
@@ -5446,6 +5770,7 @@ impl HostState {
 
     pub(crate) async fn add_session(&self, entry: SessionEntry, conn: AgentConnection) {
         self.mark_dirty();
+        self.record_live_posture(&entry.session_id, conn.sandbox_active, conn.effective_posture);
         self.connections.write().await.insert(entry.session_id.clone(), conn);
         self.idle_touch(entry.session_id.0.as_ref());
         let mut list = self.sessions.write().await;
@@ -7341,16 +7666,29 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
         w.save();
         ws
     };
-    let queues: Vec<HostToPage> = state
-        .queues
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|(s, q)| {
-            let items = HostState::visible_queue_items(q);
-            (!items.is_empty()).then(|| HostToPage::Queue(wire::QueueState { session_id: s.clone(), items, note: None }))
-        })
-        .collect();
+    let queues: Vec<HostToPage> = {
+        let q_guard = state.queues.lock().unwrap();
+        let inf_guard = state.inflight_steers.lock().unwrap();
+        let mut sids: std::collections::BTreeSet<String> = q_guard.keys().cloned().collect();
+        sids.extend(inf_guard.keys().cloned());
+        sids.into_iter()
+            .filter_map(|s| {
+                let items = q_guard.get(&s).map(|v| HostState::visible_queue_items(v)).unwrap_or_default();
+                let inflight_steers: Vec<wire::InflightSteer> = inf_guard
+                    .get(&s)
+                    .map(|v| v.iter().map(InflightSteerRecord::to_wire).collect())
+                    .unwrap_or_default();
+                (!items.is_empty() || !inflight_steers.is_empty()).then(|| {
+                    HostToPage::Queue(wire::QueueState {
+                        session_id: s,
+                        items,
+                        inflight_steers,
+                        note: None,
+                    })
+                })
+            })
+            .collect()
+    };
     let running: Vec<String> = state.running.lock().unwrap().iter().cloned().collect();
     let running: Vec<HostToPage> = running
         .into_iter()
@@ -7407,7 +7745,7 @@ async fn page_socket(socket: WebSocket, state: Arc<HostState>, window: String, r
                     Ok(PageToHost::ShowingChats { sessions }) => state.set_showing(page_id, sessions).await,
                     // Pioneer's permission overrides: from a rendered page only.
                     Ok(PageToHost::Permissions { id, op }) => {
-                        let outcome = state.permissions_op(op, rendered, Some(page_id));
+                        let outcome = state.permissions_op_async(op, rendered, Some(page_id)).await;
                         let _ = reply_tx.send(match outcome {
                             Ok(v) => HostToPage::Response { id, outcome: Ok(v) },
                             Err(e) => error_reply(id, e),
@@ -8641,15 +8979,83 @@ impl HostState {
         for items in map.values_mut() {
             for item in items.iter_mut() {
                 item.mid_turn = false;
+                item.steer_id = None;
             }
         }
         map
     }
 
+    fn current_turn_epoch(&self, session: &str) -> u64 {
+        self.turn_epochs.lock().unwrap().get(session).copied().unwrap_or(0)
+    }
+
+    fn bump_turn_epoch(&self, session: &str) -> u64 {
+        let mut epochs = self.turn_epochs.lock().unwrap();
+        let e = epochs.entry(session.to_owned()).or_insert(0);
+        *e += 1;
+        *e
+    }
+
+    fn visible_inflight_steers(&self, session: &str) -> Vec<wire::InflightSteer> {
+        self.inflight_steers
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|v| v.iter().map(InflightSteerRecord::to_wire).collect())
+            .unwrap_or_default()
+    }
+
+    /// Clear any in-flight mid-turn steers for `session`, unmark their `queues` entries back to
+    /// ordinary untold items, mark their mail back to `"queued"`, and broadcast the updated queue.
+    /// Returns `true` if any in-flight steer or `mid_turn` queue item was restored.
+    fn restore_inflight_steers(&self, session: &str) -> bool {
+        let cleared_inflight = self
+            .inflight_steers
+            .lock()
+            .unwrap()
+            .remove(session)
+            .is_some_and(|v| !v.is_empty());
+        self.steer_again.lock().unwrap().remove(session);
+        self.steer_mail.lock().unwrap().remove(session);
+        let (restored_items, restored_mails) = {
+            let mut q = self.queues.lock().unwrap();
+            let mut restored = false;
+            let mut mails = Vec::new();
+            if let Some(v) = q.get_mut(session) {
+                for m in v.iter_mut() {
+                    if m.mid_turn {
+                        m.mid_turn = false;
+                        m.steer_id = None;
+                        restored = true;
+                        if let Some(mm) = &m.mail {
+                            mails.push(mm.clone());
+                        }
+                    }
+                }
+            }
+            (restored, mails)
+        };
+        if !restored_mails.is_empty() {
+            for mm in &restored_mails {
+                self.mail_mark(mm, session, "queued");
+            }
+            self.mail_changed();
+        }
+        if cleared_inflight || restored_items {
+            self.bump_turn_epoch(session);
+            self.queue_changed(session);
+            true
+        } else {
+            false
+        }
+    }
+
     /// A chat's turn started: every page shows it running.
     pub fn turn_started(&self, session: &SessionId) {
+        self.bump_turn_epoch(session.0.as_ref());
         self.cancel_requested.lock().unwrap().remove(session.0.as_ref());
         self.send_now_pending.lock().unwrap().remove(session.0.as_ref());
+        self.send_now_promote.lock().unwrap().remove(session.0.as_ref());
         self.begin_sandbox_autodeny_turn(session.0.as_ref());
         self.running.lock().unwrap().insert(session.0.to_string());
         self.flush_restart_recovery_sync();
@@ -8684,6 +9090,7 @@ impl HostState {
     /// A chat's turn ended: every page is told (once, from here), then the next queued message goes.
     pub async fn turn_finished(self: &Arc<Self>, session: &SessionId, outcome: Result<agent_client_protocol_schema::v1::StopReason, String>) {
         self.running.lock().unwrap().remove(session.0.as_ref());
+        self.bump_turn_epoch(session.0.as_ref());
         self.cancel_host_exec_gates(session);
         self.clear_open_gates_for_session(session);
         self.flush_restart_recovery_async().await;
@@ -8693,6 +9100,8 @@ impl HostState {
         }
         let user_cancelled = self.cancel_requested.lock().unwrap().remove(session.0.as_ref());
         let drain_after_cancel = self.send_now_pending.lock().unwrap().remove(session.0.as_ref());
+        let promote_id = self.send_now_promote.lock().unwrap().remove(session.0.as_ref());
+        let is_err = outcome.is_err();
         let (stop_reason, error) = match outcome {
             Ok(r) => (Some(r), None),
             Err(e) if user_cancelled && Self::is_cancel_error_message(&e) => {
@@ -8701,20 +9110,49 @@ impl HostState {
             Err(e) => (None, Some(e)),
         };
         let _ = self.to_page.send(HostToPage::Turn(wire::TurnNote { session_id: session.0.to_string(), running: false, stop_reason, error, held: false }));
-        let should_drain = !user_cancelled || drain_after_cancel;
+        // On user cancel or error, any pending in-flight steers will never run autonomously in the
+        // adapter, so clear them immediately (late `-32800` callbacks will be ignored by epoch).
+        // On normal `EndTurn`, if an in-flight steer RPC is still pending inside a v2 adapter
+        // (autonomous follow-up turn), let that RPC settle instead of double-sending it here.
+        let (cleared_inflight, pending_auto_followup) = if user_cancelled || is_err {
+            let cleared = self
+                .inflight_steers
+                .lock()
+                .unwrap()
+                .remove(session.0.as_ref())
+                .is_some_and(|v| !v.is_empty());
+            (cleared, false)
+        } else {
+            let has_inflight = self
+                .inflight_steers
+                .lock()
+                .unwrap()
+                .get(session.0.as_ref())
+                .is_some_and(|v| !v.is_empty());
+            (false, has_inflight)
+        };
+        let should_drain = (!user_cancelled || drain_after_cancel) && !pending_auto_followup;
         let (next, restored_mid_turn) = {
             let mut q = self.queues.lock().unwrap();
-            // Accepted steers are already removed in `steered()`. Any entry still marked
-            // `mid_turn` when the turn finishes was never confirmed by the adapter, so restore it
-            // back to ordinary queued state (and mark its mail "queued") instead of deleting it.
             let mut restored = false;
-            if let Some(v) = q.get_mut(session.0.as_ref()) {
-                for m in v.iter_mut() {
-                    if m.mid_turn {
-                        m.mid_turn = false;
-                        restored = true;
-                        if let Some(mm) = &m.mail {
-                            self.mail_mark(mm, session.0.as_ref(), "queued");
+            if !pending_auto_followup {
+                if let Some(v) = q.get_mut(session.0.as_ref()) {
+                    for m in v.iter_mut() {
+                        if m.mid_turn {
+                            m.mid_turn = false;
+                            m.steer_id = None;
+                            restored = true;
+                            if let Some(mm) = &m.mail {
+                                self.mail_mark(mm, session.0.as_ref(), "queued");
+                            }
+                        }
+                    }
+                    if should_drain {
+                        if let Some(pid) = promote_id.as_deref() {
+                            if let Some(pos) = v.iter().position(|m| m.id == pid) {
+                                let item = v.remove(pos);
+                                v.insert(0, item);
+                            }
                         }
                     }
                 }
@@ -8726,8 +9164,27 @@ impl HostState {
             };
             (next, restored)
         };
-        if restored_mid_turn && next.is_none() {
+        if (restored_mid_turn || cleared_inflight) && next.is_none() {
             self.queue_changed(session.0.as_ref());
+        }
+        // Bounded fallback for `pending_auto_followup`: if a normal turn ended with an in-flight
+        // steer still awaiting an autonomous follow-up turn, recover it back to queued + drain
+        // after 12 seconds if no new turn started and the adapter never answered.
+        if pending_auto_followup {
+            let epoch_at_end = self.current_turn_epoch(session.0.as_ref());
+            let host_fb = Arc::clone(self);
+            let sid_fb = session.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                if host_fb.current_turn_epoch(sid_fb.0.as_ref()) != epoch_at_end
+                    || !host_fb.takes_a_prompt(sid_fb.0.as_ref())
+                {
+                    return;
+                }
+                if host_fb.restore_inflight_steers(sid_fb.0.as_ref()) {
+                    let _ = host_fb.drain.send(sid_fb);
+                }
+            });
         }
         // The mail this turn had is filed.
         self.mail_turn_ended(session.0.as_ref());
@@ -8813,11 +9270,17 @@ impl HostState {
                 .collect();
             (visible, serde_json::to_string_pretty(&persist).unwrap_or_default())
         };
+        let inflight_steers = self.visible_inflight_steers(session);
         let tmp = self.state_dir.join("queues.json.tmp");
         if std::fs::write(&tmp, all).is_ok() {
             let _ = std::fs::rename(&tmp, self.state_dir.join("queues.json"));
         }
-        let _ = self.to_page.send(HostToPage::Queue(wire::QueueState { session_id: session.to_owned(), items, note }));
+        let _ = self.to_page.send(HostToPage::Queue(wire::QueueState {
+            session_id: session.to_owned(),
+            items,
+            inflight_steers,
+            note,
+        }));
     }
 
     /// Tell the running turn now: what is queued and not yet told goes to the supervisor as new
@@ -8838,47 +9301,42 @@ impl HostState {
                 // An agent that takes nothing mid-turn: its mail waits for the turn's end, as before.
                 return;
             }
-            self.queue_changed_note(session, Some(format!("{label} can't take new information during a turn: Stop and send stops it, then sends.")));
+            self.queue_changed_note(session, Some(format!("{label} can't take new information during a turn: Stop & send now stops it, then sends.")));
             return;
         }
         // Claude's and Codex's adapters take a message's images and files mid-turn with its
         // words; for any other agent a message with attachments waits for the turn's
         // end and only words are told.
         let with_atts = !running || entry.as_ref().is_some_and(|e| steer_takes_attachments(e.kind));
-        let (told, held, told_mail) = {
+        let steer_id = format!("st-{}", self.steer_ids.fetch_add(1, Ordering::Relaxed));
+        let turn_epoch = self.current_turn_epoch(session);
+        let (told, queue_ids, held, told_mail) = {
             let mut q = self.queues.lock().unwrap();
             let v = q.entry(session.to_owned()).or_default();
-            if running && v.iter().any(|m| m.mid_turn) {
-                // One steer in flight per chat: this goes as the next steer, sent from
-                // `steered` once the one on its way has landed. An owner's press outranks mail's.
-                let has_untold = v.iter().any(|m| !m.mid_turn);
+            if running && only_mail && v.iter().any(|m| m.mid_turn) {
+                // Automatic background mail coalesces behind an active steer so bursts arrive as
+                // one follow-up steer once the in-flight steer lands; explicit owner TellNow
+                // (`only_mail == false`) always dispatches immediately without blocking.
                 drop(q);
-                let mut again = self.steer_again.lock().unwrap();
-                let e = again.entry(session.to_owned()).or_insert(only_mail);
-                *e = *e && only_mail;
-                drop(again);
-                if !only_mail && has_untold {
-                    self.queue_changed_note(
-                        session,
-                        Some("An earlier mid-turn message is still waiting on the current step; queued items will follow right after (Stop and send interrupts now).".into()),
-                    );
-                }
+                self.steer_again.lock().unwrap().entry(session.to_owned()).or_insert(true);
                 return;
             }
             let goes = |m: &wire::Queued| !m.mid_turn && (with_atts || m.blocks.is_empty()) && (!only_mail || m.mail.is_some());
             let told: Vec<(String, Vec<agent_client_protocol_schema::v1::ContentBlock>)> = v.iter().filter(|m| goes(m)).map(|m| (m.text.clone(), m.blocks.clone())).collect();
+            let queue_ids: Vec<String> = v.iter().filter(|m| goes(m)).map(|m| m.id.clone()).collect();
             let told_mail: Vec<(String, wire::mail::MailMeta)> = v.iter().filter(|m| goes(m)).filter_map(|m| m.mail.clone().map(|x| (m.text.clone(), x))).collect();
             let held = v.iter().any(|m| !m.mid_turn && (!only_mail || m.mail.is_some()) && !goes(m));
             if running {
                 for m in v.iter_mut().filter(|m| goes(m)) {
                     m.mid_turn = true;
+                    m.steer_id = Some(steer_id.clone());
                 }
             }
-            (told, held, told_mail)
+            (told, queue_ids, held, told_mail)
         };
         if told.is_empty() {
             if held && running {
-                self.queue_changed_note(session, Some("A message with attachments goes when the turn ends (Stop and send sends it now).".into()));
+                self.queue_changed_note(session, Some("A message with attachments goes when the turn ends (Stop & send now sends it immediately).".into()));
             }
             return;
         }
@@ -8908,13 +9366,29 @@ impl HostState {
             return;
         }
         // Mail told mid-turn: its card goes with its words into the record.
+        let mail_from = told_mail.first().map(|(_, m)| m.header.from.clone());
         if !told_mail.is_empty() {
             for (_, m) in &told_mail {
                 self.mail_mark(m, session, "sent");
             }
-            self.steer_mail.lock().unwrap().insert(session.to_owned(), told_mail);
             self.mail_changed();
         }
+        let raw_blocks: Vec<agent_client_protocol_schema::v1::ContentBlock> =
+            told.iter().flat_map(|(_, b)| b.clone()).collect();
+        // Record the in-flight steer BEFORE dispatching so the page shows it immediately (0ms gap).
+        self.inflight_steers
+            .lock()
+            .unwrap()
+            .entry(session.to_owned())
+            .or_default()
+            .push(InflightSteerRecord {
+                steer_id: steer_id.clone(),
+                queue_ids,
+                text: text.clone(),
+                blocks: raw_blocks,
+                mail: told_mail,
+                mail_from,
+            });
         // Each message's words, then what it carries, as a prompt's blocks are; kept images
         // go with their bytes, or the message is not told.
         let blocks: Vec<agent_client_protocol_schema::v1::ContentBlock> =
@@ -8922,39 +9396,45 @@ impl HostState {
         let prompt = match crate::attach::fill_images(&self.state_dir.join("images"), &blocks) {
             Ok(p) => p,
             Err(e) => {
-                self.steered(&sid, vec![], Err(format!("not told: {e}"))).await;
+                self.steered(&sid, &steer_id, turn_epoch, vec![], Err(format!("not told: {e}"))).await;
                 return;
             }
         };
         self.queue_changed(session);
         match self.connections.read().await.get(&sid) {
             Some(c) => {
-                c.send(PageToHost::Steer { session_id: session.to_owned(), text, prompt });
+                c.send(PageToHost::Steer {
+                    session_id: session.to_owned(),
+                    steer_id: steer_id.clone(),
+                    turn_epoch,
+                    text,
+                    prompt,
+                });
                 let host_wait = Arc::clone(self);
                 let session_wait = session.to_owned();
+                let steer_id_wait = steer_id;
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    if host_wait.takes_a_prompt(&session_wait) {
+                    if host_wait.takes_a_prompt(&session_wait)
+                        || host_wait.current_turn_epoch(&session_wait) != turn_epoch
+                    {
                         return;
                     }
-                    let (still_inflight, has_untold) = host_wait
-                        .queues
+                    let still_inflight = host_wait
+                        .inflight_steers
                         .lock()
                         .unwrap()
                         .get(&session_wait)
-                        .map(|v| (v.iter().any(|m| m.mid_turn), v.iter().any(|m| !m.mid_turn)))
-                        .unwrap_or((false, false));
+                        .is_some_and(|v| v.iter().any(|r| r.steer_id == steer_id_wait));
                     if still_inflight {
-                        let msg = if has_untold {
-                            "An earlier mid-turn message is still waiting on the current step; queued items will follow right after (Stop and send interrupts now)."
-                        } else {
-                            "Waiting for the current step to finish before delivering your mid-turn message."
-                        };
-                        host_wait.queue_changed_note(&session_wait, Some(msg.into()));
+                        host_wait.queue_changed_note(
+                            &session_wait,
+                            Some("Waiting for the current step to finish. Click Stop & send now to interrupt immediately.".into()),
+                        );
                     }
                 });
             }
-            None => self.steered(&sid, prompt, Err("its agent is not running".into())).await,
+            None => self.steered(&sid, &steer_id, turn_epoch, prompt, Err("its agent is not running".into())).await,
         }
     }
 
@@ -8971,7 +9451,14 @@ impl HostState {
                 self.bump_restart_epoch(session);
                 let n = self.queue_ids.fetch_add(1, Ordering::Relaxed);
                 let id = format!("q{}-{n}", crate::workspace::now_ms());
-                self.queues.lock().unwrap().entry(session.to_owned()).or_default().push(wire::Queued { id, text, blocks, mid_turn: false, mail: None });
+                self.queues.lock().unwrap().entry(session.to_owned()).or_default().push(wire::Queued {
+                    id,
+                    text,
+                    blocks,
+                    mid_turn: false,
+                    steer_id: None,
+                    mail: None,
+                });
                 self.queue_changed(session);
             }
             wire::QueueOp::Drop { id } => {
@@ -8991,6 +9478,62 @@ impl HostState {
             // Tell the running turn now: what is queued and not yet told goes to the
             // supervisor as new information; running sub-agents go on.
             wire::QueueOp::TellNow => self.tell_now(session, false).await,
+            wire::QueueOp::InterruptAndSend => {
+                let target_id = {
+                    let from_inflight = self
+                        .inflight_steers
+                        .lock()
+                        .unwrap()
+                        .get(session)
+                        .and_then(|v| v.first())
+                        .and_then(|r| r.queue_ids.first())
+                        .cloned();
+                    from_inflight.or_else(|| {
+                        let q = self.queues.lock().unwrap();
+                        q.get(session)
+                            .and_then(|v| v.iter().find(|m| !m.mid_turn).or_else(|| v.first()))
+                            .map(|m| m.id.clone())
+                    })
+                };
+                if running {
+                    self.send_now_pending.lock().unwrap().insert(session.to_owned());
+                    if let Some(pid) = target_id {
+                        self.send_now_promote.lock().unwrap().insert(session.to_owned(), pid);
+                    }
+                    self.note_user_cancel(session);
+                    if let Some(c) = self.connections.read().await.get(&sid) {
+                        c.send(PageToHost::Cancel(agent_client_protocol_schema::v1::CancelNotification::new(sid.clone())));
+                    }
+                } else {
+                    self.inflight_steers.lock().unwrap().remove(session);
+                    let next = {
+                        let mut q = self.queues.lock().unwrap();
+                        if let Some(v) = q.get_mut(session) {
+                            for m in v.iter_mut() {
+                                m.mid_turn = false;
+                                m.steer_id = None;
+                            }
+                            if let Some(pid) = target_id.as_deref() {
+                                if let Some(i) = v.iter().position(|m| m.id == pid) {
+                                    let m = v.remove(i);
+                                    v.insert(0, m);
+                                }
+                            }
+                            (!v.is_empty()).then(|| v.remove(0))
+                        } else {
+                            None
+                        }
+                    };
+                    self.queue_changed(session);
+                    if let Some(m) = next {
+                        if let Some(mm) = &m.mail {
+                            self.mail_mark(mm, session, "sent");
+                            self.mail_changed();
+                        }
+                        self.send_queued(&sid, m.text, m.blocks, m.mail).await;
+                    }
+                }
+            }
             wire::QueueOp::SendNow { id } => {
                 {
                     let mut q = self.queues.lock().unwrap();
@@ -9002,8 +9545,9 @@ impl HostState {
                 }
                 self.queue_changed(session);
                 if running {
-                    // It goes when the stopped turn has ended (a steer never lands inside a turn).
+                    // It goes when the stopped turn has ended.
                     self.send_now_pending.lock().unwrap().insert(session.to_owned());
+                    self.send_now_promote.lock().unwrap().insert(session.to_owned(), id);
                     self.note_user_cancel(session);
                     if let Some(c) = self.connections.read().await.get(&sid) {
                         c.send(PageToHost::Cancel(agent_client_protocol_schema::v1::CancelNotification::new(sid.clone())));
@@ -9029,13 +9573,58 @@ impl HostState {
     /// The agent's answer to a mid-turn message. Injected: it is recorded in the
     /// transcript where it landed, marked `midTurn`, and every page draws it. No turn running any
     /// more: it goes as the next message. Refused: the chips are untold again, with why.
-    pub async fn steered(self: &Arc<Self>, sid: &SessionId, prompt: Vec<agent_client_protocol_schema::v1::ContentBlock>, outcome: Result<String, String>) {
+    pub async fn steered(
+        self: &Arc<Self>,
+        sid: &SessionId,
+        steer_id: &str,
+        turn_epoch: u64,
+        prompt: Vec<agent_client_protocol_schema::v1::ContentBlock>,
+        outcome: Result<String, String>,
+    ) {
+        let record = if !steer_id.is_empty() {
+            let mut inf = self.inflight_steers.lock().unwrap();
+            let popped = inf.get_mut(sid.0.as_ref()).and_then(|v| {
+                v.iter().position(|r| r.steer_id == steer_id).map(|i| v.remove(i))
+            });
+            if inf.get(sid.0.as_ref()).is_some_and(Vec::is_empty) {
+                inf.remove(sid.0.as_ref());
+            }
+            popped
+        } else {
+            None
+        };
+
+        // Epoch & cancel-race guard: if this steer was already cleared (e.g., `turn_finished`
+        // already handled the cancel and moved on to a new turn), ignore late error/non-injected
+        // callbacks silently so they never flash a bogus error or corrupt the next turn.
+        if !steer_id.is_empty() && record.is_none() {
+            let stale_epoch = turn_epoch != self.current_turn_epoch(sid.0.as_ref());
+            if outcome.is_err() || stale_epoch {
+                return;
+            }
+        }
+
+        let matches_steer = |m: &wire::Queued| -> bool {
+            if !steer_id.is_empty() {
+                m.steer_id.as_deref() == Some(steer_id)
+            } else {
+                m.mid_turn
+            }
+        };
+
         match outcome.as_deref() {
             Ok("injected") | Ok("startedNewTurn") => {
-                let mail = self.steer_mail.lock().unwrap().remove(sid.0.as_ref()).unwrap_or_default();
+                let mail = record
+                    .as_ref()
+                    .map(|r| r.mail.clone())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| self.steer_mail.lock().unwrap().remove(sid.0.as_ref()).unwrap_or_default());
                 // Its words and what they carry, as a prompt is recorded (images as kept files).
                 for b in crate::attach::record_blocks(&self.state_dir.join("images"), &sid.0, &prompt) {
                     let mut chunk = agent_client_protocol_schema::v1::ContentChunk::new(b.clone());
+                    if !steer_id.is_empty() {
+                        chunk.message_id = Some(agent_client_protocol_schema::v1::MessageId::new(steer_id.to_owned()));
+                    }
                     if let agent_client_protocol_schema::v1::ContentBlock::Text(t) = &b {
                         if let Some((_, m)) = mail.iter().find(|(w, _)| *w == t.text) {
                             chunk.meta = Some(mail_chunk_meta(m));
@@ -9056,25 +9645,22 @@ impl HostState {
                     }
                     let _ = self.to_page.send(HostToPage::SessionUpdate(n));
                 }
-                // Delivered: its "sent mid-turn" chips go now; the thread shows it.
-                let told = self.queues.lock().unwrap().get_mut(sid.0.as_ref()).is_some_and(|v| {
+                // Delivered: remove its persisted queue items and broadcast the updated queue/inflight list.
+                let removed = self.queues.lock().unwrap().get_mut(sid.0.as_ref()).is_some_and(|v| {
                     let n = v.len();
-                    v.retain(|m| !m.mid_turn);
+                    v.retain(|m| !matches_steer(m));
                     n != v.len()
                 });
-                if told {
+                if removed || record.is_some() {
                     self.queue_changed(sid.0.as_ref());
                 }
-                // What waited behind this steer goes now as the next one.
                 if let Some(only_mail) = self.steer_again.lock().unwrap().remove(sid.0.as_ref()) {
                     let _ = self.steer_next.send((sid.0.to_string(), only_mail));
                 }
             }
             Ok(_) => {
-                // The turn ended before it arrived: restore every in-flight entry (both mail and
-                // user text) to ordinary queued state so nothing is ever lost. If the owner
-                // explicitly cancelled via Escape, leave it queued silently without starting a new
-                // turn; otherwise drain it as the next message.
+                // The turn ended before it arrived: restore this steer's entries (both mail and
+                // user text) to ordinary queued state so nothing is ever lost.
                 let _ = prompt;
                 self.steer_again.lock().unwrap().remove(sid.0.as_ref());
                 self.steer_mail.lock().unwrap().remove(sid.0.as_ref());
@@ -9082,8 +9668,9 @@ impl HostState {
                     let mut q = self.queues.lock().unwrap();
                     if let Some(v) = q.get_mut(sid.0.as_ref()) {
                         for m in v.iter_mut() {
-                            if m.mid_turn {
+                            if matches_steer(m) {
                                 m.mid_turn = false;
+                                m.steer_id = None;
                                 if let Some(mm) = &m.mail {
                                     self.mail_mark(mm, sid.0.as_ref(), "queued");
                                 }
@@ -9092,23 +9679,24 @@ impl HostState {
                     }
                 }
                 self.queue_changed(sid.0.as_ref());
-                if !self.is_cancel_requested(sid.0.as_ref()) {
+                let cancelling = self.is_cancel_requested(sid.0.as_ref())
+                    || self.send_now_pending.lock().unwrap().contains(sid.0.as_ref());
+                if !cancelling {
                     let _ = self.drain.send(sid.clone());
                 }
             }
             Err(e) => {
-                // Not taken: restore every in-flight entry (both mail and user text) to ordinary
-                // queued state so nothing is ever lost or silently filed to done/. When the owner
-                // explicitly pressed Escape, keep it queued silently with no refusal flash; real
-                // unrequested failures always surface the reason.
+                // Not taken: restore this steer's entries back to ordinary queued state so user
+                // words are never lost. Suppress error banners during user cancel / Stop & send now.
                 self.steer_again.lock().unwrap().remove(sid.0.as_ref());
                 self.steer_mail.lock().unwrap().remove(sid.0.as_ref());
                 {
                     let mut q = self.queues.lock().unwrap();
                     if let Some(v) = q.get_mut(sid.0.as_ref()) {
                         for m in v.iter_mut() {
-                            if m.mid_turn {
+                            if matches_steer(m) {
                                 m.mid_turn = false;
+                                m.steer_id = None;
                                 if let Some(mm) = &m.mail {
                                     self.mail_mark(mm, sid.0.as_ref(), "queued");
                                 }
@@ -9116,10 +9704,15 @@ impl HostState {
                         }
                     }
                 }
-                if self.is_cancel_requested(sid.0.as_ref()) {
+                let cancelling = self.is_cancel_requested(sid.0.as_ref())
+                    || self.send_now_pending.lock().unwrap().contains(sid.0.as_ref());
+                if cancelling {
                     self.queue_changed(sid.0.as_ref());
                 } else {
-                    self.queue_changed_note(sid.0.as_ref(), Some(format!("It couldn't take it mid-turn ({e}). Stop and send stops the turn, then sends.")));
+                    self.queue_changed_note(
+                        sid.0.as_ref(),
+                        Some(format!("It couldn't take it mid-turn ({e}). Stop & send now stops the turn, then sends.")),
+                    );
                 }
             }
         }
@@ -9300,7 +9893,7 @@ impl HostState {
                     elsewhere: None,
                     steering: None,
                     prompt_caps: None,
-                    parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, held: None,
+                    parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, held: None, runtime_posture: None,
                     // The folder Recent found it in.
                     ran_in: found.ran_in.clone(),
                 });
@@ -9371,7 +9964,7 @@ impl HostState {
                     elsewhere: found.elsewhere.clone(),
                     steering: None,
                     prompt_caps: None,
-                    parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, held: None,
+                    parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, held: None, runtime_posture: None,
                     // The folder Recent found it in.
                     ran_in: found.ran_in.clone(),
                 });
@@ -12385,6 +12978,7 @@ mod restart_auto_continue_tests {
             chosen: Default::default(),
             ran_in: None,
             held: None,
+            runtime_posture: None,
         }
     }
 
@@ -12489,7 +13083,7 @@ mod restart_auto_continue_tests {
         let epoch2 = state.bump_restart_epoch("sess-guards");
         state.queues.lock().unwrap().insert(
             "sess-guards".into(),
-            vec![wire::Queued { id: "q1".into(), text: "owner message".into(), blocks: vec![], mid_turn: false, mail: None }],
+            vec![wire::Queued { id: "q1".into(), text: "owner message".into(), blocks: vec![], mid_turn: false, steer_id: None, mail: None }],
         );
         assert!(!state.maybe_dispatch_restart_continue(&sid, epoch2, &ctx).await);
         assert!(rx2.try_recv().is_err());
@@ -13493,6 +14087,7 @@ mod sandbox_autodeny_wake_tests {
             chosen: Default::default(),
             ran_in: None,
             held: None,
+            runtime_posture: None,
         }
     }
 
@@ -14225,6 +14820,10 @@ mod steering_and_cancel_tests {
     use agent_client_protocol_schema::v1::{ContentBlock, SessionUpdate, StopReason};
 
     fn mk_host(tag: &str) -> (Arc<HostState>, PathBuf) {
+        mk_host_with_mail(tag, false)
+    }
+
+    fn mk_host_with_mail(tag: &str, delivers: bool) -> (Arc<HostState>, PathBuf) {
         let base = std::env::temp_dir().join(format!(
             "pioneer-steer-test-{tag}-{}-{}",
             std::process::id(),
@@ -14253,8 +14852,8 @@ mod steering_and_cancel_tests {
             mail: crate::mail::MailConfig {
                 folder: base.join("mail"),
                 folder_from: "test".into(),
-                delivers: false,
-                why_not: Some("test".into()),
+                delivers,
+                why_not: (!delivers).then(|| "test".into()),
             },
             service_pool: crate::bootstrap::DEFAULT_SERVICE_PORTS,
             service_shared: base.join("services"),
@@ -14303,6 +14902,7 @@ mod steering_and_cancel_tests {
             options_ref: None,
             ran_in: None,
             held: None,
+            runtime_posture: None,
         }
     }
 
@@ -14350,29 +14950,32 @@ mod steering_and_cancel_tests {
             "expected untold queued chip before TellNow: {msgs:?}"
         );
 
-        // 2. TellNow dispatches `PageToHost::Steer` and NEVER emits a `mid_turn: true` holding chip.
+        // 2. TellNow dispatches `PageToHost::Steer`, surfaces the message immediately in
+        //    `inflight_steers` (zero vanishing gap), and NEVER emits a `mid_turn: true` holding chip.
         state.queue_op("sess-steer-direct", wire::QueueOp::TellNow).await;
-        let steer_prompt = match agent_rx.try_recv().expect("expected PageToHost::Steer") {
-            PageToHost::Steer { text, prompt, .. } => {
+        let (steer_id, turn_epoch, steer_prompt) = match agent_rx.try_recv().expect("expected PageToHost::Steer") {
+            PageToHost::Steer { steer_id, turn_epoch, text, prompt, .. } => {
                 assert_eq!(text, "also check foo");
-                prompt
+                (steer_id, turn_epoch, prompt)
             }
             other => panic!("expected PageToHost::Steer, got {other:?}"),
         };
         let msgs = drain_broadcast(&mut page_rx);
-        for m in &msgs {
-            if let HostToPage::Queue(q) = m {
-                assert!(
-                    q.items.iter().all(|i| !i.mid_turn),
-                    "must NEVER surface a sent mid-turn holding chip: {q:?}"
-                );
-                assert!(q.items.is_empty(), "queued chip clears immediately on inject: {q:?}");
-            }
-        }
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.items.is_empty()
+                        && q.inflight_steers.len() == 1
+                        && q.inflight_steers[0].steer_id == steer_id
+                        && q.inflight_steers[0].text == "also check foo"
+            )),
+            "TellNow must surface inflight_steers immediately with zero holding chips: {msgs:?}"
+        );
 
-        // 3. Adapter accepts -> message is inserted directly into the thread (`midTurn: true`)
-        //    and persisted once in `.jsonl`, with zero lingering queue chips.
-        state.steered(&sid, steer_prompt, Ok("injected".into())).await;
+        // 3. Adapter accepts -> message is inserted directly into the thread (`midTurn: true`),
+        //    persisted once in `.jsonl`, and cleared from `inflight_steers` with zero lingering chips.
+        state.steered(&sid, &steer_id, turn_epoch, steer_prompt, Ok("injected".into())).await;
         let msgs = drain_broadcast(&mut page_rx);
         let user_updates: Vec<_> = msgs
             .iter()
@@ -14390,6 +14993,10 @@ mod steering_and_cancel_tests {
             matches!(&user_updates[0].1.content, ContentBlock::Text(t) if t.text == "also check foo"),
             "unexpected text in injected bubble"
         );
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostToPage::Queue(q) if q.inflight_steers.is_empty() && q.items.is_empty())),
+            "accepted steer must clear inflight_steers: {msgs:?}"
+        );
         let (events, _) = state.transcripts.page("sess-steer-direct", None, None, 50);
         let recorded_user = events
             .iter()
@@ -14406,12 +15013,12 @@ mod steering_and_cancel_tests {
             .await;
         let _ = drain_broadcast(&mut page_rx);
         state.queue_op("sess-steer-direct", wire::QueueOp::TellNow).await;
-        let second_prompt = match agent_rx.try_recv().expect("expected second Steer") {
-            PageToHost::Steer { prompt, .. } => prompt,
+        let (second_id, second_epoch, second_prompt) = match agent_rx.try_recv().expect("expected second Steer") {
+            PageToHost::Steer { steer_id, turn_epoch, prompt, .. } => (steer_id, turn_epoch, prompt),
             other => panic!("expected PageToHost::Steer, got {other:?}"),
         };
         let _ = drain_broadcast(&mut page_rx);
-        state.steered(&sid, second_prompt, Err("busy compacting".into())).await;
+        state.steered(&sid, &second_id, second_epoch, second_prompt, Err("busy compacting".into())).await;
         let msgs = drain_broadcast(&mut page_rx);
         assert!(
             msgs.iter().any(|m| matches!(
@@ -14419,6 +15026,7 @@ mod steering_and_cancel_tests {
                 HostToPage::Queue(q)
                     if q.session_id == "sess-steer-direct"
                         && q.items.len() == 1
+                        && q.inflight_steers.is_empty()
                         && !q.items[0].mid_turn
                         && q.items[0].text == "keep my words"
                         && q.note.as_deref().is_some_and(|n| n.contains("busy compacting"))
@@ -14504,8 +15112,8 @@ mod steering_and_cancel_tests {
             .queue_op("sess-esc-clean", wire::QueueOp::Add { text: "steer in flight".into(), blocks: vec![] })
             .await;
         state.queue_op("sess-esc-clean", wire::QueueOp::TellNow).await;
-        let steer_prompt = match agent_rx.try_recv().expect("expected Steer") {
-            PageToHost::Steer { prompt, .. } => prompt,
+        let (steer_id, turn_epoch, steer_prompt) = match agent_rx.try_recv().expect("expected Steer") {
+            PageToHost::Steer { steer_id, turn_epoch, prompt, .. } => (steer_id, turn_epoch, prompt),
             other => panic!("expected PageToHost::Steer, got {other:?}"),
         };
         let _ = drain_broadcast(&mut page_rx);
@@ -14516,7 +15124,7 @@ mod steering_and_cancel_tests {
         // 1. Adapter aborts the in-flight steer with a cancel error -> ZERO "It couldn't take it mid-turn" flash,
         //    and user words are preserved safely as an ordinary queued chip rather than deleted.
         state
-            .steered(&sid, steer_prompt.clone(), Err("Request cancelled".into()))
+            .steered(&sid, &steer_id, turn_epoch, steer_prompt.clone(), Err("Request cancelled".into()))
             .await;
         let msgs = drain_broadcast(&mut page_rx);
         assert!(
@@ -14524,6 +15132,7 @@ mod steering_and_cancel_tests {
                 m,
                 HostToPage::Queue(q)
                     if q.note.is_none()
+                        && q.inflight_steers.is_empty()
                         && q.items.len() == 1
                         && !q.items[0].mid_turn
                         && q.items[0].text == "steer in flight"
@@ -14550,6 +15159,7 @@ mod steering_and_cancel_tests {
                 text: "Mail body".into(),
                 blocks: vec![],
                 mid_turn: true,
+                steer_id: None,
                 mail: Some(mail_meta),
             });
         }
@@ -14566,7 +15176,7 @@ mod steering_and_cancel_tests {
         );
         let _ = drain_broadcast(&mut page_rx);
 
-        state.steered(&sid, steer_prompt.clone(), Ok("promptRequired".into())).await;
+        state.steered(&sid, "", turn_epoch, steer_prompt.clone(), Ok("promptRequired".into())).await;
         let msgs = drain_broadcast(&mut page_rx);
         assert!(
             msgs.iter().any(|m| matches!(
@@ -14613,6 +15223,7 @@ mod steering_and_cancel_tests {
                 text: "in-flight when turn ends first".into(),
                 blocks: vec![],
                 mid_turn: true,
+                steer_id: None,
                 mail: None,
             });
         }
@@ -14661,60 +15272,497 @@ mod steering_and_cancel_tests {
     }
 
     #[tokio::test]
-    async fn tell_now_while_steer_in_flight_emits_waiting_note_instead_of_silent_noop() {
-        let (state, base) = mk_host("tell-inflight");
-        let sid = SessionId::new("sess-steer-wait");
+    async fn back_to_back_steers_flow_concurrently_without_single_flight_blocking() {
+        let (state, base) = mk_host("tell-concurrent");
+        let sid = SessionId::new("sess-steer-concurrent");
         state.sessions.write().await.push(mk_entry(
-            "sess-steer-wait",
+            "sess-steer-concurrent",
             &base.join("proj").display().to_string(),
             true,
         ));
-        let (conn, _agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
         state.connections.write().await.insert(sid.clone(), conn);
         state.turn_started(&sid);
-
-        // Simulate an earlier mid-turn steer still waiting on a blocked/slow tool call,
-        // plus an untold user message queued behind it.
-        {
-            let mut q = state.queues.lock().unwrap();
-            let v = q.entry("sess-steer-wait".into()).or_default();
-            v.push(wire::Queued {
-                id: "q-inflight".into(),
-                text: "earlier mail".into(),
-                blocks: vec![],
-                mid_turn: true,
-                mail: None,
-            });
-            v.push(wire::Queued {
-                id: "q-next".into(),
-                text: "owner follow-up".into(),
-                blocks: vec![],
-                mid_turn: false,
-                mail: None,
-            });
-        }
         let mut page_rx = state.to_page.subscribe();
 
-        // Clicking `Tell it now` (`only_mail = false`) must NOT silently no-op: it must emit a
-        // Queue update with a clear note (which also exposes Stop and send) and queue `steer_again`.
-        state.tell_now("sess-steer-wait", false).await;
+        // First steer goes immediately into inflight_steers and dispatches PageToHost::Steer.
+        state
+            .queue_op("sess-steer-concurrent", wire::QueueOp::Add { text: "first steer".into(), blocks: vec![] })
+            .await;
+        state.tell_now("sess-steer-concurrent", false).await;
+        let (id1, epoch1, prompt1) = match agent_rx.try_recv().expect("expected first Steer") {
+            PageToHost::Steer { steer_id, turn_epoch, text, prompt, .. } => {
+                assert_eq!(text, "first steer");
+                (steer_id, turn_epoch, prompt)
+            }
+            other => panic!("expected first Steer, got {other:?}"),
+        };
+
+        // Second steer while first is still awaiting adapter RPC reply dispatches immediately too.
+        state
+            .queue_op("sess-steer-concurrent", wire::QueueOp::Add { text: "second steer".into(), blocks: vec![] })
+            .await;
+        let _ = drain_broadcast(&mut page_rx);
+        state.tell_now("sess-steer-concurrent", false).await;
+        let (id2, epoch2, prompt2) = match agent_rx.try_recv().expect("expected second Steer immediately") {
+            PageToHost::Steer { steer_id, turn_epoch, text, prompt, .. } => {
+                assert_eq!(text, "second steer");
+                (steer_id, turn_epoch, prompt)
+            }
+            other => panic!("expected second Steer, got {other:?}"),
+        };
+        assert_ne!(id1, id2);
         let msgs = drain_broadcast(&mut page_rx);
         assert!(
             msgs.iter().any(|m| matches!(
                 m,
                 HostToPage::Queue(q)
-                    if q.session_id == "sess-steer-wait"
-                        && q.items.len() == 1
-                        && q.items[0].text == "owner follow-up"
-                        && q.note.as_deref().is_some_and(|n| n.contains("waiting on the current step"))
+                    if q.items.is_empty()
+                        && q.inflight_steers.len() == 2
+                        && q.inflight_steers[0].text == "first steer"
+                        && q.inflight_steers[1].text == "second steer"
             )),
-            "clicking Tell it now behind an in-flight steer must emit a waiting note: {msgs:?}"
+            "both back-to-back steers must be visible in inflight_steers simultaneously: {msgs:?}"
+        );
+
+        // Background mail arriving while an owner steer is in flight must coalesce via `steer_again`
+        // rather than firing a competing mail steer immediately.
+        let mail_meta = wire::mail::MailMeta {
+            mailbox: "supervisor".into(),
+            file: "peer-coalesce.md".into(),
+            path: base.join("mail/to-supervisor/peer-coalesce.md").display().to_string(),
+            header: wire::mail::MailHeader::default(),
+            words: "background mail".into(),
+            project: None,
+            sender_chat: None,
+        };
+        {
+            let mut q = state.queues.lock().unwrap();
+            q.entry("sess-steer-concurrent".into()).or_default().push(wire::Queued {
+                id: "m-coalesce-1".into(),
+                text: "background mail".into(),
+                blocks: vec![],
+                mid_turn: false,
+                steer_id: None,
+                mail: Some(mail_meta),
+            });
+        }
+        state.tell_now("sess-steer-concurrent", true).await;
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "background mail (only_mail=true) must wait in steer_again while a steer is in flight"
         );
         assert_eq!(
-            state.steer_again.lock().unwrap().get("sess-steer-wait").copied(),
-            Some(false),
-            "owner Tell it now must still record steer_again=false"
+            state.steer_again.lock().unwrap().get("sess-steer-concurrent").copied(),
+            Some(true),
         );
+        // Remove the test mail item before verifying final resolution of owner steers 1 & 2.
+        state.queues.lock().unwrap().get_mut("sess-steer-concurrent").unwrap().retain(|m| m.id != "m-coalesce-1");
+        state.steer_again.lock().unwrap().remove("sess-steer-concurrent");
+
+        // Resolving steer 1 leaves steer 2 visible in inflight_steers until steer 2 resolves.
+        state.steered(&sid, &id1, epoch1, prompt1, Ok("injected".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.inflight_steers.len() == 1 && q.inflight_steers[0].steer_id == id2
+            )),
+            "resolving steer 1 must keep steer 2 in inflight_steers: {msgs:?}"
+        );
+        state.steered(&sid, &id2, epoch2, prompt2, Ok("injected".into())).await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostToPage::Queue(q) if q.inflight_steers.is_empty())),
+            "resolving steer 2 must clear inflight_steers: {msgs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn interrupt_and_send_promotes_inflight_steer_and_ignores_stale_cancel_rejection() {
+        let (state, base) = mk_host("interrupt-and-send");
+        let sid = SessionId::new("sess-interrupt-send");
+        state.sessions.write().await.push(mk_entry(
+            "sess-interrupt-send",
+            &base.join("proj").display().to_string(),
+            true,
+        ));
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        state.turn_started(&sid);
+
+        // Dispatch an in-flight steer while the turn is running (chips == 0, inflight_steers == 1).
+        state
+            .queue_op("sess-interrupt-send", wire::QueueOp::Add { text: "urgent pivot".into(), blocks: vec![] })
+            .await;
+        state.queue_op("sess-interrupt-send", wire::QueueOp::TellNow).await;
+        let (steer_id, turn_epoch, steer_prompt) = match agent_rx.try_recv().expect("expected Steer") {
+            PageToHost::Steer { steer_id, turn_epoch, prompt, .. } => (steer_id, turn_epoch, prompt),
+            other => panic!("expected Steer, got {other:?}"),
+        };
+        let mut page_rx = state.to_page.subscribe();
+
+        // User clicks "Stop & send now" while the steer is still in flight.
+        state.queue_op("sess-interrupt-send", wire::QueueOp::InterruptAndSend).await;
+        assert!(
+            matches!(agent_rx.try_recv().expect("expected Cancel"), PageToHost::Cancel(_)),
+            "InterruptAndSend must dispatch PageToHost::Cancel"
+        );
+
+        // Race order: turn_finished(Cancelled) arrives BEFORE the late -32800 rejection on the old steer.
+        // turn_finished must immediately promote & send "urgent pivot" as the fresh turn's Prompt.
+        state.turn_finished(&sid, Ok(StopReason::Cancelled)).await;
+        let next_prompt = tokio::time::timeout(std::time::Duration::from_secs(2), agent_rx.recv())
+            .await
+            .expect("promoted prompt should dispatch immediately after cancel")
+            .expect("channel open");
+        match next_prompt {
+            PageToHost::Prompt { request, .. } => {
+                assert!(matches!(
+                    request.prompt.first(),
+                    Some(ContentBlock::Text(t)) if t.text == "urgent pivot"
+                ));
+            }
+            other => panic!("expected promoted PageToHost::Prompt, got {other:?}"),
+        }
+        state.turn_started(&sid);
+        let _ = drain_broadcast(&mut page_rx);
+
+        // Now the late -32800 rejection from turn 1's steer arrives during turn 2:
+        // it MUST be ignored silently (zero Queue update, zero error flash, zero state clobber).
+        state
+            .steered(&sid, &steer_id, turn_epoch, steer_prompt, Err("Request cancelled".into()))
+            .await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.is_empty(),
+            "stale -32800 from an earlier turn epoch must emit ZERO events or error flashes: {msgs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn normal_end_turn_preserves_pending_v2_later_followup_steer_without_double_send() {
+        let (state, base) = mk_host("later-followup");
+        let sid = SessionId::new("sess-later-followup");
+        state.sessions.write().await.push(mk_entry(
+            "sess-later-followup",
+            &base.join("proj").display().to_string(),
+            true,
+        ));
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        state.turn_started(&sid);
+
+        state
+            .queue_op("sess-later-followup", wire::QueueOp::Add { text: "later priority steer".into(), blocks: vec![] })
+            .await;
+        state.queue_op("sess-later-followup", wire::QueueOp::TellNow).await;
+        let (steer_id, turn_epoch, steer_prompt) = match agent_rx.try_recv().expect("expected Steer") {
+            PageToHost::Steer { steer_id, turn_epoch, prompt, .. } => (steer_id, turn_epoch, prompt),
+            other => panic!("expected Steer, got {other:?}"),
+        };
+        let mut page_rx = state.to_page.subscribe();
+
+        // Turn 1 ends normally (`EndTurn`) while the v2 adapter still holds the steer RPC for an
+        // autonomous follow-up turn: turn_finished must NOT double-send it as a second Prompt.
+        state.turn_finished(&sid, Ok(StopReason::EndTurn)).await;
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "turn_finished must NOT double-send a steer still owned by an autonomous v2 follow-up turn"
+        );
+        // Autonomous follow-up turn starts (`StateUpdate::Running` -> `turn_started`) and resolves `{ messageId }`.
+        state.turn_started(&sid);
+        let _ = drain_broadcast(&mut page_rx);
+        state
+            .steered(&sid, &steer_id, turn_epoch, steer_prompt, Ok("injected".into()))
+            .await;
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::SessionUpdate(n) if matches!(n.update, SessionUpdate::UserMessageChunk(_))
+            )),
+            "autonomous follow-up steer resolution must record UserMessageChunk: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m, HostToPage::Queue(q) if q.inflight_steers.is_empty() && q.items.is_empty())),
+            "autonomous follow-up steer resolution must clear inflight_steers and queue: {msgs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_after_normal_turn_end_restores_inflight_steer_and_mail_to_queued() {
+        let (state, base) = mk_host_with_mail("dropped-conn-steer", true);
+        let sid = SessionId::new("sess-drop-steer");
+        state.sessions.write().await.push(mk_entry(
+            "sess-drop-steer",
+            &base.join("proj").display().to_string(),
+            true,
+        ));
+        let (conn, mut agent_rx) = crate::agents::AgentConnection::test_channel(sid.clone());
+        state.connections.write().await.insert(sid.clone(), conn);
+        state.turn_started(&sid);
+
+        // Queue a mail item and steer it mid-turn so the ledger is marked "sent" and an
+        // InflightSteerRecord is active.
+        let mail_meta = wire::mail::MailMeta {
+            mailbox: "supervisor".into(),
+            file: "peer-task.md".into(),
+            path: base.join("mail/to-supervisor/peer-task.md").display().to_string(),
+            header: wire::mail::MailHeader::default(),
+            words: "Follow up on task".into(),
+            project: None,
+            sender_chat: None,
+        };
+        let mail_key = HostState::mail_key(&mail_meta);
+        state.mail.lock().unwrap().set(&mail_key, "queued", "sess-drop-steer", "");
+        {
+            let mut q = state.queues.lock().unwrap();
+            q.entry("sess-drop-steer".into()).or_default().push(wire::Queued {
+                id: "m-drop-1".into(),
+                text: "Follow up on task".into(),
+                blocks: vec![],
+                mid_turn: false,
+                steer_id: None,
+                mail: Some(mail_meta),
+            });
+        }
+        state.tell_now("sess-drop-steer", true).await;
+        let _ = agent_rx.try_recv().expect("expected PageToHost::Steer");
+        assert_eq!(
+            state.mail.lock().unwrap().ledger.get(&mail_key).map(|e| e.state.as_str()),
+            Some("sent"),
+            "mail ledger should be 'sent' while steer is in flight"
+        );
+
+        // Normal turn end leaves the pending steer waiting for an autonomous follow-up turn.
+        state.turn_finished(&sid, Ok(StopReason::EndTurn)).await;
+        assert_eq!(state.visible_inflight_steers("sess-drop-steer").len(), 1);
+        let mut page_rx = state.to_page.subscribe();
+
+        // Now the agent connection drops (`shutdown_inner` -> `closed`): the steer MUST be
+        // restored to a normal untold queued chip and its mail ledger MUST return to "queued".
+        state.shutdown_inner(&sid).await;
+        assert!(
+            state.visible_inflight_steers("sess-drop-steer").is_empty(),
+            "dropped connection must clear inflight_steers"
+        );
+        assert_eq!(
+            state.mail.lock().unwrap().ledger.get(&mail_key).map(|e| e.state.as_str()),
+            Some("queued"),
+            "dropped connection must restore mail ledger back to 'queued'"
+        );
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.session_id == "sess-drop-steer"
+                        && q.inflight_steers.is_empty()
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].id == "m-drop-1"
+            )),
+            "dropped connection must broadcast restored normal queued chip: {msgs:?}"
+        );
+
+        // Also test unexpected agent crash (`agent_ended` -> `closed`) while a steer is in flight.
+        let (conn2, mut agent_rx2) = crate::agents::AgentConnection::test_channel(sid.clone());
+        let opening = conn2.opening;
+        state.connections.write().await.insert(sid.clone(), conn2);
+        state.turn_started(&sid);
+        state.tell_now("sess-drop-steer", true).await;
+        let _ = agent_rx2.try_recv().expect("expected second PageToHost::Steer");
+        assert_eq!(state.visible_inflight_steers("sess-drop-steer").len(), 1);
+        assert_eq!(
+            state.mail.lock().unwrap().ledger.get(&mail_key).map(|e| e.state.as_str()),
+            Some("sent"),
+        );
+        let _ = drain_broadcast(&mut page_rx);
+        state.agent_ended(&sid, opening).await;
+        assert!(
+            state.visible_inflight_steers("sess-drop-steer").is_empty(),
+            "agent_ended crash must clear inflight_steers"
+        );
+        assert_eq!(
+            state.mail.lock().unwrap().ledger.get(&mail_key).map(|e| e.state.as_str()),
+            Some("queued"),
+            "agent_ended crash must restore mail ledger back to 'queued'"
+        );
+        let msgs = drain_broadcast(&mut page_rx);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostToPage::Queue(q)
+                    if q.session_id == "sess-drop-steer"
+                        && q.inflight_steers.is_empty()
+                        && q.items.len() == 1
+                        && !q.items[0].mid_turn
+                        && q.items[0].id == "m-drop-1"
+            )),
+            "agent_ended crash must broadcast restored normal queued chip: {msgs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn private_project_containment_exclusive_worktree_overlap_and_lock_contention_fail_closed() {
+        let (state, base) = mk_host("posture-guards");
+        let priv_parent = base.join("vault-parent");
+        let priv_repo = priv_parent.join("secret-app");
+        let priv_sub = priv_repo.join("sub");
+        let pub_repo = base.join("public-app");
+        for d in [&priv_sub, &pub_repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        {
+            let mut w = state.workspace.lock().unwrap();
+            w.store.projects.push(wire::Project {
+                id: "proj-in-vault".into(),
+                name: "Secret App".into(),
+                folders: vec![priv_repo.display().to_string()],
+                private: true,
+                ..Default::default()
+            });
+        }
+
+        // 1. SetFolderPosture(HarnessNative) refused on private project folder, subfolder, AND parent directory!
+        for blocked in [&priv_repo, &priv_sub, &priv_parent] {
+            assert!(
+                state
+                    .permissions_op(
+                        wire::perms::PermissionsOp::SetFolderPosture {
+                            folder: blocked.display().to_string(),
+                            posture: wire::perms::SandboxPosture::HarnessNative,
+                        },
+                        true,
+                        None,
+                    )
+                    .is_err(),
+                "HarnessNative must be refused on private path or ancestor {}",
+                blocked.display()
+            );
+        }
+        assert!(
+            state
+                .permissions_op(
+                    wire::perms::PermissionsOp::SetFolderPosture {
+                        folder: pub_repo.display().to_string(),
+                        posture: wire::perms::SandboxPosture::HarnessNative,
+                    },
+                    true,
+                    None,
+                )
+                .is_ok()
+        );
+
+        // 2. Lock contention on `sessions` during `permissions_op(SetChatPosture)` MUST fail closed!
+        {
+            let _write_guard = state.sessions.write().await;
+            assert!(
+                state
+                    .permissions_op(
+                        wire::perms::PermissionsOp::SetChatPosture {
+                            session_id: "chat-busy".into(),
+                            posture: Some(wire::perms::SandboxPosture::HarnessNative),
+                        },
+                        true,
+                        None,
+                    )
+                    .is_err(),
+                "SetChatPosture must fail closed when sessions lock cannot be acquired"
+            );
+        }
+
+        // 3. `is_exclusive_secondary_worktree` MUST return false when another live unarchived chat
+        //    is inside a subfolder OR in a parent directory above the worktree!
+        let wt_parent = base.join("wt-parent");
+        let primary = base.join("primary-git");
+        let wt = wt_parent.join("feat-wt");
+        let wt_sub = wt.join("crates");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&wt_parent).unwrap();
+        let git_ok = |dir: &std::path::Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("spawn git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&primary, &["init", "-b", "main"]);
+        std::fs::write(primary.join("f.txt"), "hi\n").unwrap();
+        git_ok(&primary, &["add", "."]);
+        git_ok(&primary, &["commit", "-m", "init"]);
+        git_ok(&primary, &["worktree", "add", "-b", "feat-branch", wt.to_str().unwrap()]);
+        std::fs::create_dir_all(&wt_sub).unwrap();
+
+        let mk_entry = |sid: &str, path: &std::path::Path| SessionEntry {
+            session_id: SessionId::new(sid.to_owned()),
+            agent: wire::AgentId("claude".into()),
+            kind: wire::AgentKind::of("claude"),
+            folder: wire::Folder {
+                path: path.display().to_string(),
+                name: "f".into(),
+                display: "f".into(),
+                branch: None,
+            },
+            title: None,
+            state: SessionState::Idle,
+            updated_at: String::new(),
+            modes: None,
+            subagents: vec![],
+            config_options: None,
+            usage: None,
+            commands: vec![],
+            name: None,
+            archived_at: None,
+            elsewhere: None,
+            steering: None,
+            prompt_caps: None,
+            parent: None,
+            tasks: vec![],
+            agent_session: None,
+            branches: vec![],
+            icon: None,
+            keep_running: false,
+            chosen: Default::default(),
+            ran_in: None,
+            held: None,
+            commands_ref: None,
+            options_ref: None,
+            runtime_posture: None,
+        };
+
+        // Exclusive when only this chat uses `wt`.
+        *state.sessions.write().await = vec![mk_entry("chat-owner", &wt)];
+        assert!(state.is_exclusive_secondary_worktree("chat-owner", &wt, &base));
+
+        // Another live unarchived chat in a SUBFOLDER of `wt` blocks exclusivity!
+        *state.sessions.write().await = vec![
+            mk_entry("chat-owner", &wt),
+            mk_entry("chat-sub", &wt_sub),
+        ];
+        assert!(!state.is_exclusive_secondary_worktree("chat-owner", &wt, &base));
+
+        // Another live unarchived chat in a PARENT FOLDER above `wt` blocks exclusivity!
+        *state.sessions.write().await = vec![
+            mk_entry("chat-owner", &wt),
+            mk_entry("chat-parent", &wt_parent),
+        ];
+        assert!(!state.is_exclusive_secondary_worktree("chat-owner", &wt, &base));
 
         let _ = std::fs::remove_dir_all(&base);
     }

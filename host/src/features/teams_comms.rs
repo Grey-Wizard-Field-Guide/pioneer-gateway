@@ -348,31 +348,6 @@ pub(crate) fn session_in_strict_comms_team(state_dir: &Path, session_id: &str) -
     false
 }
 
-/// Flag-independent check across multiple candidate session keys (alias chat ID + wire session ID).
-pub(crate) fn any_session_in_strict_comms_team(state_dir: &Path, session_ids: &[&str]) -> bool {
-    if session_ids.is_empty() {
-        return false;
-    }
-    let store = match load_roll_store_strict(state_dir) {
-        Ok(Some(s)) => s,
-        Ok(None) => return false,
-        Err(()) => return true,
-    };
-    for sid in session_ids {
-        if sid.trim().is_empty() {
-            continue;
-        }
-        for a in &store.agents {
-            let matches = a.active_session_id.as_deref() == Some(*sid)
-                || a.sessions.iter().any(|s| s.session_id == *sid);
-            if matches && agent_in_strict_team_store(&store, &a.agent_id) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Resolve the Registered Agent owning `session_id` together with its live session role
 /// (`"operations"` or `"team_management"`). Strictly matches only the current `active_session_id`
 /// or current `team_mgmt_session_id` so old rolled sessions immediately lose proposal authority.
@@ -610,7 +585,13 @@ pub(crate) async fn handle_mcp_mail_send(
 
     let msg_type = sanitize_single_line_data(args["type"].as_str().unwrap_or("info"), 40);
     let re = sanitize_single_line_data(args["re"].as_str().unwrap_or("-"), 160);
-    let needs_reply = sanitize_single_line_data(args["needs_reply"].as_str().unwrap_or("no"), 20);
+    let needs_reply_raw = match &args["needs_reply"] {
+        Value::Bool(true) => "yes",
+        Value::Bool(false) => "no",
+        Value::String(s) if !s.trim().is_empty() => s.as_str(),
+        _ => "no",
+    };
+    let needs_reply = sanitize_single_line_data(needs_reply_raw, 20);
     let touches = sanitize_single_line_data(args["touches"].as_str().unwrap_or("-"), 160);
     let subject = sanitize_single_line_data(args["subject"].as_str().unwrap_or(""), 160);
 
@@ -622,22 +603,39 @@ pub(crate) async fn handle_mcp_mail_send(
         .and_then(|a| a.mailbox.clone())
         .or_else(|| state.mail.lock().unwrap().of_chat(sender_chat_id).map(|m| m.name.clone()))
         .ok_or_else(|| {
-            "this session has no assigned mailbox; assign a mailbox in Agent Roster before calling mail_send".to_owned()
+            "this session has no assigned mailbox; give this chat a mailbox from its mail icon before calling mail_send".to_owned()
         })?;
 
-    let holder_owner_id = state
-        .mail
-        .lock()
-        .unwrap()
-        .holder(to_raw)
-        .and_then(|m| m.owner_agent_id.clone());
+    let holder_rec = state.mail.lock().unwrap().holder(to_raw).cloned();
+    let holder_owner_id = holder_rec.as_ref().and_then(|m| m.owner_agent_id.clone());
     let recipient_agent = store.agents.iter().find(|a| {
         a.mailbox.as_deref() == Some(to_raw)
             || holder_owner_id.as_deref() == Some(a.agent_id.as_str())
     });
     let recipient_chat_id = recipient_agent
         .and_then(|a| a.active_session_id.clone())
-        .or_else(|| state.mail.lock().unwrap().holder(to_raw).map(|m| m.chat.clone()));
+        .or_else(|| holder_rec.as_ref().map(|m| m.chat.clone()));
+
+    // Privacy Mode guard runs BEFORE paused check and strict-Team routing so a non-private caller
+    // can never probe whether a Private Project mailbox exists, is paused, or belongs to a strict Team.
+    if state.any_live_window_safe_share() && to_raw != sender_mailbox {
+        let projects = state.workspace.lock().unwrap().store.projects.clone();
+        let sessions = state.sessions.read().await.clone();
+        let visible = holder_rec
+            .as_ref()
+            .is_some_and(|m| mailbox_visible_under_privacy(&store, &projects, &sessions, m));
+        if !visible {
+            return Err(format!(
+                "recipient mailbox '{to_raw}' is not registered and has no existing mailbox folder"
+            ));
+        }
+    }
+
+    if let Some(ref m) = holder_rec {
+        if m.paused {
+            return Err(format!("recipient mailbox '{}' is paused", m.name));
+        }
+    }
 
     match check_team_mail_route(&store, sender_agent.as_ref(), recipient_agent) {
         TeamMailRoute::StrictHold { reason } => {
@@ -740,9 +738,14 @@ pub(crate) async fn handle_mcp_mail_send(
             let Some(mail_root) = state.mail_folder_rw().map(Path::to_path_buf) else {
                 return Err("mail folder is not writable on this instance".into());
             };
-            let to_dir = mail_root.join(format!("to-{to_raw}"));
-            let known_registered = recipient_agent.is_some()
-                || state.mail.lock().unwrap().holder(to_raw).is_some();
+            // Route aliases to the holder's canonical mailbox name so sending to a renamed alias
+            // never recreates dead legacy `to-<alias>/` directories on disk.
+            let target_mailbox = holder_rec
+                .as_ref()
+                .map(|m| m.name.as_str())
+                .unwrap_or(to_raw);
+            let to_dir = mail_root.join(format!("to-{target_mailbox}"));
+            let known_registered = recipient_agent.is_some() || holder_rec.is_some();
             let existing_real_dir = std::fs::symlink_metadata(&to_dir)
                 .map(|m| m.is_dir() && !m.file_type().is_symlink())
                 .unwrap_or(false);
@@ -754,17 +757,17 @@ pub(crate) async fn handle_mcp_mail_send(
             if !existing_real_dir {
                 if let Ok(meta) = std::fs::symlink_metadata(&to_dir) {
                     if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(format!("refusing to write through non-directory mailbox path to-{to_raw}/"));
+                        return Err(format!("refusing to write through non-directory mailbox path to-{target_mailbox}/"));
                     }
                 }
                 std::fs::create_dir_all(&to_dir)
-                    .map_err(|e| format!("could not create mailbox folder to-{to_raw}: {e}"))?;
+                    .map_err(|e| format!("could not create mailbox folder to-{target_mailbox}: {e}"))?;
             }
             let stamp = mail::stamp_now();
             let slug = slug_for_file(if subject.is_empty() { &msg_type } else { &subject });
             let content = format_team_mail_markdown(
                 &sender_mailbox,
-                to_raw,
+                target_mailbox,
                 &msg_type,
                 &re,
                 &needs_reply,
@@ -778,9 +781,9 @@ pub(crate) async fn handle_mcp_mail_send(
                 .map(|m| m.is_dir() && !m.file_type().is_symlink())
                 .unwrap_or(false);
             if !dir_ok {
-                return Err(format!("refusing to write through non-directory mailbox path to-{to_raw}/"));
+                return Err(format!("refusing to write through non-directory mailbox path to-{target_mailbox}/"));
             }
-            let mut written_name: Option<String> = None;
+            let mut written: Option<(String, PathBuf)> = None;
             for n in 1..=64u32 {
                 let candidate = if n == 1 {
                     format!("{stamp}-{sender_mailbox}-{slug}.md")
@@ -790,7 +793,7 @@ pub(crate) async fn handle_mcp_mail_send(
                 let dest = to_dir.join(&candidate);
                 match create_new_nofollow(&dest, content.as_bytes()) {
                     Ok(()) => {
-                        written_name = Some(candidate);
+                        written = Some((candidate, dest));
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -799,20 +802,197 @@ pub(crate) async fn handle_mcp_mail_send(
                     }
                 }
             }
-            let filename = written_name.ok_or_else(|| {
-                format!("could not allocate a free mail filename in to-{to_raw}/")
+            let (filename, dest_path) = written.ok_or_else(|| {
+                format!("could not allocate a free mail filename in to-{target_mailbox}/")
             })?;
+            // Notify the Gateway's mail delivery path immediately (idempotent with the OS watcher).
+            let me = state.clone();
+            tokio::spawn(async move {
+                me.mail_arrived(dest_path).await;
+            });
             Ok((
-                format!("Message sent from @{sender_mailbox} to @{to_raw} ({filename})."),
+                format!("Message sent from @{sender_mailbox} to @{target_mailbox} ({filename})."),
                 json!({
                     "status": "sent",
                     "file": filename,
                     "from": sender_mailbox,
-                    "to": to_raw,
+                    "to": target_mailbox,
                 }),
             ))
         }
     }
+}
+
+/// Fail-closed check for whether `m` may be disclosed or addressed when Privacy Mode is active.
+/// Hides any mailbox linked to a Private Project (via agent, chat, session folder, team project,
+/// or alias origin folder) and hides unresolvable mailboxes whose origin cannot be verified non-private.
+fn mailbox_visible_under_privacy(
+    store: &RollStore,
+    projects: &[wire::Project],
+    sessions: &[wire::SessionEntry],
+    m: &mail::Mailbox,
+) -> bool {
+    let priv_proj_ids: std::collections::HashSet<&str> = projects
+        .iter()
+        .filter(|p| p.private)
+        .map(|p| p.id.as_str())
+        .collect();
+    let folder_is_priv = |raw: &str| -> bool {
+        let t = raw.trim();
+        !t.is_empty() && crate::perms::folder_is_private(Path::new(t), projects)
+    };
+    let chat_is_priv = |chat_id: &str| -> bool {
+        if chat_id.is_empty() {
+            return false;
+        }
+        if projects.iter().any(|p| p.private && p.has(chat_id)) {
+            return true;
+        }
+        sessions
+            .iter()
+            .find(|s| s.session_id.0.as_ref() == chat_id)
+            .is_some_and(|s| folder_is_priv(&s.folder.path))
+    };
+    let agent_is_priv = |a: &AgentRecord| -> bool {
+        if a.folder.as_deref().is_some_and(folder_is_priv) {
+            return true;
+        }
+        if a.active_session_id.as_deref().is_some_and(chat_is_priv) {
+            return true;
+        }
+        if a.team_mgmt_session_id.as_deref().is_some_and(chat_is_priv) {
+            return true;
+        }
+        if a.sessions
+            .iter()
+            .any(|sr| chat_is_priv(&sr.session_id) || folder_is_priv(&sr.folder))
+        {
+            return true;
+        }
+        a.team_id
+            .as_deref()
+            .and_then(|tid| store.teams.iter().find(|t| t.team_id == tid))
+            .is_some_and(|t| priv_proj_ids.contains(t.project_id.as_str()))
+    };
+
+    let owner_agent = m
+        .owner_agent_id
+        .as_deref()
+        .and_then(|aid| store.agents.iter().find(|a| a.agent_id == aid))
+        .or_else(|| {
+            (!m.chat.is_empty()).then(|| {
+                store.agents.iter().find(|a| {
+                    a.active_session_id.as_deref() == Some(m.chat.as_str())
+                        || a.team_mgmt_session_id.as_deref() == Some(m.chat.as_str())
+                })
+            })?
+        });
+    let owner_sess = (!m.chat.is_empty())
+        .then(|| sessions.iter().find(|s| s.session_id.0.as_ref() == m.chat.as_str()))
+        .flatten();
+
+    if owner_agent.is_some_and(agent_is_priv) {
+        return false;
+    }
+    if !m.chat.is_empty() && chat_is_priv(&m.chat) {
+        return false;
+    }
+    if owner_sess.is_some_and(|s| folder_is_priv(&s.folder.path)) {
+        return false;
+    }
+    if m.alias_origin_folder.values().any(|f| folder_is_priv(f)) {
+        return false;
+    }
+    let in_public_project = !m.chat.is_empty() && projects.iter().any(|p| !p.private && p.has(&m.chat));
+    let primary_origin_verified_non_private = m
+        .alias_origin_folder
+        .get(&m.name)
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .is_some_and(|f| !folder_is_priv(f));
+    owner_agent.is_some() || owner_sess.is_some() || in_public_project || primary_origin_verified_non_private
+}
+
+/// Read-only MCP handler for `mail_list`.
+/// Returns this session's assigned mailbox (if any) and available recipient mailbox slugs,
+/// without leaking filesystem paths, session IDs, raw files, private-project mailboxes under
+/// Privacy Mode, or mailboxes outside a strict-Team caller's approved communication boundary.
+pub(crate) async fn handle_mcp_mail_list(
+    state: &Arc<HostState>,
+    caller_chat_id: &str,
+) -> Result<(String, Value), String> {
+    let store = load_roll_store(&state.state_dir).unwrap_or_default();
+    let caller_agent = resolve_agent_for_session(state, caller_chat_id);
+    let your_mailbox = caller_agent
+        .as_ref()
+        .and_then(|a| a.mailbox.clone())
+        .or_else(|| state.mail.lock().unwrap().of_chat(caller_chat_id).map(|m| m.name.clone()));
+
+    let priv_on = state.any_live_window_safe_share();
+    let projects = if priv_on {
+        state.workspace.lock().unwrap().store.projects.clone()
+    } else {
+        Vec::new()
+    };
+    let sessions = if priv_on {
+        state.sessions.read().await.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut raw_mailboxes = state.mail.lock().unwrap().mailboxes.clone();
+    raw_mailboxes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut entries: Vec<Value> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for m in &raw_mailboxes {
+        if m.paused {
+            continue;
+        }
+        if priv_on && !mailbox_visible_under_privacy(&store, &projects, &sessions, m) {
+            continue;
+        }
+        let recip_agent = store.agents.iter().find(|a| {
+            a.mailbox.as_deref() == Some(m.name.as_str())
+                || m.owner_agent_id.as_deref() == Some(a.agent_id.as_str())
+        });
+        if matches!(
+            check_team_mail_route(&store, caller_agent.as_ref(), recip_agent),
+            TeamMailRoute::StrictHold { .. }
+        ) {
+            continue;
+        }
+        let mut aliases: Vec<String> = m
+            .aliases
+            .iter()
+            .filter(|al| wire::mail::valid_name(al))
+            .cloned()
+            .collect();
+        aliases.sort();
+        aliases.dedup();
+        names.push(m.name.clone());
+        entries.push(json!({
+            "name": m.name,
+            "aliases": aliases,
+        }));
+    }
+
+    let own_line = match &your_mailbox {
+        Some(mb) => format!("Your mailbox: {mb}"),
+        None => "Your mailbox: (none; give this chat a mailbox from its mail icon before calling mail_send)".to_owned(),
+    };
+    let list_line = if names.is_empty() {
+        "Available mailboxes: (none)".to_owned()
+    } else {
+        format!("Available mailboxes: {}", names.join(", "))
+    };
+    Ok((
+        format!("{own_line}. {list_line}."),
+        json!({
+            "your_mailbox": your_mailbox,
+            "mailboxes": entries,
+        }),
+    ))
 }
 
 /// Drain any authorized strict-Team messages queued in `<state_dir>/team-mail/pending/` for
@@ -1659,5 +1839,257 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fresh_install_mail_send_and_mail_list_work_without_teams_flag_and_respect_privacy_mode() {
+        let (root, state) = make_comms_host("freshmail", false);
+        let pub_dir = root.join("public-proj");
+        let priv_dir = root.join("private-proj");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::create_dir_all(&priv_dir).unwrap();
+
+        {
+            let mut w = state.workspace.lock().unwrap();
+            w.store.projects.push(wire::Project {
+                id: "proj_pub".into(),
+                name: "Public".into(),
+                folders: vec![pub_dir.display().to_string()],
+                chats: vec!["sess_docs_1".into(), "sess_docs_2".into()],
+                private: false,
+                ports: Vec::new(),
+                review: Vec::new(),
+            });
+            w.store.projects.push(wire::Project {
+                id: "proj_priv".into(),
+                name: "Secret".into(),
+                folders: vec![priv_dir.display().to_string()],
+                chats: vec!["sess_secret".into()],
+                private: true,
+                ports: Vec::new(),
+                review: Vec::new(),
+            });
+        }
+        for (sid, dir) in [
+            ("sess_docs_1", &pub_dir),
+            ("sess_docs_2", &pub_dir),
+            ("sess_secret", &priv_dir),
+        ] {
+            let entry: wire::SessionEntry = serde_json::from_value(json!({
+                "session_id": sid,
+                "agent": "claude",
+                "kind": "claude",
+                "folder": crate::folder(dir),
+                "title": sid,
+                "state": wire::SessionState::Idle,
+                "updated_at": crate::now_rfc3339(),
+            }))
+            .unwrap();
+            state.sessions.write().await.push(entry);
+        }
+
+        // Unassigned chat gets clear fresh-install error pointing to the mail icon.
+        let err = handle_mcp_mail_send(
+            &state,
+            "sess_unassigned",
+            &json!({ "to": "docs-2", "body": "hi" }),
+        )
+        .await
+        .expect_err("unassigned chat must fail cleanly");
+        assert!(
+            err.contains("give this chat a mailbox from its mail icon before calling mail_send"),
+            "{err}"
+        );
+
+        // Assign legacy chat mailboxes (no Agent Roster, no AGENT_TEAMS_PREVIEW).
+        let mk_box = |name: &str, chat: &str, aliases: Vec<&str>, owner_agent_id: Option<&str>, paused: bool| mail::Mailbox {
+            name: name.into(),
+            chat: chat.into(),
+            aliases: aliases.into_iter().map(str::to_owned).collect(),
+            since: String::new(),
+            since_ms: 0,
+            alias_since_ms: Default::default(),
+            alias_origin_folder: Default::default(),
+            owner_agent_id: owner_agent_id.map(str::to_owned),
+            paused,
+        };
+        {
+            let mut r = state.mail.lock().unwrap();
+            r.mailboxes.push(mk_box("docs-1", "sess_docs_1", vec!["docs-old"], None, false));
+            r.mailboxes.push(mk_box("docs-2", "sess_docs_2", vec![], None, false));
+            r.mailboxes.push(mk_box("secret-box", "sess_secret", vec![], None, false));
+            r.mailboxes.push(mk_box("orphan-box", "sess_missing", vec![], None, false));
+            r.mailboxes.push(mk_box("paused-box", "sess_paused", vec![], None, true));
+        }
+
+        // Fresh-install mail_send works with default needs_reply ("no") and Gateway-bound `from:`.
+        let (_, sent) = handle_mcp_mail_send(
+            &state,
+            "sess_docs_1",
+            &json!({ "to": "docs-2", "body": "Hello from fresh install!" }),
+        )
+        .await
+        .expect("fresh-install legacy mail_send must succeed");
+        assert_eq!(sent["status"], "sent");
+        assert_eq!(sent["from"], "docs-1");
+        assert_eq!(sent["to"], "docs-2");
+        let written_file = state
+            .mail_cfg
+            .folder
+            .join("to-docs-2")
+            .join(sent["file"].as_str().unwrap());
+        let raw = std::fs::read_to_string(&written_file).unwrap();
+        assert!(raw.contains("from: docs-1\n") && raw.contains("to: docs-2\n") && raw.contains("needs-reply: no\n"), "{raw}");
+
+        // Boolean `needs_reply: true` is accepted cleanly as "yes".
+        let (_, sent_bool) = handle_mcp_mail_send(
+            &state,
+            "sess_docs_1",
+            &json!({ "to": "docs-2", "body": "Need reply", "needs_reply": true }),
+        )
+        .await
+        .expect("boolean needs_reply must succeed");
+        let raw_bool = std::fs::read_to_string(
+            state
+                .mail_cfg
+                .folder
+                .join("to-docs-2")
+                .join(sent_bool["file"].as_str().unwrap()),
+        )
+        .unwrap();
+        assert!(raw_bool.contains("needs-reply: yes\n"), "{raw_bool}");
+
+        // Alias routing: sending to `docs-old` (alias of `docs-1`) writes into canonical `to-docs-1/`
+        // and never recreates a dead `to-docs-old/` folder.
+        let (_, sent_alias) = handle_mcp_mail_send(
+            &state,
+            "sess_docs_2",
+            &json!({ "to": "docs-old", "body": "Sent via alias" }),
+        )
+        .await
+        .expect("alias mail_send must route to canonical mailbox");
+        assert_eq!(sent_alias["to"], "docs-1");
+        assert!(
+            state
+                .mail_cfg
+                .folder
+                .join("to-docs-1")
+                .join(sent_alias["file"].as_str().unwrap())
+                .is_file()
+        );
+        assert!(
+            !state.mail_cfg.folder.join("to-docs-old").exists(),
+            "alias send must not recreate legacy to-docs-old/ directory"
+        );
+
+        // Paused recipient is refused cleanly (in normal mode).
+        let paused_err = handle_mcp_mail_send(
+            &state,
+            "sess_docs_1",
+            &json!({ "to": "paused-box", "body": "hello paused" }),
+        )
+        .await
+        .expect_err("paused mailbox must be refused");
+        assert!(paused_err.contains("recipient mailbox 'paused-box' is paused"), "{paused_err}");
+
+        // Normal mode `mail_list`: lists active mailboxes (omitting paused) with zero paths or session IDs.
+        let (list_txt, list_val) = handle_mcp_mail_list(&state, "sess_docs_1")
+            .await
+            .expect("mail_list must succeed");
+        assert_eq!(list_val["your_mailbox"], "docs-1");
+        let listed_names: Vec<&str> = list_val["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed_names, vec!["docs-1", "docs-2", "orphan-box", "secret-box"]);
+        let serialized = format!("{list_txt}\n{list_val}");
+        assert!(!serialized.contains("sess_docs_1") && !serialized.contains(&pub_dir.display().to_string()), "must never leak session IDs or paths: {serialized}");
+
+        // Turn Privacy Mode ON for a live window: `mail_list` MUST hide `secret-box` and unresolvable `orphan-box`,
+        // and `mail_send` from public chat to `secret-box` MUST fail with the generic not-registered error!
+        {
+            let mut w = state.workspace.lock().unwrap();
+            w.store.set_safe_share("win-1", true, 1);
+        }
+        state.set_test_open_window("win-1", true);
+        let (_, priv_list) = handle_mcp_mail_list(&state, "sess_docs_1")
+            .await
+            .expect("mail_list under Privacy Mode must succeed");
+        let priv_names: Vec<&str> = priv_list["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(priv_names, vec!["docs-1", "docs-2"]);
+
+        let priv_send_err = handle_mcp_mail_send(
+            &state,
+            "sess_docs_1",
+            &json!({ "to": "secret-box", "body": "probe" }),
+        )
+        .await
+        .expect_err("non-private mail_send to private mailbox under Privacy Mode must be refused");
+        assert!(priv_send_err.contains("is not registered and has no existing mailbox folder"), "{priv_send_err}");
+
+        // Paused private/unresolvable mailbox under Privacy Mode MUST also return the generic
+        // not-registered error (never leaking "is paused" before the Privacy Mode guard!).
+        let priv_paused_err = handle_mcp_mail_send(
+            &state,
+            "sess_docs_1",
+            &json!({ "to": "paused-box", "body": "probe paused" }),
+        )
+        .await
+        .expect_err("unresolvable paused mailbox under Privacy Mode must not leak paused status");
+        assert!(
+            priv_paused_err.contains("is not registered and has no existing mailbox folder")
+                && !priv_paused_err.contains("is paused"),
+            "{priv_paused_err}"
+        );
+
+        // Negative-control sandbox check: agent sessions pass `mailbox_dir = None`, which denies
+        // raw filesystem writes into the mail folder (whereas passing `Some(mail_dir)` would allow it).
+        // Placed under `target/` rather than `/tmp` since `/tmp` is a standard OS temp RW root.
+        let home_fake = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!("pioneer-mb-sb-neg-{}-{}", std::process::id(), crate::now_ms()));
+        let mb_fake = home_fake.join("agent-mailbox");
+        let proj_fake = home_fake.join("proj");
+        std::fs::create_dir_all(&mb_fake).unwrap();
+        std::fs::create_dir_all(&proj_fake).unwrap();
+        let prof_no_mb = crate::sandbox::SandboxProfile::for_session(&proj_fake, &[], &[], &[], None, &[], &[], &home_fake);
+        let prof_with_mb = crate::sandbox::SandboxProfile::for_session(&proj_fake, &[], &[], &[], Some(&mb_fake), &[], &[], &home_fake);
+        assert!(!prof_no_mb.allows_write(&mb_fake.join("to-docs-2/forged.md")), "gateway-owned mailbox must not be writable by agent sandbox");
+        assert!(prof_with_mb.allows_write(&mb_fake.join("to-docs-2/forged.md")), "negative control: passing mailbox_dir would have allowed raw writes");
+        let _ = std::fs::remove_dir_all(&home_fake);
+
+        // Strict-Team caller calling `mail_list` sees ONLY same-team / approved-consultant mailboxes!
+        let _ = std::fs::remove_dir_all(&root);
+        let (root2, state2) = make_comms_host("strictlist", true);
+        let (sess_lead_a, _sess_dev_a, _sess_sec_b, _team_a, _team_b) = seed_two_teams(&state2);
+        {
+            let mut r = state2.mail.lock().unwrap();
+            for (mb, sid, aid) in [
+                ("lead-a", "sess_lead_a", "agt_lead_a"),
+                ("dev-a", "sess_dev_a", "agt_dev_a"),
+                ("sec-b", "sess_sec_b", "agt_sec_b"),
+            ] {
+                r.mailboxes.push(mk_box(mb, sid, vec![], Some(aid), false));
+            }
+        }
+        let (_, strict_list) = handle_mcp_mail_list(&state2, &sess_lead_a)
+            .await
+            .expect("strict-team mail_list must succeed");
+        let strict_names: Vec<&str> = strict_list["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(strict_names, vec!["dev-a", "lead-a"], "unlinked outside mailbox sec-b must be hidden from strict-team caller");
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

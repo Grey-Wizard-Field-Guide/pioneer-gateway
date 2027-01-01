@@ -42,7 +42,7 @@ impl ProjectHandle {
             .as_str();
         let stamp = store::stamp(&self.project_dir)?;
         let (seq, ratings) = store::read(&self.project_dir, p)?;
-        let ratings = Arc::new(store::rebuild(&self.project_dir, &ratings)?);
+        let ratings = Arc::new(ratings);
         let mut history = graph::History::default();
         history.apply(&self.log.read_all()?, p)?;
         self.priorities = Some(Cache {
@@ -98,10 +98,9 @@ impl ProjectHandle {
     pub(super) fn save_rating(&mut self, e: Event) -> Result<Arc<Ratings>, StatusCode> {
         let mut cache = self.priorities.take().ok_or(DOWN)?;
         let dir = &self.project_dir;
-        // If durable append or projection fails, the snapshot stays unavailable
+        // If durable append or the stamp check fails, the snapshot stays unavailable
         // until sync_all or a restart rebuilds it from the authoritative log.
         store::append(dir, &e).map_err(|_| DOWN)?;
-        store::project(dir, &e).map_err(|_| DOWN)?;
         cache.stamp = store::stamp(dir).map_err(|_| DOWN)?;
         cache.seq = e.seq;
         Arc::make_mut(&mut cache.ratings).insert((e.kind.clone(), e.id.clone()), e);
@@ -221,7 +220,6 @@ mod tests {
         fs::rename(&backup, &segment).unwrap();
         drop(app);
         drop(s);
-        fs::remove_file(root.join("index.sqlite")).unwrap();
         let s = load();
         let get = || router(s.clone()).oneshot(Request::get(&detail).body(Body::empty()).unwrap());
         assert_eq!(data(get().await.unwrap()).await, saved);

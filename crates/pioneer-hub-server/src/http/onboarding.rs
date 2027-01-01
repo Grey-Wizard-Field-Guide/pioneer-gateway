@@ -308,10 +308,7 @@ pub(super) async fn create(
     }
     let open = |dir: &Path| -> Result<ProjectHandle, ServerError> {
         let log = EventLog::open(dir)?;
-        let projection = SqliteProjectionStore::open_with_schema_version(
-            dir.join("index.sqlite"),
-            state.projection_schema_version,
-        )?;
+        let projection = MemoryProjectionStore::new(state.projection_schema_version);
         projection.sync_from_log(&log)?;
         let dataset = projection.load_dataset()?;
         validate_dataset(&dataset)?;

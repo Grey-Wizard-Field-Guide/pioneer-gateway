@@ -374,6 +374,28 @@ pub struct ProjectSccachePool {
     slots: Mutex<BTreeMap<String, ProjectDaemonSlot>>,
 }
 
+/// Canonical sanitizer for per-session `sccache` scratch directory names under
+/// `<cache>/p/<8hex>/tmp/<skey>`. Shared by `ProjectSccachePool::attach_session` and
+/// `sandbox::model::is_gateway_sccache_tmp_dir` so creation and sandbox carve-out never diverge.
+pub(crate) fn sanitize_sccache_session_key(session_key: &str) -> String {
+    let safe: String = session_key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if safe.is_empty() { "sess".to_owned() } else { safe }
+}
+
+/// Strict validator matching every key [`sanitize_sccache_session_key`] can produce (and refusing
+/// empty strings, `.`, `..`, path separators, or oversized names).
+pub(crate) fn is_valid_sccache_session_key(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl ProjectSccachePool {
     /// Initialize the pool under `<cache_root>` (typically `<data_dir>/cache`, where `<data_dir>`
     /// is the parent of `state_dir`), creating isolated read-only `empty-home` and `empty-sccache.conf`,
@@ -562,13 +584,27 @@ impl ProjectSccachePool {
         // (`0700`) so sibling sessions of the same project never share temp files, while the
         // project's confined daemon (which has RW on `<tmp_dir>`) can still write `rustc` scratch
         // outputs for whichever session sent the compile request.
-        let safe_skey: String = session_key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(48)
-            .collect();
-        let sess_tmp_dir = tmp_dir.join(if safe_skey.is_empty() { "sess" } else { &safe_skey });
-        let _ = fs::create_dir_all(&sess_tmp_dir);
+        let safe_skey = sanitize_sccache_session_key(session_key);
+        let sess_tmp_dir = tmp_dir.join(&safe_skey);
+        match fs::create_dir(&sess_tmp_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&sess_tmp_dir)
+                    .map_err(|err| format!("stat sccache session tmp {}: {err}", sess_tmp_dir.display()))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing non-directory/symlink sccache session tmp {}",
+                        sess_tmp_dir.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "create sccache session tmp {}: {e}",
+                    sess_tmp_dir.display()
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1002,7 +1038,7 @@ impl ProjectSccachePool {
                 path: tmp_dir.to_path_buf(),
                 access: DiskAccess::READ_WRITE,
                 is_temp_root: true, // strip FS_RESOLVE_UNIX on compile temp dir too
-                no_symlinks: false,
+                no_symlinks: true,
             });
         }
 

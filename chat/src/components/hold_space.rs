@@ -51,6 +51,49 @@ pub(super) enum DocKey {
     Lost,
 }
 
+/// A keyboard event handed from the page listener to the universal non-composer field dictation
+/// controller (`dictation-everywhere`).
+pub(super) enum FieldKey {
+    /// Configured push-to-talk hotkey pressed while focused in an eligible non-composer field.
+    ChordStart { el: web_sys::Element, now: f64, hotkey_label: String },
+    /// Main key repeat while holding configured hotkey.
+    ChordDown,
+    /// Main key `keyup` (debounced 40 ms for Wayland repeats).
+    ChordKeyUp,
+    /// Modifier released (immediate stop).
+    ChordModifierUp,
+    /// Bare `Space` held for `220 ms` inside an eligible non-composer field.
+    SpaceHoldStart { el: web_sys::Element, now: f64 },
+    /// Repeat `Space` while holding Space inside a field.
+    SpaceHoldDown,
+    /// `Space` released after Space-hold dictation started.
+    SpaceHoldUp,
+    /// `Escape`: cancel and discard active field dictation.
+    Esc,
+    /// Window lost focus or became hidden.
+    Lost,
+}
+
+/// Singleton hook for universal default-in dictation across all non-composer text fields.
+pub(super) struct FieldHook {
+    pub enabled: Rc<Cell<bool>>,
+    pub dictation_on: Rc<Cell<bool>>,
+    pub hotkey: Rc<RefCell<DictationHotkey>>,
+    pub instant_space: Rc<Cell<bool>>,
+    pub holding: Rc<Cell<bool>>,
+    pub listening: Rc<Cell<bool>>,
+    pub send: Box<dyn Fn(FieldKey)>,
+}
+
+struct PendingSpaceHold {
+    seq: u64,
+    el: web_sys::Element,
+    deferred_space_replace: bool,
+    orig: String,
+    sel_start: usize,
+    sel_end: usize,
+}
+
 /// One composer, as the page's listener sees it.
 pub(super) struct Entry {
     /// Its pane (`data-pane`); empty: the page's `main`.
@@ -81,15 +124,24 @@ struct Page {
     installed: Cell<bool>,
     /// The element last under the pointer and where (client px); none once it left the window.
     pointer: RefCell<Option<(web_sys::Element, f64, f64)>>,
-    /// Active Trigger A chord holder: `(entry_id, hotkey_snapshot)`.
-    active_chord: RefCell<Option<(u64, DictationHotkey)>>,
+    /// Active Trigger A chord holder: `(entry_id, hotkey_snapshot, main_key_up)`.
+    active_chord: RefCell<Option<(u64, DictationHotkey, bool)>>,
     /// Active Trigger B unfocused Space holder: `entry_id`.
     active_instant: Cell<Option<u64>>,
-    /// Suppress trailing `Space` repeats after modifier-first release of a `… + Space` chord.
+    /// Suppress trailing bare `Space` repeats after modifier-first release of a `… + Space` chord.
     swallow_trailing_space: Cell<bool>,
     swallow_seq: Cell<u64>,
     /// True while `Settings › Dictation` custom chord recorder is actively listening (Lock-In #1).
     recording_hotkey: Cell<bool>,
+    /// Optional singleton universal non-composer field dictation hook (`dictation-everywhere`).
+    field_hook: RefCell<Option<(u64, Rc<FieldHook>)>>,
+    /// Active Trigger A chord on a non-composer field: `(hotkey_snapshot, main_key_up)`.
+    active_field_chord: RefCell<Option<(DictationHotkey, bool)>>,
+    /// Active `220 ms` Space-hold dictation on a non-composer field.
+    active_field_space: Cell<bool>,
+    /// Pending `220 ms` Space-hold warmup inside a non-composer field.
+    pending_field_space: RefCell<Option<PendingSpaceHold>>,
+    field_space_seq: Cell<u64>,
 }
 
 thread_local! {
@@ -99,6 +151,83 @@ thread_local! {
 /// Called by `Settings › Dictation` while the custom shortcut recorder is listening (Lock-In #1).
 pub fn set_recording_hotkey(active: bool) {
     PAGE.with(|p| p.recording_hotkey.set(active));
+}
+
+/// Register the universal non-composer field dictation hook (`dictation-everywhere`).
+pub(super) fn register_field_hook(hook: FieldHook) -> u64 {
+    PAGE.with(|p| {
+        if !p.installed.get() {
+            p.installed.set(true);
+            install(p.clone());
+        }
+        let id = p.next.get() + 1;
+        p.next.set(id);
+        *p.field_hook.borrow_mut() = Some((id, Rc::new(hook)));
+        id
+    })
+}
+
+pub(super) fn unregister_field_hook(id: u64) {
+    PAGE.with(|p| {
+        if p.field_hook.borrow().as_ref().is_some_and(|(hid, _)| *hid == id) {
+            *p.field_hook.borrow_mut() = None;
+            *p.active_field_chord.borrow_mut() = None;
+            p.active_field_space.set(false);
+            *p.pending_field_space.borrow_mut() = None;
+            p.field_space_seq.set(p.field_space_seq.get().wrapping_add(1));
+        }
+    });
+}
+
+/// Attach keydown/keyup + blur/pagehide listeners to a marked same-origin Pioneer App iframe
+/// document (e.g. embedded Pioneer Hub) so configured dictation hotkeys and hold-Space work inside
+/// embedded apps, while never touching main-page composers and always ending holds on frame blur
+/// or navigation (zero hot mic).
+pub(super) fn attach_subdocument(subdoc: &web_sys::Document) {
+    let Some(root) = subdoc.document_element() else { return };
+    if root.has_attribute("data-pioneer-dict-attached") {
+        return;
+    }
+    let _ = root.set_attribute("data-pioneer-dict-attached", "yes");
+    PAGE.with(|p| {
+        if !p.installed.get() {
+            p.installed.set(true);
+            install(p.clone());
+        }
+        for kind in ["keydown", "keyup"] {
+            let p_c = p.clone();
+            let d_c = subdoc.clone();
+            let down = kind == "keydown";
+            let cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
+                if !ev.is_trusted() || p_c.recording_hotkey.get() {
+                    return;
+                }
+                if !p_c.field_hook.borrow().as_ref().is_some_and(|(_, h)| h.enabled.get()) {
+                    return;
+                }
+                // Subdocument keys ONLY drive universal field dictation (`subdocument = true`),
+                // never main-page composer triggers or `panes_under`.
+                handle_fast_key(&p_c, &d_c, &[], down, &ev, true);
+            });
+            let f = cb.into_js_value();
+            let _ = subdoc.add_event_listener_with_callback_and_bool(kind, f.unchecked_ref(), true);
+        }
+        if let Some(frame_win) = subdoc.default_view() {
+            for kind in ["blur", "pagehide"] {
+                let p_b = p.clone();
+                let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+                    clear_transient_state(&p_b);
+                    if let Some((_, fh)) = p_b.field_hook.borrow().clone() {
+                        if fh.holding.get() || fh.listening.get() {
+                            (fh.send)(FieldKey::Lost);
+                        }
+                    }
+                });
+                let f = cb.into_js_value();
+                let _ = frame_win.add_event_listener_with_callback(kind, f.unchecked_ref());
+            }
+        }
+    });
 }
 
 /// Put a composer on the page's list (the listener is made with the first); its id takes it off ([`unregister`]).
@@ -118,7 +247,7 @@ pub(super) fn register(e: Entry) -> u64 {
 pub(super) fn unregister(id: u64) {
     PAGE.with(|p| {
         p.entries.borrow_mut().retain(|(i, _)| *i != id);
-        if p.active_chord.borrow().as_ref().is_some_and(|(cid, _)| *cid == id) {
+        if p.active_chord.borrow().as_ref().is_some_and(|(cid, _, _)| *cid == id) {
             *p.active_chord.borrow_mut() = None;
         }
         if p.active_instant.get() == Some(id) {
@@ -133,6 +262,10 @@ fn clear_transient_state(p: &Page) {
     p.swallow_seq.set(p.swallow_seq.get().wrapping_add(1));
     *p.active_chord.borrow_mut() = None;
     p.active_instant.set(None);
+    *p.active_field_chord.borrow_mut() = None;
+    p.active_field_space.set(false);
+    *p.pending_field_space.borrow_mut() = None;
+    p.field_space_seq.set(p.field_space_seq.get().wrapping_add(1));
 }
 
 /// Whether a composer is still on the list (one taken off while a key was handed out gets nothing more).
@@ -321,15 +454,16 @@ fn install(p: Rc<Page>) {
                 return;
             }
             let entries: Vec<(u64, Rc<Entry>)> = p.entries.borrow().clone();
-            if entries.is_empty() {
+            let has_field_hook = p.field_hook.borrow().as_ref().is_some_and(|(_, h)| h.enabled.get());
+            if entries.is_empty() && !has_field_hook {
                 return;
             }
-            let fast_start = entries.iter().any(|(_, e)| e.fast_start.get());
+            let fast_start = has_field_hook || entries.iter().any(|(_, e)| e.fast_start.get());
             if !fast_start {
                 handle_legacy_key(&p, &d, &entries, down, &ev);
                 return;
             }
-            handle_fast_key(&p, &d, &entries, down, &ev);
+            handle_fast_key(&p, &d, &entries, down, &ev, false);
         });
         let f = cb.into_js_value();
         let _ = doc.add_event_listener_with_callback_and_bool(kind, f.unchecked_ref(), true);
@@ -343,6 +477,11 @@ fn install(p: Rc<Page>) {
             for (id, e) in &entries {
                 if e.holding.get() && listed(&p, *id) {
                     (e.send)(DocKey::Lost);
+                }
+            }
+            if let Some((_, fh)) = p.field_hook.borrow().clone() {
+                if fh.holding.get() {
+                    (fh.send)(FieldKey::Lost);
                 }
             }
         });
@@ -360,6 +499,11 @@ fn install(p: Rc<Page>) {
                 for (id, e) in &entries {
                     if e.holding.get() && listed(&p, *id) {
                         (e.send)(DocKey::Lost);
+                    }
+                }
+                if let Some((_, fh)) = p.field_hook.borrow().clone() {
+                    if fh.holding.get() || fh.listening.get() {
+                        (fh.send)(FieldKey::Lost);
                     }
                 }
             }
@@ -442,23 +586,36 @@ fn handle_legacy_key(
 }
 
 /// Fast-start Flag-ON handler: Trigger A (configured push-to-talk hotkey) + Trigger B (opt-out
-/// instant unfocused bare `Space`) + Lock-In #1 swallow/reset guarantees.
+/// instant unfocused bare `Space`) + Universal non-composer field dictation (`dictation-everywhere`)
+/// + Lock-In #1 swallow/reset guarantees + rapid follow-up hotkey recovery.
 fn handle_fast_key(
     p: &Rc<Page>,
     d: &web_sys::Document,
     entries: &[(u64, Rc<Entry>)],
     down: bool,
     ev: &web_sys::KeyboardEvent,
+    subdocument: bool,
 ) {
     let code = ev.code();
     let key = ev.key();
     let is_space = code == "Space" || key == " ";
     let is_esc = code == "Escape" || key == "Escape";
+    let field_hook = p.field_hook.borrow().as_ref().map(|(_, h)| h.clone());
 
-    // Lock-In #1: Escape ALWAYS resets `swallow_trailing_space` and cancels any page-held dictation.
+    let configured_hk: Option<DictationHotkey> = entries
+        .first()
+        .map(|(_, e)| e.hotkey.borrow().clone())
+        .or_else(|| field_hook.as_ref().map(|fh| fh.hotkey.borrow().clone()));
+
+    // Lock-In #1: Escape ALWAYS resets `swallow_trailing_space` and cancels any active dictation
+    // (including click-started field dictation so Esc cancels recording without closing modals).
     if is_esc && down {
+        let field_active = field_hook.as_ref().is_some_and(|fh| fh.holding.get() || fh.listening.get());
         let had_hold = p.active_chord.borrow().is_some()
             || p.active_instant.get().is_some()
+            || p.active_field_chord.borrow().is_some()
+            || p.active_field_space.get()
+            || field_active
             || entries.iter().any(|(_, e)| e.holding.get());
         clear_transient_state(p);
         if had_hold {
@@ -469,14 +626,31 @@ fn handle_fast_key(
                     (e.send)(DocKey::Esc);
                 }
             }
+            if let Some(fh) = field_hook.as_ref() {
+                if fh.holding.get() || fh.listening.get() {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    (fh.send)(FieldKey::Esc);
+                }
+            }
         }
         return;
     }
 
-    // Swallow trailing Space repeats after a modifier-first release of a `… + Space` chord so
-    // zero stray spaces ever spill into a focused `<textarea>`.
+    // Swallow trailing bare Space repeats after a modifier-first release of a `… + Space` chord so
+    // zero stray spaces ever spill into a focused field, while NEVER swallowing a rapid follow-up
+    // configured hotkey press (e.g., `Ctrl + Space` pressed immediately while still transcribing).
     if p.swallow_trailing_space.get() {
-        if is_space {
+        let matches_hk = configured_hk.as_ref().is_some_and(|hk| matches_hotkey_down(hk, ev));
+        if crate::field_dictation::should_swallow_trailing_space_event(
+            is_space,
+            down,
+            ev.ctrl_key(),
+            ev.alt_key(),
+            ev.shift_key(),
+            ev.meta_key(),
+            matches_hk,
+        ) {
             ev.prevent_default();
             ev.stop_propagation();
             let seq = p.swallow_seq.get().wrapping_add(1);
@@ -492,7 +666,7 @@ fn handle_fast_key(
             }
             return;
         } else if down && !is_pure_modifier_code(&code) {
-            // User already moved on to type another key.
+            // User already moved on to a new hotkey press or another key: clear swallow at once.
             p.swallow_trailing_space.set(false);
             p.swallow_seq.set(p.swallow_seq.get().wrapping_add(1));
         }
@@ -500,24 +674,29 @@ fn handle_fast_key(
 
     let now = js_sys::Date::now();
 
-    // 1. Continue or end an active Trigger A chord.
+    // 1a. Continue or end an active Trigger A chord on a chat composer.
     let active_chord = p.active_chord.borrow().clone();
-    if let Some((cid, hk)) = active_chord {
+    if let Some((cid, hk, main_key_up)) = active_chord {
         match find_entry(entries, cid).filter(|e| e.holding.get()) {
             Some(e) => {
                 if code == hk.code {
                     ev.prevent_default();
                     ev.stop_propagation();
                     if down {
+                        if let Some(slot) = p.active_chord.borrow_mut().as_mut() {
+                            slot.2 = false;
+                        }
                         (e.send)(DocKey::ChordDown(now));
                     } else {
+                        if let Some(slot) = p.active_chord.borrow_mut().as_mut() {
+                            slot.2 = true;
+                        }
                         (e.send)(DocKey::ChordKeyUp);
                     }
                     return;
-                }
-                if !down && is_hotkey_modifier_code(&hk, &code) {
+                } else if !down && is_hotkey_modifier_code(&hk, &code) {
                     *p.active_chord.borrow_mut() = None;
-                    if hk.code == "Space" {
+                    if crate::field_dictation::should_arm_trailing_space_swallow(&hk.code, main_key_up) {
                         p.swallow_trailing_space.set(true);
                         let seq = p.swallow_seq.get().wrapping_add(1);
                         p.swallow_seq.set(seq);
@@ -536,6 +715,111 @@ fn handle_fast_key(
             }
             None => {
                 *p.active_chord.borrow_mut() = None;
+            }
+        }
+    }
+
+    // 1b. Continue or end an active Trigger A chord on a non-composer field (`dictation-everywhere`).
+    let active_field_chord = p.active_field_chord.borrow().clone();
+    if let Some((hk, main_key_up)) = active_field_chord {
+        match field_hook.as_ref().filter(|fh| fh.holding.get()) {
+            Some(fh) => {
+                if code == hk.code {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    if down {
+                        if let Some(slot) = p.active_field_chord.borrow_mut().as_mut() {
+                            slot.1 = false;
+                        }
+                        (fh.send)(FieldKey::ChordDown);
+                    } else {
+                        if let Some(slot) = p.active_field_chord.borrow_mut().as_mut() {
+                            slot.1 = true;
+                        }
+                        (fh.send)(FieldKey::ChordKeyUp);
+                    }
+                    return;
+                } else if !down && is_hotkey_modifier_code(&hk, &code) {
+                    *p.active_field_chord.borrow_mut() = None;
+                    if crate::field_dictation::should_arm_trailing_space_swallow(&hk.code, main_key_up) {
+                        p.swallow_trailing_space.set(true);
+                        let seq = p.swallow_seq.get().wrapping_add(1);
+                        p.swallow_seq.set(seq);
+                        let p_safe = p.clone();
+                        wasm_bindgen_futures::spawn_local(async move {
+                            crate::clock::sleep_ms(1200).await;
+                            if p_safe.swallow_seq.get() == seq {
+                                p_safe.swallow_trailing_space.set(false);
+                            }
+                        });
+                    }
+                    (fh.send)(FieldKey::ChordModifierUp);
+                    return;
+                }
+            }
+            None => {
+                *p.active_field_chord.borrow_mut() = None;
+            }
+        }
+    }
+
+    // 1c. Continue or end an active 220 ms Space-hold on a non-composer field.
+    if p.active_field_space.get() {
+        match field_hook.as_ref().filter(|fh| fh.holding.get()) {
+            Some(fh) => {
+                if is_space {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    if down {
+                        (fh.send)(FieldKey::SpaceHoldDown);
+                    } else {
+                        p.active_field_space.set(false);
+                        (fh.send)(FieldKey::SpaceHoldUp);
+                    }
+                    return;
+                }
+            }
+            None => {
+                p.active_field_space.set(false);
+            }
+        }
+    }
+
+    // 1d. Cancel or complete a pending 220 ms Space-hold warmup inside a non-composer field.
+    if p.pending_field_space.borrow().is_some() {
+        if is_space && !down {
+            let pending = p.pending_field_space.borrow_mut().take();
+            p.field_space_seq.set(p.field_space_seq.get().wrapping_add(1));
+            if let Some(pend) = pending {
+                if pend.deferred_space_replace && pend.el.is_connected() {
+                    let s = crate::dictation_queue::clamp_char_boundary(&pend.orig, pend.sel_start);
+                    let e = crate::dictation_queue::clamp_char_boundary(&pend.orig, pend.sel_end).max(s);
+                    let replaced = format!("{} {}", &pend.orig[..s], &pend.orig[e..]);
+                    let next_caret = s + 1;
+                    crate::field_dictation::write_field_value(&pend.el, &replaced, next_caret, next_caret, Some(" "));
+                }
+            }
+            return;
+        } else if is_space && down {
+            // Suppress repeated spaces during the 220 ms hold warmup window.
+            ev.prevent_default();
+            return;
+        } else if down {
+            // Key rollover onto another key cancels warmup immediately.
+            let pending = p.pending_field_space.borrow_mut().take();
+            p.field_space_seq.set(p.field_space_seq.get().wrapping_add(1));
+            if let Some(pend) = pending {
+                let printable = !ev.ctrl_key()
+                    && !ev.alt_key()
+                    && !ev.meta_key()
+                    && (key.chars().count() == 1 || key == "Enter" || key == "Tab");
+                if pend.deferred_space_replace && printable && pend.el.is_connected() {
+                    let s = crate::dictation_queue::clamp_char_boundary(&pend.orig, pend.sel_start);
+                    let e = crate::dictation_queue::clamp_char_boundary(&pend.orig, pend.sel_end).max(s);
+                    let replaced = format!("{} {}", &pend.orig[..s], &pend.orig[e..]);
+                    let next_caret = s + 1;
+                    crate::field_dictation::write_field_value(&pend.el, &replaced, next_caret, next_caret, Some(" "));
+                }
             }
         }
     }
@@ -562,11 +846,15 @@ fn handle_fast_key(
         return;
     }
 
-    let Some((_, sample)) = entries.first() else { return };
-    if !sample.dictation_on.get() {
+    let dictation_on = entries
+        .first()
+        .map(|(_, e)| e.dictation_on.get())
+        .or_else(|| field_hook.as_ref().map(|fh| fh.dictation_on.get()))
+        .unwrap_or(false);
+    if !dictation_on {
         return;
     }
-    let hk = sample.hotkey.borrow().clone();
+    let Some(hk) = configured_hk else { return };
 
     // 3. Trigger A — Configured Push-to-Talk Hotkey (`Ctrl + Space` default, `0 ms` hold delay).
     if matches_hotkey_down(&hk, ev) {
@@ -584,12 +872,27 @@ fn handle_fast_key(
             ev.prevent_default();
             ev.stop_propagation();
             e.holding.set(true);
-            *p.active_chord.borrow_mut() = Some((*id, hk));
+            *p.active_chord.borrow_mut() = Some((*id, hk, false));
             (e.send)(DocKey::ChordStart { now, in_box: true });
             return;
         }
-        // (2) Outside a chat composer: do not trigger if a modal/dialog/Studio-Floor/shielded-display is open.
-        if page_has_blocking_overlay(d) {
+        // (1b) Universal default-in field dictation (`dictation-everywhere`): if focus is inside
+        // ANY eligible non-composer `<input>` or `<textarea>` (including modals, Agent Create/Edit,
+        // Settings, dialogs, and embedded Pioneer Apps), dictate directly into that field!
+        if let Some(fh) = field_hook.as_ref().filter(|fh| fh.enabled.get() && fh.dictation_on.get()) {
+            if let Some(active) = active_el.as_ref().filter(|a| crate::field_dictation::is_dictatable_element(a)) {
+                ev.prevent_default();
+                ev.stop_propagation();
+                let label = hk.kbd_label();
+                fh.holding.set(true);
+                *p.active_field_chord.borrow_mut() = Some((hk, false));
+                (fh.send)(FieldKey::ChordStart { el: active.clone(), now, hotkey_label: label });
+                return;
+            }
+        }
+        // (2) Outside a chat composer or dictatable field: subdocuments never trigger main-page
+        // composers, and top-page overlays block background composer triggers.
+        if subdocument || page_has_blocking_overlay(d) {
             return;
         }
         // Target focused live chat pane first (keyboard-only users never need to hover the mouse!).
@@ -624,15 +927,84 @@ fn handle_fast_key(
             ev.prevent_default();
             ev.stop_propagation();
             e.holding.set(true);
-            *p.active_chord.borrow_mut() = Some((id, hk));
+            *p.active_chord.borrow_mut() = Some((id, hk, false));
             (e.send)(DocKey::ChordStart { now, in_box: false });
         }
         return;
     }
 
+    // 3b. Trigger C for non-composer fields (`dictation-everywhere`): `220 ms` bare `Space` hold
+    // inside any focused eligible `<input>` or `<textarea>` (matching main composer ergonomics:
+    // fast taps type a normal space; holding 220 ms starts dictating at the caret / over selection).
+    if is_space
+        && !ev.ctrl_key()
+        && !ev.alt_key()
+        && !ev.meta_key()
+        && !ev.shift_key()
+        && !ev.is_composing()
+    {
+        if let Some(fh) = field_hook.as_ref().filter(|fh| fh.enabled.get() && fh.dictation_on.get() && fh.instant_space.get()) {
+            if let Some(active) = d.active_element().filter(|a| crate::field_dictation::is_dictatable_element(a)) {
+                if let Some(anc) = crate::field_dictation::read_field_anchor(&active) {
+                    let seq = p.field_space_seq.get().wrapping_add(1);
+                    p.field_space_seq.set(seq);
+                    let deferred_space_replace = anc.has_selection();
+                    if deferred_space_replace {
+                        // Preserve highlighted selection during the 220 ms hold warmup.
+                        ev.prevent_default();
+                    }
+                    *p.pending_field_space.borrow_mut() = Some(PendingSpaceHold {
+                        seq,
+                        el: active.clone(),
+                        deferred_space_replace,
+                        orig: anc.orig,
+                        sel_start: anc.start,
+                        sel_end: anc.end,
+                    });
+                    let p_t = p.clone();
+                    let fh_t = fh.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        crate::clock::sleep_ms(220).await;
+                        if p_t.field_space_seq.get() != seq {
+                            return;
+                        }
+                        let Some(pend) = p_t.pending_field_space.borrow_mut().take() else {
+                            return;
+                        };
+                        if pend.seq != seq || !pend.el.is_connected() || !fh_t.enabled.get() || !fh_t.dictation_on.get() {
+                            return;
+                        }
+                        // Strip the single warmup space if browser typed it (non-selection path).
+                        if !pend.deferred_space_replace {
+                            if let Some(cur_val) = crate::field_dictation::read_field_value(&pend.el) {
+                                let expected = format!("{} {}", &pend.orig[..pend.sel_start], &pend.orig[pend.sel_end..]);
+                                if cur_val == expected {
+                                    crate::field_dictation::write_field_value(
+                                        &pend.el,
+                                        &pend.orig,
+                                        pend.sel_start,
+                                        pend.sel_end,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        fh_t.holding.set(true);
+                        p_t.active_field_space.set(true);
+                        (fh_t.send)(FieldKey::SpaceHoldStart {
+                            el: pend.el,
+                            now: js_sys::Date::now(),
+                        });
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
     // 4. Trigger B — Instant Bare `Space` (`0 ms` hold delay) when NOT focused in a text box
-    //    (strictly opt-out via `dictation_instant_unfocused_space`).
-    if !entries.iter().any(|(_, e)| e.instant_unfocused_space.get()) {
+    //    (strictly opt-out via `dictation_instant_unfocused_space`; never fires from subdocuments).
+    if subdocument || !entries.iter().any(|(_, e)| e.instant_unfocused_space.get()) {
         return;
     }
     if !is_space || ev.ctrl_key() || ev.alt_key() || ev.meta_key() || ev.shift_key() || ev.is_composing() {

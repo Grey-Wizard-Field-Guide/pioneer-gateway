@@ -1,5 +1,4 @@
 use super::*;
-use crate::sqlite_ffi::{SqlParam::Text, SqliteConn};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -48,35 +47,6 @@ pub fn read(dir: &Path, p: &str) -> Result<(usize, Ratings), ServerError> {
     }
     Ok((seq, ratings))
 }
-fn upsert(db: &SqliteConn, e: &Event) -> Result<(), ServerError> {
-    db.execute(
-        "INSERT OR REPLACE INTO priority_ratings(project_id,kind,id,record) VALUES(?,?,?,?)",
-        &[
-            Text(&e.project_id),
-            Text(&e.kind),
-            Text(&e.id),
-            Text(&serde_json::to_string(e)?),
-        ],
-    )
-}
-
-// Only startup and explicit reconciliation rebuild the disposable table.
-// Seed the read snapshot from the rows that SQLite actually persisted.
-pub fn rebuild(dir: &Path, ratings: &Ratings) -> Result<Ratings, ServerError> {
-    let db = SqliteConn::open(&dir.join("index.sqlite"))?;
-    db.with_transaction(|db|{
-        db.execute_batch("CREATE TABLE IF NOT EXISTS priority_ratings(project_id TEXT,kind TEXT,id TEXT,record TEXT NOT NULL,PRIMARY KEY(project_id,kind,id)); DELETE FROM priority_ratings;")?;
-        for e in ratings.values(){upsert(db,e)?;}
-        db.query_map("SELECT record FROM priority_ratings",&[],|r|{
-            let e:Event=serde_json::from_str(&r.get_string(0)?)?;
-            Ok(((e.kind.clone(),e.id.clone()),e))
-        }).map(|rows|rows.into_iter().collect())
-    })
-}
-pub fn project(dir: &Path, e: &Event) -> Result<(), ServerError> {
-    upsert(&SqliteConn::open(&dir.join("index.sqlite"))?, e)
-}
-
 #[derive(PartialEq, Eq)]
 pub(super) struct Stamp(u64, u64, i64, i64);
 pub fn stamp(dir: &Path) -> Result<Option<Stamp>, ServerError> {

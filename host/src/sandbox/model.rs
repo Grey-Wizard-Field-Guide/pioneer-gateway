@@ -172,6 +172,37 @@ fn gateway_state_dirs() -> &'static RwLock<Vec<PathBuf>> {
     GATEWAY_STATE_DIRS.get_or_init(|| RwLock::new(Vec::new()))
 }
 
+/// Process-wide registry of active Gateway mailbox folders (`gateway.mailbox` / `PIONEER_CHAT_MAILBOX`)
+/// dynamically kernel-excluded so mailbox storage stays strictly Gateway-owned (agents use MCP
+/// `mail_list` / `mail_send`, never raw disk reads/writes or 1-click folder exceptions).
+static GATEWAY_MAIL_DIRS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn gateway_mail_dirs() -> &'static RwLock<Vec<PathBuf>> {
+    GATEWAY_MAIL_DIRS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Register the Gateway's active mailbox directory so it (and any ancestor directory that would
+/// expose it wholesale) is dynamically kernel-excluded across `SessionAccessModel`, `SandboxProfile`,
+/// project grants, and Folder Exceptions.
+pub fn register_gateway_mail_dir(mail_dir: &Path) {
+    if mail_dir.as_os_str().is_empty() {
+        return;
+    }
+    let resolved = resolve_path_strict(mail_dir);
+    if resolved == Path::new("/") || resolved == Path::new("/tmp") || resolved == Path::new("/var/tmp") {
+        return;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if resolved == resolve_path_strict(Path::new(&home)) {
+            return;
+        }
+    }
+    let mut dirs = gateway_mail_dirs().write().unwrap();
+    if !dirs.contains(&resolved) {
+        dirs.push(resolved);
+    }
+}
+
 /// Register the Gateway's active `state_dir` so it (and every file beneath it, such as
 /// `settings-key`, `ws-key`, `permissions.json`, and `services/`) is dynamically kernel-excluded
 /// across every `SessionAccessModel` and `SandboxProfile`.
@@ -257,6 +288,87 @@ fn is_gateway_agent_runtime_subdir(
     false
 }
 
+/// Validate a single per-launch runtime-session nonce directory name (`<state_dir>/runtime-sessions/<nonce>`).
+/// Fails closed on empty, overlong, `.`, `..`, path separators, or non-ASCII-safe characters.
+pub(crate) fn is_valid_runtime_session_nonce(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Check whether `resolved` is a single Gateway-owned per-launch runtime-session directory
+/// (`<state_dir>/runtime-sessions/<nonce>`), NEVER the parent `runtime-sessions/` directory
+/// and NEVER a deeper subpath. Only trusted Gateway-supplied `agent_ro_dirs` (`DiskAccess::READ`,
+/// strictly read-only) may use this narrow carve-out so Chat A is kernel-denied from reading
+/// Chat B's `<nonce>/sid` or mutating its own `sid`.
+pub(crate) fn is_gateway_runtime_session_dir(
+    resolved: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) -> bool {
+    let Some(fname) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_valid_runtime_session_nonce(fname) {
+        return false;
+    }
+    let Some(parent) = resolved.parent() else {
+        return false;
+    };
+    for sd in extra_state_dirs {
+        let sd_r = resolve_path_strict(sd);
+        if sd_r != Path::new("/") && sd_r != home_r && parent == sd_r.join("runtime-sessions") {
+            return true;
+        }
+    }
+    for base in [
+        ".pioneer/data/gateway/runtime-sessions",
+        ".pioneer/data/gateway/state/runtime-sessions",
+        ".local/share/pioneer-chat/prod/state/runtime-sessions",
+        ".local/share/pioneer-chat/test/state/runtime-sessions",
+    ] {
+        if parent == home_r.join(base) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether `path` targets a single per-launch runtime-session directory under a registered
+/// or standard Gateway `state_dir`.
+#[cfg(test)]
+pub(crate) fn is_gateway_runtime_session_dir_current(path: &Path, home: &Path) -> bool {
+    let resolved = resolve_path_strict(path);
+    let home_r = resolve_path_strict(home);
+    let extra = gateway_state_dirs().read().unwrap().clone();
+    is_gateway_runtime_session_dir(&resolved, &home_r, &extra)
+}
+
+/// Per-session explicit opt-ins (`security-postures-preview`), evaluated live on every permission
+/// check so withdrawal takes effect immediately without restarting the chat.
+/// `.mcp.json` and `.git/hooks` are unconditionally locked and never bypassed by any opt-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOptIns {
+    /// Allow reading/writing `.env*` and `.envrc` strictly inside the active project root.
+    pub project_env: bool,
+    /// Allow writing `.agents/` strictly inside the active project root (per-chat opt-in).
+    pub chat_agents_dir: bool,
+    /// Allow writing `.cargo/config.toml` strictly inside the active project root (per-chat opt-in).
+    pub chat_cargo_config: bool,
+}
+
+/// Return true if `folder` is a linked secondary git worktree (NOT the primary checkout).
+pub fn is_secondary_git_worktree(folder: &Path, home: &Path) -> bool {
+    let Some(git_common) = linked_worktree_git_common_dir(folder, home) else {
+        return false;
+    };
+    let folder_r = resolve_path_strict(folder);
+    let primary_root = git_common.parent().map(resolve_path_strict);
+    primary_root.as_deref() != Some(folder_r.as_path())
+}
+
 /// Check whether `name` matches our strict per-session cache directory pattern
 /// (`<pid>-<8 lowercase hex>`).
 pub(crate) fn is_valid_session_cache_dirname(name: &str) -> bool {
@@ -320,6 +432,163 @@ fn is_gateway_session_cache_dir(
         }
     }
     false
+}
+
+fn gateway_cache_roots(home_r: &Path, extra_state_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for sd in extra_state_dirs {
+        let sd_r = resolve_path_strict(sd);
+        if sd_r != Path::new("/") && sd_r != home_r {
+            let cache_r = cache_dir_for_state_dir(&sd_r);
+            if !roots.contains(&cache_r) {
+                roots.push(cache_r);
+            }
+        }
+    }
+    for base in [
+        ".pioneer/data/cache",
+        ".local/share/pioneer-chat/prod/cache",
+        ".local/share/pioneer-chat/test/cache",
+        ".local/share/pioneer-chat/proto/cache",
+    ] {
+        let cache_r = home_r.join(base);
+        if !roots.contains(&cache_r) {
+            roots.push(cache_r);
+        }
+    }
+    roots
+}
+
+fn is_lower_hex_8(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_real_dir_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_real_file_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Return true if `raw` (or one of its immediate ancestors inside a kernel-excluded Gateway root)
+/// is a symlink — preventing a symlink planted under `<cache>/p/<hash>/tmp/<key>` or
+/// `<cache>/empty-sccache.conf` from resolving outside `<cache>` and bypassing the exclusion gate.
+fn is_symlink_inside_excluded_root(
+    raw: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) -> bool {
+    let mut cur = Some(raw);
+    while let Some(p) = cur {
+        if let Ok(m) = std::fs::symlink_metadata(p)
+            && m.file_type().is_symlink()
+        {
+            if let Some(parent) = p.parent() {
+                let parent_r = resolve_path_strict(parent);
+                if is_kernel_excluded_secret_root_with_state(&parent_r, home_r, extra_state_dirs)
+                    .is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// Check whether `resolved` (and un-resolved `raw`) is a single Gateway-owned per-session
+/// `sccache` compile scratch directory (`<cache>/p/<8-lowercase-hex>/tmp/<safe_session_key>`),
+/// with exact depth, no symlinks at `<key>`, `tmp`, `<hash8>`, or `p`, and key validated by
+/// `sccache_pool::is_valid_sccache_session_key`. Never matches `cache/`, `p/`, `<hash8>/`,
+/// `<hash8>/d`, `<hash8>/tmp/`, or subpaths deeper than `<key>`.
+/// Only trusted Gateway-supplied `AccessTier::RuntimeRw && is_agent_runtime` rules may use this.
+fn is_gateway_sccache_tmp_dir(
+    raw: &Path,
+    resolved: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) -> bool {
+    // Refuse symlinks on `<key>`, `tmp`, `<hash8>`, or `p` on BOTH raw and resolved paths.
+    for candidate in [raw, resolved] {
+        let Some(tmp_dir) = candidate.parent() else {
+            return false;
+        };
+        let Some(hash_dir) = tmp_dir.parent() else {
+            return false;
+        };
+        let Some(p_dir) = hash_dir.parent() else {
+            return false;
+        };
+        if !is_real_dir_nofollow(candidate)
+            || !is_real_dir_nofollow(tmp_dir)
+            || !is_real_dir_nofollow(hash_dir)
+            || !is_real_dir_nofollow(p_dir)
+        {
+            return false;
+        }
+    }
+    let Some(key_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !crate::sccache_pool::is_valid_sccache_session_key(key_name) {
+        return false;
+    }
+    let Some(tmp_dir) = resolved.parent() else {
+        return false;
+    };
+    if tmp_dir.file_name().and_then(|n| n.to_str()) != Some("tmp") {
+        return false;
+    }
+    let Some(hash_dir) = tmp_dir.parent() else {
+        return false;
+    };
+    let Some(hash_name) = hash_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_lower_hex_8(hash_name) {
+        return false;
+    }
+    let Some(p_dir) = hash_dir.parent() else {
+        return false;
+    };
+    if p_dir.file_name().and_then(|n| n.to_str()) != Some("p") {
+        return false;
+    }
+    let Some(cache_dir) = p_dir.parent() else {
+        return false;
+    };
+    gateway_cache_roots(home_r, extra_state_dirs)
+        .iter()
+        .any(|c| c == cache_dir)
+}
+
+/// Check whether `resolved` (and un-resolved `raw`) is the Gateway's exact read-only
+/// `<cache>/empty-sccache.conf` regular file (never a symlink, never its parent `cache/` dir).
+/// Only trusted Gateway-supplied `AccessTier::ReadOnly && is_agent_runtime && !write` rules may use this.
+fn is_gateway_sccache_empty_conf(
+    raw: &Path,
+    resolved: &Path,
+    home_r: &Path,
+    extra_state_dirs: &[PathBuf],
+) -> bool {
+    if !is_real_file_nofollow(raw) || !is_real_file_nofollow(resolved) {
+        return false;
+    }
+    if resolved.file_name().and_then(|n| n.to_str()) != Some("empty-sccache.conf") {
+        return false;
+    }
+    let Some(parent) = resolved.parent() else {
+        return false;
+    };
+    gateway_cache_roots(home_r, extra_state_dirs)
+        .iter()
+        .any(|c| c == parent)
 }
 
 /// Check whether `resolved` is the Gateway's read-only runtime shim directory
@@ -484,10 +753,12 @@ pub(crate) fn is_gateway_agent_runtime_subdir_current(path: &Path, home: &Path) 
 }
 
 /// Check whether `resolved` targets a kernel-excluded secret root (including dynamically
-/// registered Gateway `state_dir`s and packaged `~/.pioneer` secret/state paths).
+/// registered Gateway `state_dir`s, active Gateway mailbox directories, and packaged `~/.pioneer`
+/// secret/state paths).
 pub fn is_kernel_excluded_secret_root(resolved: &Path, home: &Path) -> Option<String> {
     let extra = gateway_state_dirs().read().unwrap().clone();
-    is_kernel_excluded_secret_root_with_state(resolved, home, &extra)
+    let mail_dirs = gateway_mail_dirs().read().unwrap().clone();
+    is_kernel_excluded_secret_root_with_state_and_mail(resolved, home, &extra, &mail_dirs)
 }
 
 /// Pure variant of [`is_kernel_excluded_secret_root`] taking explicit `extra_state_dirs`
@@ -496,6 +767,17 @@ pub fn is_kernel_excluded_secret_root_with_state(
     resolved: &Path,
     home: &Path,
     extra_state_dirs: &[PathBuf],
+) -> Option<String> {
+    let mail_dirs = gateway_mail_dirs().read().unwrap().clone();
+    is_kernel_excluded_secret_root_with_state_and_mail(resolved, home, extra_state_dirs, &mail_dirs)
+}
+
+/// Pure variant taking explicit `extra_state_dirs` and `extra_mail_dirs` for deterministic testing.
+pub fn is_kernel_excluded_secret_root_with_state_and_mail(
+    resolved: &Path,
+    home: &Path,
+    extra_state_dirs: &[PathBuf],
+    extra_mail_dirs: &[PathBuf],
 ) -> Option<String> {
     let resolved_owned = resolve_path_strict(resolved);
     let resolved = resolved_owned.as_path();
@@ -530,6 +812,20 @@ pub fn is_kernel_excluded_secret_root_with_state(
             let cache_r = cache_dir_for_state_dir(&sd_r);
             if resolved == cache_r || resolved.starts_with(&cache_r) {
                 return Some("pioneer gateway cache directory".into());
+            }
+        }
+    }
+    // Dynamic Gateway mailbox directory exclusion: raw mailbox storage is strictly Gateway-owned
+    // (agents use MCP `mail_list` / `mail_send`), so neither the folder nor an ancestor above it
+    // may be granted via project root, linked folder, or Folder Exception.
+    for md in extra_mail_dirs {
+        let md_r = resolve_path_strict(md);
+        if md_r != Path::new("/") && md_r != home_r {
+            if resolved == md_r || resolved.starts_with(&md_r) {
+                return Some("pioneer gateway mailbox directory".into());
+            }
+            if !is_std_temp_root && md_r.starts_with(resolved) {
+                return Some("ancestor of pioneer gateway mailbox directory".into());
             }
         }
     }
@@ -573,6 +869,8 @@ pub fn is_kernel_excluded_secret_root_with_state(
             || rel_s.starts_with(".pioneer/data/models/")
             || rel_s == ".pioneer/data/cache"
             || rel_s.starts_with(".pioneer/data/cache/")
+            || rel_s == ".pioneer/data/mailbox"
+            || rel_s.starts_with(".pioneer/data/mailbox/")
             || rel_s == ".pioneer/previous"
             || rel_s.starts_with(".pioneer/previous/")
         {
@@ -620,6 +918,7 @@ pub fn is_kernel_excluded_secret_root_with_state(
             ".pioneer/data/seaweedfs",
             ".pioneer/data/models",
             ".pioneer/data/cache",
+            ".pioneer/data/mailbox",
             ".pioneer/previous",
             ".local/share/pioneer-chat/prod/state",
             ".local/share/pioneer-chat/test/state",
@@ -1242,49 +1541,71 @@ impl SessionAccessModel {
             }
         }
         for d in agent_rw_dirs {
+            if is_symlink_inside_excluded_root(d, &home_r, &state_dirs_snap) {
+                continue;
+            }
             let r = resolve_path_strict(d);
+            let is_sccache_tmp = is_gateway_sccache_tmp_dir(d, &r, &home_r, &state_dirs_snap);
             if is_kernel_excluded_secret_root_with_state(&r, &home_r, &state_dirs_snap).is_some()
                 && !is_gateway_agent_runtime_subdir(&r, &home_r, &state_dirs_snap)
                 && !is_gateway_session_cache_dir(&r, &home_r, &state_dirs_snap)
+                && !is_sccache_tmp
             {
                 continue;
             }
+            let rw_access = if is_sccache_tmp { DiskAccess::READ_WRITE } else { DiskAccess::READ_WRITE_EXEC };
+            let rw_no_symlinks = is_sccache_tmp;
             if let Some(existing) = rules
                 .iter_mut()
                 .find(|x| x.path == r && x.tier == AccessTier::RuntimeRw && !x.is_temp_root && x.is_agent_runtime)
             {
-                existing.access = existing.access.union(DiskAccess::READ_WRITE_EXEC);
+                existing.access = existing.access.union(rw_access);
+                existing.no_symlinks = existing.no_symlinks || rw_no_symlinks;
             } else {
                 rules.push(AccessRule {
                     path: r,
-                    access: DiskAccess::READ_WRITE_EXEC,
+                    access: rw_access,
                     tier: AccessTier::RuntimeRw,
                     is_temp_root: false,
                     is_agent_runtime: true,
-                    no_symlinks: false,
+                    no_symlinks: rw_no_symlinks,
                 });
             }
         }
         for d in agent_ro_dirs {
+            if is_symlink_inside_excluded_root(d, &home_r, &state_dirs_snap) {
+                continue;
+            }
             let r = resolve_path_strict(d);
+            let is_runtime_session = is_gateway_runtime_session_dir(&r, &home_r, &state_dirs_snap);
+            let is_sccache_conf = is_gateway_sccache_empty_conf(d, &r, &home_r, &state_dirs_snap);
             if is_kernel_excluded_secret_root_with_state(&r, &home_r, &state_dirs_snap).is_some()
                 && !is_gateway_cache_shims_dir(&r, &home_r, &state_dirs_snap)
+                && !is_runtime_session
+                && !is_sccache_conf
             {
                 continue;
             }
+            let ro_access = if is_runtime_session || is_sccache_conf {
+                DiskAccess::READ
+            } else {
+                DiskAccess::READ_EXEC
+            };
+            let ro_no_symlinks = is_sccache_conf;
             if let Some(existing) = rules
                 .iter_mut()
                 .find(|x| x.path == r && x.tier == AccessTier::ReadOnly && !x.is_temp_root && x.is_agent_runtime)
             {
-                existing.access = existing.access.union(DiskAccess::READ_EXEC);
+                existing.access = existing.access.union(ro_access);
+                existing.no_symlinks = existing.no_symlinks || ro_no_symlinks;
             } else {
                 rules.push(AccessRule {
                     path: r,
-                    access: DiskAccess::READ_EXEC,
+                    access: ro_access,
                     tier: AccessTier::ReadOnly,
                     is_temp_root: false,
                     is_agent_runtime: true,
-                    no_symlinks: false,
+                    no_symlinks: ro_no_symlinks,
                 });
             }
         }
@@ -1357,6 +1678,11 @@ impl SessionAccessModel {
             let p = home_r.join(secret);
             if p.exists() {
                 hidden_paths.push(p);
+            }
+        }
+        for md in gateway_mail_dirs().read().unwrap().iter() {
+            if md.exists() && !hidden_paths.contains(md) {
+                hidden_paths.push(md.clone());
             }
         }
 
@@ -1463,6 +1789,18 @@ impl SessionAccessModel {
         sandbox_active_in_process: bool,
         scratches: &[SessionScratch],
     ) -> PathDecision {
+        self.evaluate_read_with_opt_ins(path, sandbox_active_in_process, scratches, &SessionOptIns::default())
+    }
+
+    /// Strict evaluation order for reads with per-session scratch carve-outs and rendered-page
+    /// opt-ins (`security-postures-preview`).
+    pub fn evaluate_read_with_opt_ins(
+        &self,
+        path: &Path,
+        sandbox_active_in_process: bool,
+        scratches: &[SessionScratch],
+        opt_ins: &SessionOptIns,
+    ) -> PathDecision {
         let r = self.resolve_target(path);
         if let Some(sec) = is_kernel_excluded_secret_root(&r, &self.home) {
             return if sandbox_active_in_process {
@@ -1476,9 +1814,14 @@ impl SessionAccessModel {
             };
         }
         if let Some(sec) = is_sensitive_file_carveout(&r, &self.home) {
-            return PathDecision::SecretManualApproval {
-                reason: format!("reads sensitive/credential file ({sec})"),
-            };
+            let env_opted_in = opt_ins.project_env
+                && r.starts_with(&self.project)
+                && is_env_filename(&sec);
+            if !env_opted_in {
+                return PathDecision::SecretManualApproval {
+                    reason: format!("reads sensitive/credential file ({sec})"),
+                };
+            }
         }
         // Check `SessionScratch.exclude` (e.g. `.system_generated/`) strictly BEFORE allowing own-scratch reads.
         if scratches.iter().any(|s| s.exclude.iter().any(|ex| r.starts_with(ex))) {
@@ -1524,6 +1867,19 @@ impl SessionAccessModel {
         sandbox_active_in_process: bool,
         scratches: &[SessionScratch],
     ) -> PathDecision {
+        self.evaluate_write_with_opt_ins(path, sandbox_active_in_process, scratches, &SessionOptIns::default())
+    }
+
+    /// Strict evaluation order for writes/deletes with per-session scratch carve-outs and
+    /// rendered-page opt-ins (`security-postures-preview`). `.mcp.json` and `.git/hooks` are
+    /// unconditionally locked and never bypassed by any opt-in.
+    pub fn evaluate_write_with_opt_ins(
+        &self,
+        path: &Path,
+        sandbox_active_in_process: bool,
+        scratches: &[SessionScratch],
+        opt_ins: &SessionOptIns,
+    ) -> PathDecision {
         let r = self.resolve_target(path);
         if let Some(sec) = is_kernel_excluded_secret_root(&r, &self.home) {
             return if sandbox_active_in_process {
@@ -1537,14 +1893,26 @@ impl SessionAccessModel {
             };
         }
         if let Some(sec) = is_sensitive_file_carveout(&r, &self.home) {
-            return PathDecision::SecretManualApproval {
-                reason: format!("modifies sensitive/credential file ({sec})"),
-            };
+            let env_opted_in = opt_ins.project_env
+                && r.starts_with(&self.project)
+                && is_env_filename(&sec);
+            if !env_opted_in {
+                return PathDecision::SecretManualApproval {
+                    reason: format!("modifies sensitive/credential file ({sec})"),
+                };
+            }
         }
         if let Some(cfg) = is_security_config_path(&r, &self.home) {
-            return PathDecision::SecurityConfigManualApproval {
-                reason: format!("modifies Pioneer/agent security config ({cfg})"),
-            };
+            let in_project = r.starts_with(&self.project);
+            let opted_in = in_project
+                && ((opt_ins.project_env && cfg == ".envrc")
+                    || (opt_ins.chat_agents_dir && cfg == ".agents")
+                    || (opt_ins.chat_cargo_config && cfg == ".cargo/config.toml"));
+            if !opted_in {
+                return PathDecision::SecurityConfigManualApproval {
+                    reason: format!("modifies Pioneer/agent security config ({cfg})"),
+                };
+            }
         }
         if self.temp_roots.iter().any(|t| r == *t) {
             return PathDecision::TempRootManualApproval {
@@ -1643,16 +2011,34 @@ impl SessionAccessModel {
             if !rule.path.exists() {
                 continue;
             }
+            // Close TOCTOU link swaps between model creation and profile materialization:
+            // never follow a symlink planted under an excluded root or on any `no_symlinks` rule.
+            if (rule.is_agent_runtime || rule.no_symlinks)
+                && is_symlink_inside_excluded_root(&rule.path, &self.home, &state_dirs_snap)
+            {
+                continue;
+            }
             let r = resolve_path_strict(&rule.path);
+            if rule.no_symlinks {
+                let is_link = std::fs::symlink_metadata(&rule.path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true);
+                if is_link || r != rule.path {
+                    continue;
+                }
+            }
             if is_kernel_excluded_secret_root_with_state(&r, &self.home, &state_dirs_snap).is_some()
                 && !(rule.tier == AccessTier::RuntimeRw
                     && rule.is_agent_runtime
                     && (is_gateway_agent_runtime_subdir(&r, &self.home, &state_dirs_snap)
-                        || is_gateway_session_cache_dir(&r, &self.home, &state_dirs_snap)))
+                        || is_gateway_session_cache_dir(&r, &self.home, &state_dirs_snap)
+                        || is_gateway_sccache_tmp_dir(&rule.path, &r, &self.home, &state_dirs_snap)))
                 && !(rule.tier == AccessTier::ReadOnly
                     && rule.is_agent_runtime
                     && !rule.access.write
-                    && is_gateway_cache_shims_dir(&r, &self.home, &state_dirs_snap))
+                    && (is_gateway_cache_shims_dir(&r, &self.home, &state_dirs_snap)
+                        || is_gateway_runtime_session_dir(&r, &self.home, &state_dirs_snap)
+                        || is_gateway_sccache_empty_conf(&rule.path, &r, &self.home, &state_dirs_snap)))
             {
                 continue;
             }
@@ -1683,6 +2069,11 @@ impl SessionAccessModel {
             deny_network: false,
         }
     }
+}
+
+fn is_env_filename(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    lc == ".env" || lc.starts_with(".env.")
 }
 
 fn suggest_folder_for(resolved: &Path) -> PathBuf {
@@ -2037,12 +2428,14 @@ mod secret_root_tests {
         assert!(prof.rules.iter().any(|r| r.path == Path::new("/run/systemd/resolve")));
         assert!(!prof.allows_write(&home.join(".local/state/dt/db.sqlite")), "wholesale ~/.local/state must never be writable");
 
-        // Additional secret roots (.pioneer/data/{datalake,memory-builder,seaweedfs,models}, .config/{gh,gcloud,rclone,sops}).
+        // Additional secret roots (.pioneer/data/{datalake,memory-builder,seaweedfs,models,mailbox}, .config/{gh,gcloud,rclone,sops}).
         for rel in [
             ".pioneer/data/datalake",
             ".pioneer/data/memory-builder",
             ".pioneer/data/seaweedfs",
             ".pioneer/data/models",
+            ".pioneer/data/mailbox",
+            ".pioneer/data/mailbox/to-core/msg.md",
             ".config/gh/hosts.yml",
             ".config/gcloud/credentials.db",
             ".config/rclone/rclone.conf",
@@ -2052,6 +2445,491 @@ mod secret_root_tests {
             assert!(is_kernel_excluded_secret_root(&p, &home).is_some(), "expected secret root exclusion for {rel}");
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gateway_mail_dir_is_kernel_excluded_even_under_ancestor_project() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!(
+                "pioneer-mail-excl-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+        let home = base.join("home");
+        let workspace_parent = base.join("workspace");
+        let mail_dir = workspace_parent.join("agent-mailbox");
+        let sibling_proj = base.join("sibling-proj");
+        for d in [&home, &mail_dir.join("to-core"), &sibling_proj] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Negative control BEFORE registration: custom mail_dir and its parent are NOT excluded yet.
+        assert!(is_kernel_excluded_secret_root(&mail_dir, &home).is_none());
+        assert!(is_kernel_excluded_secret_root(&workspace_parent, &home).is_none());
+
+        register_gateway_mail_dir(&mail_dir);
+
+        // Mail dir itself, subpaths, and its ancestor directory are all excluded.
+        assert!(is_kernel_excluded_secret_root(&mail_dir, &home).is_some());
+        assert!(is_kernel_excluded_secret_root(&mail_dir.join("to-core/msg.md"), &home).is_some());
+        assert!(is_kernel_excluded_secret_root(&workspace_parent, &home).is_some());
+        // Unrelated sibling project remains allowed.
+        assert!(is_kernel_excluded_secret_root(&sibling_proj, &home).is_none());
+
+        // A project placed ABOVE the mail folder must NOT receive read or write access to it.
+        let model = SessionAccessModel::for_session(
+            &workspace_parent,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &[workspace_parent.display().to_string()],
+            &home,
+        );
+        let prof = model.to_sandbox_profile();
+        assert!(!prof.allows_write(&mail_dir.join("to-core/forged.md")), "ancestor project must not grant write to mail dir");
+        assert!(!prof.allows_read(&mail_dir.join("to-core/msg.md")), "ancestor project must not grant read to mail dir");
+        assert!(
+            model.hidden_paths.contains(&resolve_path_strict(&mail_dir)),
+            "registered mail dir must be in bwrap hidden_paths"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sccache_tmpdir_and_empty_conf_carveout_enforces_exact_depth_and_isolation() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!(
+                "pioneer-sccache-carveout-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let proj = base.join("proj");
+        let cache = home.join(".local/share/pioneer-chat/prod/cache");
+        let valid_hash = "53c40ea9";
+        let own_key = crate::sccache_pool::sanitize_sccache_session_key("spawn-1798746599649-24");
+        let sibling_key = crate::sccache_pool::sanitize_sccache_session_key("spawn-1798746599649-99");
+        let own_tmp = cache.join("p").join(valid_hash).join("tmp").join(&own_key);
+        let own_tmp_sub = own_tmp.join("sub");
+        let sibling_tmp = cache.join("p").join(valid_hash).join("tmp").join(&sibling_key);
+        let daemon_d = cache.join("p").join(valid_hash).join("d");
+        let hash7_tmp = cache.join("p/53c40ea/tmp").join(&own_key);
+        let hash9_tmp = cache.join("p/53c40ea90/tmp").join(&own_key);
+        let upper_hex_tmp = cache.join("p/53C40EA9/tmp").join(&own_key);
+        let empty_conf = cache.join("empty-sccache.conf");
+        let other_conf = cache.join("other.conf");
+
+        for d in [
+            &proj,
+            &own_tmp_sub,
+            &sibling_tmp,
+            &daemon_d,
+            &hash7_tmp,
+            &hash9_tmp,
+            &upper_hex_tmp,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&empty_conf, b"").unwrap();
+        std::fs::write(&other_conf, b"secret=1\n").unwrap();
+
+        #[cfg(unix)]
+        let (sym_key, sym_tmp_child, sym_conf) = {
+            use std::os::unix::fs::symlink;
+            let real_outside = base.join("outside-target");
+            std::fs::create_dir_all(&real_outside).unwrap();
+            let sym_key = cache.join("p").join(valid_hash).join("tmp").join("sym-key");
+            symlink(&real_outside, &sym_key).unwrap();
+
+            let sym_hash = cache.join("p/abcdef01");
+            std::fs::create_dir_all(&sym_hash).unwrap();
+            let sym_tmp = sym_hash.join("tmp");
+            symlink(&real_outside, &sym_tmp).unwrap();
+            let sym_tmp_child = sym_tmp.join(&own_key);
+            std::fs::create_dir_all(&sym_tmp_child).unwrap();
+
+            let sym_conf_dir = home.join(".local/share/pioneer-chat/test/cache");
+            std::fs::create_dir_all(&sym_conf_dir).unwrap();
+            let sym_conf = sym_conf_dir.join("empty-sccache.conf");
+            symlink(&other_conf, &sym_conf).unwrap();
+            (sym_key, sym_tmp_child, sym_conf)
+        };
+
+        // 1. Positive + sibling isolation: own tmp_dir (RW, no exec, no_symlinks) + empty-sccache.conf (RO only).
+        let model = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            std::slice::from_ref(&own_tmp),
+            std::slice::from_ref(&empty_conf),
+            None,
+            &[],
+            &[],
+            &home,
+        );
+        let prof = model.to_sandbox_profile();
+        let own_tmp_r = resolve_path_strict(&own_tmp);
+        let own_rule = prof.rules.iter().find(|r| r.path == own_tmp_r).expect("own sccache tmp_dir rule must survive");
+        assert!(own_rule.access.read && own_rule.access.write && !own_rule.access.exec, "sccache tmp_dir must be RW only (no exec)");
+        assert!(own_rule.no_symlinks, "sccache tmp_dir must withhold symlink creation");
+        assert!(prof.allows_write(&own_tmp.join("rustc123/out.o")));
+
+        let conf_r = resolve_path_strict(&empty_conf);
+        let conf_rule = prof.rules.iter().find(|r| r.path == conf_r).expect("empty-sccache.conf rule must survive");
+        assert!(conf_rule.access.read && !conf_rule.access.write && !conf_rule.access.exec, "empty-sccache.conf must be READ only");
+        assert!(prof.allows_read(&empty_conf));
+        assert!(!prof.allows_write(&empty_conf));
+        assert!(!prof.allows_read(&other_conf), "carve-out must never grant parent cache/ folder");
+
+        // Sibling session's key and parent tmp/ and daemon cache d/ are ALL denied in Session A's profile.
+        assert!(!prof.allows_read(&sibling_tmp.join("x")));
+        assert!(!prof.allows_write(&sibling_tmp.join("x")));
+        assert!(!prof.allows_read(&daemon_d.join("obj")));
+        assert!(!prof.allows_write(&daemon_d.join("obj")));
+        assert!(!prof.allows_write(&cache.join("p").join(valid_hash).join("tmp/outside")));
+
+        // 2. Negative controls: every disallowed shape passed in agent_rw_dirs MUST be stripped.
+        let mut bad_rw_candidates = vec![
+            cache.clone(),
+            cache.join("p"),
+            cache.join("p").join(valid_hash),
+            daemon_d.clone(),
+            cache.join("p").join(valid_hash).join("tmp"),
+            own_tmp_sub.clone(),
+            hash7_tmp.clone(),
+            hash9_tmp.clone(),
+            upper_hex_tmp.clone(),
+        ];
+        #[cfg(unix)]
+        {
+            bad_rw_candidates.push(sym_key.clone());
+            bad_rw_candidates.push(sym_tmp_child.clone());
+        }
+        let mut bad_ro_candidates = vec![cache.clone(), other_conf.clone()];
+        #[cfg(unix)]
+        bad_ro_candidates.push(sym_conf.clone());
+
+        let bad_prof = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            &bad_rw_candidates,
+            &bad_ro_candidates,
+            None,
+            &[],
+            &[],
+            &home,
+        )
+        .to_sandbox_profile();
+        for p in &bad_rw_candidates {
+            assert!(!bad_prof.allows_write(&p.join("probe")), "must strip bad agent_rw_dir {}", p.display());
+            assert!(!bad_prof.allows_read(&p.join("probe")), "must not grant read to bad agent_rw_dir {}", p.display());
+        }
+        for p in &bad_ro_candidates {
+            assert!(!bad_prof.allows_read(p), "must strip bad agent_ro_dir {}", p.display());
+        }
+
+        // 3. Negative control: a user Folder Exception (DiskGrant) with the EXACT valid shape MUST be refused!
+        let user_grants = vec![
+            DiskGrant {
+                id: "g-tmp".into(),
+                path: own_tmp.display().to_string(),
+                access: DiskAccess::READ_WRITE,
+                scope: GrantScope::Global,
+                created_at: "now".into(),
+                missing: false,
+            },
+            DiskGrant {
+                id: "g-conf".into(),
+                path: empty_conf.display().to_string(),
+                access: DiskAccess::READ,
+                scope: GrantScope::Global,
+                created_at: "now".into(),
+                missing: false,
+            },
+        ];
+        let grant_prof = SessionAccessModel::for_session(&proj, &[], &[], &[], None, &user_grants, &[], &home)
+            .to_sandbox_profile();
+        assert!(!grant_prof.allows_write(&own_tmp.join("x")), "user DiskGrant must NEVER carve out sccache tmp_dir");
+        assert!(!grant_prof.allows_read(&own_tmp.join("x")), "user DiskGrant must NEVER carve out sccache tmp_dir");
+        assert!(!grant_prof.allows_read(&empty_conf), "user DiskGrant must NEVER carve out empty-sccache.conf");
+
+        // 4. Link-swap TOCTOU negative control: build model with real `own_tmp`, swap `own_tmp` to a
+        //    symlink pointing to a non-excluded outside folder, then materialize `to_sandbox_profile()`
+        //    — MUST strip the rule and NEVER grant read/write to the outside folder!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_victim = base.join("outside-victim");
+            std::fs::create_dir_all(&outside_victim).unwrap();
+            let swap_model = SessionAccessModel::for_session(
+                &proj,
+                &[],
+                std::slice::from_ref(&own_tmp),
+                &[],
+                None,
+                &[],
+                &[],
+                &home,
+            );
+            std::fs::remove_dir_all(&own_tmp).unwrap();
+            symlink(&outside_victim, &own_tmp).unwrap();
+            let swap_prof = swap_model.to_sandbox_profile();
+            let outside_r = resolve_path_strict(&outside_victim);
+            assert!(
+                !swap_prof.rules.iter().any(|r| r.path == outside_r),
+                "swapped symlink in tmp/<key> must NEVER appear in SandboxProfile rules"
+            );
+            assert!(
+                !swap_prof.allows_write(&outside_victim.join("pwn")),
+                "swapped symlink in tmp/<key> must NEVER grant write to outside folder"
+            );
+            assert!(
+                !swap_prof.allows_read(&outside_victim.join("pwn")),
+                "swapped symlink in tmp/<key> must NEVER grant read to outside folder"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_kernel_landlock_cargo_shim_writes_sccache_tmpdir_without_eacces() {
+        use std::os::unix::net::UnixListener;
+
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!(
+                "pioneer-ll-sccache-{}",
+                std::process::id(),
+            ));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let cache = base.join("cache");
+        let proj = base.join("proj");
+        let shims = cache.join("shims");
+        let hash = "53c40ea9";
+        let own_key = crate::sccache_pool::sanitize_sccache_session_key("spawn-live-1");
+        let sibling_key = crate::sccache_pool::sanitize_sccache_session_key("spawn-live-2");
+        let own_tmp = cache.join("p").join(hash).join("tmp").join(&own_key);
+        let sibling_tmp = cache.join("p").join(hash).join("tmp").join(&sibling_key);
+        let daemon_d = cache.join("p").join(hash).join("d");
+        let socket_dir = cache.join("p").join(hash).join("u");
+        let meta_json = cache.join("p").join(hash).join("meta.json");
+        let empty_conf = cache.join("empty-sccache.conf");
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| base.join("home"));
+
+        for d in [&state_dir, &proj.join("src"), &shims, &own_tmp, &sibling_tmp, &daemon_d, &socket_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&empty_conf, b"").unwrap();
+        std::fs::write(&meta_json, b"{\"secret\":true}").unwrap();
+        std::fs::write(daemon_d.join("obj"), b"cached").unwrap();
+        std::fs::write(sibling_tmp.join("sib.txt"), b"private").unwrap();
+
+        // Register custom state_dir so `cache_dir_for_state_dir` resolves `base/cache`.
+        register_gateway_state_dir(&state_dir);
+
+        // Bind a real UDS under a short path (< 108-byte SUN_LEN) so `pioneer-cargo-shim` sees
+        // `SCCACHE_SERVER_UDS` as reachable and actively forces `TMPDIR = PIONEER_SCCACHE_TMPDIR`
+        // (while all cache/state/tmp/project test paths remain strictly under `target/`).
+        let short_sock_dir = PathBuf::from(format!("/tmp/p-ll-scc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&short_sock_dir);
+        std::fs::create_dir_all(&short_sock_dir).unwrap();
+        let sock_path = short_sock_dir.join("s.sock");
+        let _listener = UnixListener::bind(&sock_path).expect("bind sccache probe UDS");
+
+        // Build/locate pioneer-cargo-shim beside this test binary if present, else verify directly
+        // via a real Landlock-confined `cargo check --offline` on a zero-dep crate with TMPDIR=own_tmp.
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[workspace]\n\n[package]\nname = \"pioneer_ll_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("src/main.rs"), "fn main() { println!(\"ok\"); }\n").unwrap();
+
+        let model = SessionAccessModel::for_session(
+            &proj,
+            &[],
+            std::slice::from_ref(&own_tmp),
+            &[empty_conf.clone(), shims.clone()],
+            None,
+            &[],
+            &[],
+            &home,
+        );
+        let mut profile = model.to_sandbox_profile();
+        profile.resolve_unix_only_dirs.push(short_sock_dir.clone());
+
+        if crate::sandbox::landlock::probe().is_none() {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        // Locate real cargo binary (preferring ~/.cargo/bin/cargo or /usr/bin/cargo).
+        let cargo_bin = [home.join(".cargo/bin/cargo"), PathBuf::from("/usr/bin/cargo")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .expect("cargo binary required for test");
+        let shim_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/debug/pioneer-cargo-shim");
+        let use_shim = shim_bin.is_file();
+        if use_shim {
+            std::fs::copy(&shim_bin, shims.join("cargo")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(shims.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Run a real Landlock-confined shell that:
+        // 1. Verifies cargo compiles a real crate with TMPDIR=own_tmp (through pioneer-cargo-shim if built) with ZERO EACCES.
+        // 2. Verifies reading empty-sccache.conf succeeds while writing it fails (EACCES).
+        // 3. Verifies sibling tmp, daemon cache d/, and meta.json are all EACCES.
+        // 4. Verifies creating a symlink inside own_tmp fails (EACCES, no_symlinks=true).
+        let script = r#"
+set -eu
+# 1. Compile real Rust crate with TMPDIR poisoned to /nonexistent-trap-dir so cargo/rustc
+#    ONLY succeeds when pioneer-cargo-shim actively rewrites TMPDIR=PIONEER_SCCACHE_TMPDIR
+#    (and the kernel Landlock sandbox permits writes to that exact per-session subdir).
+if [ "$USE_SHIM" = "1" ]; then
+  TMPDIR="/nonexistent-trap-dir" PATH="$SHIMS_DIR:$CARGO_DIR:/usr/bin:/bin" cargo check --offline --manifest-path "$PROJ/Cargo.toml" -q
+else
+  TMPDIR="$OWN_TMP" "$CARGO_BIN" check --offline --manifest-path "$PROJ/Cargo.toml" -q
+fi
+# 2. Direct write inside own_tmp succeeds, symlink inside own_tmp fails.
+echo ok > "$OWN_TMP/probe.tmp"
+if ln -s "$PROJ" "$OWN_TMP/evil-link" 2>/dev/null; then
+  echo "FAIL: symlink inside own_tmp succeeded" >&2; exit 21
+fi
+# 3. empty-sccache.conf is readable, NOT writable.
+cat "$EMPTY_CONF" >/dev/null
+if sh -c 'echo x >> "$1"' _ "$EMPTY_CONF" 2>/dev/null; then
+  echo "FAIL: empty-sccache.conf was writable" >&2; exit 22
+fi
+# 4. Sibling tmp, daemon cache d/, and meta.json are all denied.
+if cat "$SIBLING_TMP/sib.txt" >/dev/null 2>&1; then
+  echo "FAIL: sibling tmp readable" >&2; exit 23
+fi
+if sh -c 'echo x > "$1"' _ "$SIBLING_TMP/pwn" 2>/dev/null; then
+  echo "FAIL: sibling tmp writable" >&2; exit 24
+fi
+if cat "$DAEMON_D/obj" >/dev/null 2>&1; then
+  echo "FAIL: daemon d/ readable" >&2; exit 25
+fi
+if cat "$META_JSON" >/dev/null 2>&1; then
+  echo "FAIL: meta.json readable" >&2; exit 26
+fi
+echo "REAL_LANDLOCK_SCCACHE_TMPDIR_OK"
+"#;
+
+        use std::os::unix::process::CommandExt;
+        let cargo_dir = cargo_bin.parent().unwrap_or(Path::new("/usr/bin"));
+        let mut created = Some(
+            crate::sandbox::landlock::build_ruleset(&profile).expect("build landlock ruleset"),
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .current_dir(&proj)
+            .env("USE_SHIM", if use_shim { "1" } else { "0" })
+            .env("SHIMS_DIR", &shims)
+            .env("CARGO_BIN", &cargo_bin)
+            .env("CARGO_DIR", cargo_dir)
+            .env("PROJ", &proj)
+            .env("OWN_TMP", &own_tmp)
+            .env("SIBLING_TMP", &sibling_tmp)
+            .env("DAEMON_D", &daemon_d)
+            .env("META_JSON", &meta_json)
+            .env("EMPTY_CONF", &empty_conf)
+            .env("PIONEER_SCCACHE_TMPDIR", &own_tmp)
+            .env("SCCACHE_SERVER_UDS", &sock_path)
+            .env("SCCACHE_CONF", &empty_conf)
+            .env("CARGO_TARGET_DIR", proj.join("target"))
+            .env_remove("PIONEER_BUILD_SLOT_URL")
+            .env_remove("PIONEER_BUILD_SLOT_TOKEN")
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "");
+        // SAFETY: enforce_created executes only prctl(PR_SET_NO_NEW_PRIVS) + landlock_restrict_self(fd).
+        unsafe {
+            cmd.pre_exec(move || {
+                let c = created
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("ruleset already consumed"))?;
+                crate::sandbox::landlock::enforce_created(c)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+            });
+        }
+        let out = cmd.output().expect("run confined probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("REAL_LANDLOCK_SCCACHE_TMPDIR_OK"),
+            "real Landlock sccache tmp_dir probe failed (use_shim={use_shim}): status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+
+        // Real-kernel link-swap TOCTOU negative control: swap `own_tmp` to a symlink pointing to a
+        // non-excluded outside folder AFTER `profile` was built and BEFORE `landlock::build_ruleset`.
+        // Because `add_profile_path` opens `no_symlinks` rules with `O_NOFOLLOW` and rejects `S_IFLNK`,
+        // the outside target MUST NOT become writable inside the real Linux kernel sandbox!
+        {
+            use std::os::unix::fs::symlink;
+            let outside_victim = base.join("ll-outside-victim");
+            std::fs::create_dir_all(&outside_victim).unwrap();
+            std::fs::remove_dir_all(&own_tmp).unwrap();
+            symlink(&outside_victim, &own_tmp).unwrap();
+
+            let mut swap_created = Some(
+                crate::sandbox::landlock::build_ruleset(&profile)
+                    .expect("build landlock ruleset after link swap"),
+            );
+            let swap_script = r#"
+set -eu
+if sh -c 'echo pwn > "$1"' _ "$OUTSIDE/pwn.txt" 2>/dev/null; then
+  echo "FAIL: swapped outside victim was writable!" >&2; exit 31
+fi
+if sh -c 'echo pwn > "$1"' _ "$OWN_TMP/pwn2.txt" 2>/dev/null; then
+  echo "FAIL: swapped own_tmp symlink was writable!" >&2; exit 32
+fi
+echo "REAL_LANDLOCK_SWAP_BLOCKED_OK"
+"#;
+            let mut swap_cmd = std::process::Command::new("/bin/sh");
+            swap_cmd
+                .arg("-c")
+                .arg(swap_script)
+                .current_dir(&proj)
+                .env("OUTSIDE", &outside_victim)
+                .env("OWN_TMP", &own_tmp);
+            unsafe {
+                swap_cmd.pre_exec(move || {
+                    let c = swap_created
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("ruleset already consumed"))?;
+                    crate::sandbox::landlock::enforce_created(c)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+                });
+            }
+            let swap_out = swap_cmd.output().expect("run confined swap probe");
+            let swap_stdout = String::from_utf8_lossy(&swap_out.stdout);
+            let swap_stderr = String::from_utf8_lossy(&swap_out.stderr);
+            assert!(
+                swap_out.status.success() && swap_stdout.contains("REAL_LANDLOCK_SWAP_BLOCKED_OK"),
+                "real Landlock link-swap defense failed: status={:?}\nstdout:\n{swap_stdout}\nstderr:\n{swap_stderr}",
+                swap_out.status
+            );
+            assert!(!outside_victim.join("pwn.txt").exists());
+            assert!(!outside_victim.join("pwn2.txt").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&short_sock_dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

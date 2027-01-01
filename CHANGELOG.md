@@ -4,6 +4,15 @@ This repository holds the Editor and the Gateway Service that runs your agents. 
 [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the memory's in
 [pioneer-memory](https://github.com/Grey-Wizard-Field-Guide/pioneer-memory/blob/main/CHANGELOG.md).
 
+## 0.1.4
+
+- Agents can list and send mail with built-in tools. The Gateway supplies the sender's name.
+- Agents can search and read saved memory through the Gateway. Privacy mode filters results returned through the Gateway. An agent that connects directly to the Memory store’s local port bypasses that filter.
+- Dictation into every text field is an optional prototype, off by default, under **Settings > Prototypes**. Dictation in the message box works as before. This release fixes transcription errors on older AVX2 processors.
+- You can steer Claude and Codex while they work. This release fixes problems with pending messages when a connection drops.
+- Sandboxed Rust builds can use the temporary folder required by the compiler cache.
+- The embedded Pioneer Hub no longer depends on SQLite.
+
 ## 0.1.3
 
 ### New, off by default

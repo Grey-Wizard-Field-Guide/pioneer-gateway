@@ -2,10 +2,13 @@
 # The Gateway Service's release archive for the install:
 #
 #     deploy/archive <version> [arch ...]        e.g. deploy/archive 0.1.0   (arch: x86_64, aarch64; both by default)
+#     deploy/archive common <version> [out-dir]
+#     deploy/archive assemble <common-dir> <target> <bin-dir> [out-dir] [--commit <sha>]
 #
-# Writes release/<version>/ in this repository (not committed; ARCHIVE_OUT=<dir> writes there instead):
+# Default Linux mode writes release/<version>/ in this repository (not committed; ARCHIVE_OUT=<dir> writes there instead):
 #   gateway-<version>-<arch>.tar.zst   per machine type; unpacks to gateway/ (the install puts it in ~/.pioneer/bin/):
 #       bin/agent-chat-host            the Gateway Service (cargo --release --locked), built against glibc 2.39
+#       shims/cargo                    the Linux cargo build-governance shim
 #       page/                          the Editor's page (dx bundle, web; the same for every machine type)
 #       hub-ui/                        the embedded Pioneer Hub interface (wasm bundle; the same for every machine type)
 #       agents.toml                    the ACP adapters this release runs and each agent's minimum (agents/agents.toml, generated)
@@ -19,7 +22,20 @@
 #   gateway-<version>-<arch>.tar.zst.sha256   its sum, beside it (`sha256sum -c` reads it)
 #   SHA256SUMS, release.toml           every archive's sum; version, commit, built and skipped machine types
 #
-# Built in an Ubuntu 24.04 container (podman; deploy/archive-build/Containerfile), so the program needs no
+# `common` mode runs on Linux with NO compiled native binary. It applies the same commit checks and neutral-path
+# page/hub-ui build, collects target-specific licence bundles for `macos-aarch64` (`aarch64-apple-darwin`) and
+# `windows-x86_64` (`x86_64-pc-windows-msvc`), and writes every shared file into <out-dir> (default:
+# release/<version>-common) with zero systemd units and zero shims. Refuses a non-empty caller-named <out-dir>
+# without deleting its files.
+#
+# `assemble` mode runs offline on Linux or macOS, taking <common-dir>, a target (`macos-aarch64` or
+# `windows-x86_64`), and <bin-dir> of prebuilt native binaries. It NEVER strips or modifies any binary (preserving
+# code signatures), verifies the binary commit (<bin-dir>/COMMIT or --commit) matches <common-dir>/COMMON.toml,
+# emits zero systemd files and zero shims, and refuses a non-empty caller-named <out-dir> without deleting its files:
+#   macos-aarch64   -> <out-dir>/gateway-<version>-macos-aarch64.tar.zst (+ .sha256, SHA256SUMS, release.toml)
+#   windows-x86_64  -> plain folder <out-dir>/gateway/ (with bin/agent-chat-host.exe + bin/onnxruntime.dll) + release.toml
+#
+# Built in an Ubuntu 24.04 container (podman; deploy/archive-build/Containerfile), so the Linux program needs no
 # glibc newer than 2.39 (the oldest supported target). Not zig: the host links ONNX Runtime's prebuilt
 # static library (dictation), which needs libstdc++. aarch64 is cross-built there (gcc-aarch64-linux-gnu).
 # Rust is this machine's own (~/.rustup, toolchain $TOOLCHAIN), mounted read-only.
@@ -34,7 +50,274 @@
 set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 die() { echo "$*" >&2; exit 1; }
+usage_die() { echo "$*" >&2; exit 2; }
+say() { printf 'archive :: %s\n' "$*"; }
 deploy_flag() { [[ ",${PIONEER_DEPLOY_FLAGS:-}," == *",$1,"* ]]; }
+
+check_version() {
+    [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || usage_die "archive: $1 is not a version (0.1.0)"
+}
+
+sha256_of() {   # sha256_of <file> -> hex digest (works on Linux and macOS)
+    if command -v sha256sum >/dev/null; then
+        sha256sum -- "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 -- "$1" | cut -d' ' -f1
+    fi
+}
+
+sha256_line() {   # sha256_line <file> -> "<hash>  <file>" (works on Linux and macOS)
+    if command -v sha256sum >/dev/null; then
+        sha256sum -- "$1"
+    else
+        shasum -a 256 -- "$1"
+    fi
+}
+
+file_size_bytes() {   # file_size_bytes <file> -> byte count (works on Linux and macOS)
+    python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$1"
+}
+
+prepare_out_dir() {   # prepare_out_dir <dir> <caller_named: 0|1>
+    local dir=$1 caller_named=$2
+    local clean=$dir
+    if [[ $clean != / ]]; then
+        while [[ $clean == */ ]]; do
+            clean=${clean%/}
+        done
+        [[ -n $clean ]] || clean=/
+    fi
+    if [[ $caller_named == 1 ]]; then
+        if [[ -L $clean || ( -e $clean && ! -d $clean ) ]]; then
+            usage_die "archive: output path exists and is not a directory: $dir"
+        fi
+        if [[ -d $clean && -n $(ls -A "$clean") ]]; then
+            usage_die "archive: output directory is not empty: $dir (pass a new or empty folder)"
+        fi
+        mkdir -p "$clean"
+    else
+        rm -rf "$clean"
+        mkdir -p "$clean"
+    fi
+}
+
+pack_gateway() {   # pack_gateway <stage-dir> <archive-path> <epoch>
+    local stage=$1 archive=$2 epoch=$3 tar_cmd=tar
+    find "$stage/gateway" -type d -exec chmod 755 {} +
+    if command -v gtar >/dev/null && ! tar --version 2>/dev/null | grep -q 'GNU tar'; then
+        tar_cmd=gtar
+    fi
+    if "$tar_cmd" --version 2>/dev/null | grep -q 'GNU tar'; then
+        "$tar_cmd" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stage" -cf - gateway \
+            | zstd -19 -T0 -q -o "$archive"
+    else
+        COPYFILE_DISABLE=1 "$tar_cmd" --uid 0 --gid 0 --numeric-owner -C "$stage" -cf - gateway \
+            | zstd -19 -T0 -q -o "$archive"
+    fi
+}
+
+# ===============================================================================================================
+# ASSEMBLE MODE (offline; runs on Linux or macOS; never strips or modifies any native binary)
+# ===============================================================================================================
+run_assemble() {
+    local common_dir=${1:?usage: deploy/archive assemble <common-dir> <target> <bin-dir> [out-dir] [--commit <sha>]}
+    local target=${2:?usage: deploy/archive assemble <common-dir> <target> <bin-dir> [out-dir] [--commit <sha>]}
+    local bin_dir=${3:?usage: deploy/archive assemble <common-dir> <target> <bin-dir> [out-dir] [--commit <sha>]}
+    shift 3
+
+    local out_dir="" opt_commit=""
+    while (($#)); do
+        case $1 in
+            --commit)
+                shift
+                opt_commit=${1:?archive: --commit requires a value}
+                ;;
+            --commit=*)
+                opt_commit=${1#--commit=}
+                ;;
+            -*)
+                usage_die "archive: unknown assemble option: $1"
+                ;;
+            *)
+                if [[ -z $out_dir ]]; then
+                    out_dir=$1
+                else
+                    usage_die "archive: unexpected extra assemble argument: $1"
+                fi
+                ;;
+        esac
+        shift
+    done
+
+    case $target in
+        macos-aarch64|windows-x86_64) ;;
+        *)
+            usage_die "archive: unsupported assemble target '$target' (expected macos-aarch64 or windows-x86_64)"
+            ;;
+    esac
+
+    command -v python3 >/dev/null || usage_die "archive: python3 is not installed"
+    if [[ $target == macos-aarch64 ]]; then
+        for req in tar zstd; do
+            command -v "$req" >/dev/null || usage_die "archive: $req is not installed"
+        done
+    fi
+
+    [[ -d $common_dir ]] || usage_die "archive: common folder not found: $common_dir"
+    [[ -f $common_dir/COMMON.toml ]] || usage_die "archive: missing $common_dir/COMMON.toml"
+    [[ -d $common_dir/gateway ]] || usage_die "archive: missing $common_dir/gateway"
+    [[ -d $bin_dir ]] || usage_die "archive: binary folder not found: $bin_dir"
+
+    local ver common_commit dirty epoch rust_ver
+    IFS=$'\t' read -r ver common_commit dirty epoch rust_ver < <(python3 - "$common_dir/COMMON.toml" <<'EOF'
+import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+dirty = "true" if d.get("dirty") else "false"
+print(f"{d['version']}\t{d['commit']}\t{dirty}\t{int(d['epoch'])}\t{d.get('rust', '')}")
+EOF
+    )
+    check_version "$ver"
+    [[ -n $common_commit ]] || usage_die "archive: COMMON.toml has empty commit"
+
+    # Verify the prebuilt binary's commit matches the common folder's commit.
+    local file_commit="" bin_commit=""
+    if [[ -f $bin_dir/COMMIT ]]; then
+        file_commit=$(tr -d '[:space:]' < "$bin_dir/COMMIT")
+    fi
+    if [[ -n $file_commit && -n $opt_commit && $file_commit != "$opt_commit" ]]; then
+        usage_die "archive: commit mismatch between $bin_dir/COMMIT ($file_commit) and --commit ($opt_commit)"
+    fi
+    bin_commit=${opt_commit:-$file_commit}
+    if [[ -z $bin_commit ]]; then
+        usage_die "archive: program commit missing — provide $bin_dir/COMMIT or --commit <sha>"
+    fi
+    if [[ $bin_commit != "$common_commit" ]]; then
+        usage_die "archive: commit mismatch — program came from $bin_commit, common folder is from $common_commit"
+    fi
+
+    # Verify target-specific licence bundle exists in common folder.
+    [[ -d $common_dir/licences-by-target/$target ]] || usage_die "archive: missing licences-by-target/$target in $common_dir"
+
+    # Locate the prebuilt Gateway binary (never strip or modify it).
+    local bin="" ort_dll="" cand
+    if [[ $target == macos-aarch64 ]]; then
+        for cand in "$bin_dir/agent-chat-host" "$bin_dir/bin/agent-chat-host"; do
+            [[ -f $cand ]] && { bin=$cand; break; }
+        done
+        [[ -n $bin ]] || usage_die "archive: could not find agent-chat-host in $bin_dir"
+    else
+        for cand in "$bin_dir/agent-chat-host.exe" "$bin_dir/bin/agent-chat-host.exe"; do
+            [[ -f $cand ]] && { bin=$cand; break; }
+        done
+        [[ -n $bin ]] || usage_die "archive: could not find agent-chat-host.exe in $bin_dir"
+        for cand in "$bin_dir/onnxruntime.dll" "$bin_dir/bin/onnxruntime.dll"; do
+            [[ -f $cand ]] && { ort_dll=$cand; break; }
+        done
+        [[ -n $ort_dll ]] || usage_die "archive: could not find onnxruntime.dll in $bin_dir (required beside agent-chat-host.exe)"
+    fi
+
+    local caller_out=0
+    if [[ -n $out_dir ]]; then
+        caller_out=1
+    else
+        out_dir=$REPO/release/$ver-$target
+    fi
+    prepare_out_dir "$out_dir" "$caller_out"
+
+    local src_sha dst_sha
+    src_sha=$(sha256_of "$bin")
+
+    if [[ $target == macos-aarch64 ]]; then
+        local work=$out_dir/.work
+        local stage=$work/macos-aarch64
+        local g=$stage/gateway
+        mkdir -p "$g/bin"
+        cp -R "$common_dir/gateway/." "$g/"
+        # Copy verbatim — never strip or alter bytes (preserves Mach-O code signatures).
+        cp -p "$bin" "$g/bin/agent-chat-host"
+        [[ -x $g/bin/agent-chat-host ]] || chmod 755 "$g/bin/agent-chat-host"
+        dst_sha=$(sha256_of "$g/bin/agent-chat-host")
+        [[ $src_sha == "$dst_sha" ]] || die "archive: binary changed during copy ($src_sha != $dst_sha)"
+        cp -R "$common_dir/licences-by-target/$target/." "$g/"
+        rm -rf "$g/systemd" "$g/shims"
+        echo "$bin_commit" > "$g/COMMIT"
+        cat > "$g/RELEASE.toml" <<EOF
+part = "gateway"
+version = "$ver"
+commit = "$bin_commit"
+dirty = $dirty
+target = "$target"
+rust = "$rust_ver"
+EOF
+
+        local arc_name="gateway-$ver-$target.tar.zst"
+        pack_gateway "$stage" "$out_dir/$arc_name" "$epoch"
+        (
+            cd "$out_dir"
+            sha256_line "$arc_name" > SHA256SUMS
+            sha256_line "$arc_name" > "$arc_name.sha256"
+            cat > release.toml <<EOF
+version = "$ver"
+commit = "$bin_commit"
+dirty = $dirty
+built = "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+rust = "$rust_ver"
+targets = ["$target"]
+
+[[archive]]
+file = "$arc_name"
+bytes = $(file_size_bytes "$arc_name")
+sha256 = "$(sha256_of "$arc_name")"
+EOF
+        )
+        rm -rf "$work"
+        say "assembled $target: $out_dir/$arc_name ($(du -h "$out_dir/$arc_name" | cut -f1))"
+    else
+        # windows-x86_64: plain folder containing gateway/ (zero systemd, zero shims).
+        local ort_src_sha ort_dst_sha
+        ort_src_sha=$(sha256_of "$ort_dll")
+        local g=$out_dir/gateway
+        mkdir -p "$g/bin"
+        cp -R "$common_dir/gateway/." "$g/"
+        # Copy verbatim — never strip or alter bytes (preserves Authenticode signatures).
+        cp -p "$bin" "$g/bin/agent-chat-host.exe"
+        dst_sha=$(sha256_of "$g/bin/agent-chat-host.exe")
+        [[ $src_sha == "$dst_sha" ]] || die "archive: binary changed during copy ($src_sha != $dst_sha)"
+        cp -p "$ort_dll" "$g/bin/onnxruntime.dll"
+        ort_dst_sha=$(sha256_of "$g/bin/onnxruntime.dll")
+        [[ $ort_src_sha == "$ort_dst_sha" ]] || die "archive: onnxruntime.dll changed during copy ($ort_src_sha != $ort_dst_sha)"
+        cp -R "$common_dir/licences-by-target/$target/." "$g/"
+        rm -rf "$g/systemd" "$g/shims"
+        echo "$bin_commit" > "$g/COMMIT"
+        cat > "$g/RELEASE.toml" <<EOF
+part = "gateway"
+version = "$ver"
+commit = "$bin_commit"
+dirty = $dirty
+target = "$target"
+rust = "$rust_ver"
+EOF
+        cat > "$out_dir/release.toml" <<EOF
+version = "$ver"
+commit = "$bin_commit"
+dirty = $dirty
+built = "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+target = "$target"
+rust = "$rust_ver"
+binary_sha256 = "$dst_sha"
+onnxruntime_sha256 = "$ort_dst_sha"
+EOF
+        say "assembled $target folder: $out_dir/gateway"
+    fi
+}
+
+# Dispatch `assemble` before checking Linux-only build tools or git repository state.
+if [[ ${1:-} == assemble ]]; then
+    shift
+    run_assemble "$@"
+    exit 0
+fi
+
 entries_read() {   # entries_read <host> [the command that runs that host here, when it isn't the host itself]
     local host=$1 kind a b said
     shift
@@ -67,18 +350,44 @@ for v, b in checkouts.items(): print(f"checkout\t{v}\t{b}")
         esac
     done <<< "$said"
 }
-VER=${1:?usage: deploy/archive <version> [x86_64|aarch64 ...]}
+
+MODE=linux
+if [[ ${1:-} == common ]]; then
+    MODE=common
+    shift
+fi
+
+VER=${1:?usage: deploy/archive <version> [x86_64|aarch64 ...] | common <version> [out-dir] | assemble <common-dir> <target> <bin-dir> [out-dir] [--commit <sha>]}
 shift
-[[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || die "archive: $VER is not a version (0.1.0)"
-if (($#)); then ARCHS=("$@"); else ARCHS=(x86_64 aarch64); fi
+check_version "$VER"
+
 GLIBC=2.39
 TOOLCHAIN=${ARCHIVE_TOOLCHAIN:-1.95.0}
 IMAGE=localhost/pioneer-gateway-build:24.04
-OUT=${ARCHIVE_OUT:-$REPO/release/$VER}
-say() { printf 'archive :: %s\n' "$*"; }
-for t in podman zstd tar sha256sum python3 cargo objdump; do
-    command -v "$t" >/dev/null || die "archive: $t is not installed"
-done
+
+CALLER_OUT=0
+if [[ $MODE == common ]]; then
+    if (($#)); then
+        OUT=$1
+        CALLER_OUT=1
+        shift
+        (($# == 0)) || usage_die "archive: unexpected extra common arguments: $*"
+    elif [[ -n "${ARCHIVE_OUT:-}" ]]; then
+        OUT=$ARCHIVE_OUT
+        CALLER_OUT=1
+    else
+        OUT=$REPO/release/$VER-common
+    fi
+    for t in bwrap python3 cargo; do
+        command -v "$t" >/dev/null || die "archive: $t is not installed"
+    done
+else
+    if (($#)); then ARCHS=("$@"); else ARCHS=(x86_64 aarch64); fi
+    OUT=${ARCHIVE_OUT:-$REPO/release/$VER}
+    for t in podman zstd tar sha256sum python3 cargo objdump bwrap; do
+        command -v "$t" >/dev/null || die "archive: $t is not installed"
+    done
+fi
 cd "$REPO"
 
 # --- what it is built from ------------------------------------------------------------------------------
@@ -91,13 +400,18 @@ fi
 EPOCH=$(git log -1 --format=%ct)
 say "version $VER from $COMMIT$([[ $DIRTY == true ]] && echo ' (with uncommitted changes)')"
 
+# In `common` mode, validate/prepare the output folder BEFORE building the page so an unsafe caller-named
+# path fails immediately without touching any existing files or wasting a build.
+if [[ $MODE == common ]]; then
+    prepare_out_dir "$OUT" "$CALLER_OUT"
+fi
+
 # --- the page (the same for every machine type) and the build machine ---------------------------------
 export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
 # The page's WebAssembly names its sources' folders (panic locations, and Dioxus's asset list keeps each
 # asset's absolute path), so it is built with this tree and the cargo folder seen at neutral places
 # (bubblewrap: /tmp/pioneer-src, /tmp/pioneer-cargo, on a private /tmp), and Rust's own folder mapped out.
 # The program is built in the container, where the folders already are /src, /cargo and /rustup.
-command -v bwrap >/dev/null || die "archive: bwrap (bubblewrap) is not installed"
 CH=${CARGO_HOME:-$HOME/.cargo}
 # At most ARCHIVE_CPUS cores (default 4) for the whole build: the page build (bwrap) is pinned, the container capped.
 # Uncapped container compiles can saturate every core and starve interactive sessions on the host.
@@ -105,23 +419,19 @@ ARCHIVE_CPUS=${ARCHIVE_CPUS:-4}
 PIN=(taskset -c "$(( $(nproc) - ARCHIVE_CPUS ))-$(( $(nproc) - 1 ))" nice -n 19 ionice -c 3)
 REMAP="--remap-path-prefix=$HOME=/home/builder --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup --remap-path-prefix=/tmp/pioneer-cargo=/cargo --remap-path-prefix=/tmp/pioneer-src=/src"
 if deploy_flag release-reads-agent-entries; then
-    # The page links no agent's entry, so a checkout's build variable reaches only build.sh's own development
-    # host, which does not ship; the shipped program's entries are read after its build, below.
+    # Build only the OS-independent web bundles (`page/` + `hub-ui/`): never compile/link an unused
+    # Linux debug host binary here (clean `common` runners do not link a Linux host or ONNX Runtime).
     "${PIN[@]}" bwrap --dev-bind / / --tmpfs /tmp --bind "$REPO" /tmp/pioneer-src --bind "$CH" /tmp/pioneer-cargo --chdir /tmp/pioneer-src \
         --setenv CARGO_HOME /tmp/pioneer-cargo --setenv PIONEER_HOME_SHORT "" \
         --setenv RUSTFLAGS "$REMAP" \
-        ./build.sh
+        ./build.sh --page-only
 else
     "${PIN[@]}" bwrap --dev-bind / / --tmpfs /tmp --bind "$REPO" /tmp/pioneer-src --bind "$CH" /tmp/pioneer-cargo --chdir /tmp/pioneer-src \
         --setenv CARGO_HOME /tmp/pioneer-cargo --setenv PIONEER_HARNESS_REPO "" --setenv PIONEER_HOME_SHORT "" \
         --setenv RUSTFLAGS "$REMAP" \
-        ./build.sh
+        ./build.sh --page-only
 fi
-podman image exists "$IMAGE" || podman build -t "$IMAGE" -f deploy/archive-build/Containerfile deploy/archive-build
-
-WORK=$OUT/.work
-rm -rf "$OUT"
-mkdir -p "$WORK"
+[[ -f crates/pioneer-hub-ui/dist/index.html ]] || die "archive: crates/pioneer-hub-ui/dist/index.html is missing (build.sh did not produce hub-ui)"
 
 # Every crate linked into the program (for <target>) and the page (wasm32), plus third-party licence texts
 # (ONNX Runtime, fonts, icons, emoji table, CSS, colour palettes), LICENSE, and NOTICE. Fails closed if
@@ -134,6 +444,45 @@ licences() {   # licences <rust target> <gateway-dir>
     fi
     python3 "$REPO/deploy/collect-licences.py" --repo "$REPO" --target "$1" --out "$2" "${lt_args[@]}"
 }
+
+# ===============================================================================================================
+# COMMON MODE (shared web assets, config files, and per-target licence bundles; zero native binary, zero systemd)
+# ===============================================================================================================
+if [[ $MODE == common ]]; then
+    G=$OUT/gateway
+    mkdir -p "$G" "$OUT/licences-by-target/macos-aarch64" "$OUT/licences-by-target/windows-x86_64"
+    cp -a chat/dist/public "$G/page"
+    cp -a crates/pioneer-hub-ui/dist "$G/hub-ui"
+    install -m 644 agents/agents.toml "$G/agents.toml"
+    install -m 644 host/settings-list.toml "$G/settings-list.toml"
+
+    say "collecting licences for macos-aarch64 (aarch64-apple-darwin)"
+    licences aarch64-apple-darwin "$OUT/licences-by-target/macos-aarch64"
+    say "collecting licences for windows-x86_64 (x86_64-pc-windows-msvc)"
+    licences x86_64-pc-windows-msvc "$OUT/licences-by-target/windows-x86_64"
+
+    echo "$COMMIT" > "$OUT/COMMIT"
+    cat > "$OUT/COMMON.toml" <<EOF
+part = "gateway"
+version = "$VER"
+commit = "$COMMIT"
+dirty = $DIRTY
+epoch = $EPOCH
+rust = "$TOOLCHAIN"
+targets = ["macos-aarch64", "windows-x86_64"]
+EOF
+    say "common done: $OUT"
+    exit 0
+fi
+
+# ===============================================================================================================
+# DEFAULT LINUX MODE (unchanged output)
+# ===============================================================================================================
+podman image exists "$IMAGE" || podman build -t "$IMAGE" -f deploy/archive-build/Containerfile deploy/archive-build
+
+WORK=$OUT/.work
+rm -rf "$OUT"
+mkdir -p "$WORK"
 
 BUILT=()
 SKIPPED=()
@@ -186,7 +535,6 @@ for arch in "${ARCHS[@]}"; do
     install -m 755 "$shim" "$G/shims/cargo"
     strip --strip-debug "$G/shims/cargo" 2>/dev/null || true
     cp -a chat/dist/public "$G/page"
-    [[ -f crates/pioneer-hub-ui/dist/index.html ]] || die "archive: crates/pioneer-hub-ui/dist/index.html is missing (build.sh did not produce hub-ui)"
     cp -a crates/pioneer-hub-ui/dist "$G/hub-ui"
     install -m 644 agents/agents.toml "$G/agents.toml"
     install -m 644 host/settings-list.toml "$G/settings-list.toml"

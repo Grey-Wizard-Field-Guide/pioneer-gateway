@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `pioneer-hub-server`:
 //! 1. All v1 read endpoints return HTTP 200 and deserialize cleanly into `pioneer-hub-contract` types.
-//! 2. Delete `index.sqlite` -> full replay from `seq 0` -> byte-for-byte identical API results
+//! 2. Delete the projection -> full replay from `seq 0` -> byte-for-byte identical API results
 //!    (plus schema-version bump rebuild).
 //! 3. Incremental replay for `End` + `Edge` (moving a Story from `0.1.0` to `0.1.1`) and
 //!    `Node` + `Edge(Supersedes)` (superseding a Story Plan Doc).
@@ -182,7 +182,7 @@ async fn all_v1_endpoints_deserialize_and_rebuild_is_byte_for_byte_identical() {
     .unwrap();
     log.append(&[asset_ev]).unwrap();
 
-    // 2. Open server -> projects into real SQLite file `<data-dir>/projects/pioneer/index.sqlite`.
+    // Cold open replays all project events.
     let clock = Arc::new(FixedClock(FIXED_TS.into()));
     let (state, reports) =
         HubState::open_with_options(&data_dir, PROJECTION_SCHEMA_VERSION, live_cfg.clone(), clock.clone())
@@ -190,14 +190,7 @@ async fn all_v1_endpoints_deserialize_and_rebuild_is_byte_for_byte_identical() {
     assert!(reports["pioneer"].rebuilt_from_scratch);
     assert_eq!(reports["pioneer"].last_applied_seq, next_seq);
 
-    // Verify `index.sqlite` exists on disk and starts with the SQLite 3 file magic header.
-    let sqlite_path = project_dir.join("index.sqlite");
-    assert!(sqlite_path.is_file());
-    let magic = fs::read(&sqlite_path).unwrap();
-    assert!(
-        magic.starts_with(b"SQLite format 3\0"),
-        "expected genuine SQLite 3 database header"
-    );
+    assert_no_database(&project_dir);
 
     let app = router(state);
 
@@ -318,7 +311,7 @@ async fn all_v1_endpoints_deserialize_and_rebuild_is_byte_for_byte_identical() {
     let (status_404, _) = get_bytes(&app, "/api/releases/nonexistent").await;
     assert_eq!(status_404, StatusCode::NOT_FOUND);
 
-    // 4. Snapshot raw response bytes for EVERY endpoint before deleting `index.sqlite`.
+    // 4. Snapshot raw response bytes for EVERY endpoint before deleting the projection.
     let mut before_bytes: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     for &uri in V1_ENDPOINTS {
         let (status, bytes) = get_bytes(&app, uri).await;
@@ -326,15 +319,9 @@ async fn all_v1_endpoints_deserialize_and_rebuild_is_byte_for_byte_identical() {
         before_bytes.insert(uri, bytes);
     }
 
-    // Drop server state & delete `index.sqlite` (and any WAL/SHM sidecars).
+    // Drop the server and rebuild from durable records alone.
     drop(app);
-    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project_dir.join(suffix);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
-    assert!(!sqlite_path.exists());
+    assert_no_database(&project_dir);
 
     // 5. Reopen -> full replay from seq 0 -> assert byte-for-byte identical API output!
     let (rebuilt_state, rebuild_reports) = HubState::open_with_options(
@@ -353,7 +340,7 @@ async fn all_v1_endpoints_deserialize_and_rebuild_is_byte_for_byte_identical() {
         assert_eq!(status, StatusCode::OK, "after rebuild failed for {uri}");
         assert_eq!(
             after, before_bytes[uri],
-            "response for {uri} differed after deleting index.sqlite and replaying from seq 0"
+            "response for {uri} differed after deleting the projection and replaying from seq 0"
         );
     }
 
@@ -530,7 +517,7 @@ async fn incremental_replay_moves_story_and_supersedes_doc_cleanly() {
     );
     assert_eq!(story_view.data.docs.len(), 2);
 
-    // 3. Snapshot all endpoints after incremental mutations, delete `index.sqlite`,
+    // 3. Snapshot all endpoints after incremental mutations, delete the projection,
     //    and prove a full replay from seq 0 reproduces byte-for-byte identical output!
     let mut after_inc_bytes = BTreeMap::new();
     for &uri in V1_ENDPOINTS {
@@ -541,12 +528,6 @@ async fn incremental_replay_moves_story_and_supersedes_doc_cleanly() {
 
     drop(app);
     drop(state);
-    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project_dir.join(suffix);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
 
     let (rebuilt_state, rebuild_reports) = HubState::open_with_options(
         &data_dir,
@@ -938,16 +919,10 @@ async fn validated_writes_persist_update_queries_and_survive_full_replay_identic
         before_replay.insert(uri.clone(), bytes);
     }
 
-    // Delete index.sqlite and rebuild completely from seq 0
+    // Delete the projection and rebuild completely from seq 0
     let final_seq = log.last_seq().unwrap();
     drop(app);
     drop(state);
-    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project_dir.join(suffix);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
 
     let (rebuilt_state, rebuild_reports) = HubState::open_with_options(
         &data_dir,
@@ -965,7 +940,7 @@ async fn validated_writes_persist_update_queries_and_survive_full_replay_identic
         assert_eq!(status, StatusCode::OK, "after-replay GET {uri} failed");
         assert_eq!(
             bytes, before_replay[uri],
-            "response for {uri} diverged after deleting index.sqlite and replaying from seq 0"
+            "response for {uri} diverged after deleting the projection and replaying from seq 0"
         );
     }
 }
@@ -1293,7 +1268,7 @@ async fn durable_doc_upgrade_writes_file_advances_arch_doc_and_replays_identical
         if id == "plugins" && data["arch_doc_id"] == "doc-pluginsv2"
     )));
 
-    // 7. Snapshot every endpoint, delete index.sqlite, rebuild from seq 0 -> byte-for-byte identical!
+    // 7. Snapshot every endpoint, delete the projection, rebuild from seq 0 -> byte-for-byte identical!
     let mut endpoints: Vec<String> = V1_ENDPOINTS.iter().map(|s| (*s).to_owned()).collect();
     endpoints.push("/api/docs/doc-pluginsv2?project=pioneer".into());
 
@@ -1307,12 +1282,6 @@ async fn durable_doc_upgrade_writes_file_advances_arch_doc_and_replays_identical
     let final_seq = log.last_seq().unwrap();
     drop(app);
     drop(state);
-    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project_dir.join(suffix);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
 
     let (rebuilt_state, rebuild_reports) = HubState::open_with_options(
         &data_dir,
@@ -1330,7 +1299,7 @@ async fn durable_doc_upgrade_writes_file_advances_arch_doc_and_replays_identical
         assert_eq!(status, StatusCode::OK, "after-replay GET {uri} failed");
         assert_eq!(
             bytes, before_replay[uri],
-            "response for {uri} diverged after deleting index.sqlite and replaying from seq 0"
+            "response for {uri} diverged after deleting the projection and replaying from seq 0"
         );
     }
 }
@@ -1572,7 +1541,7 @@ async fn patch_story_and_task_text_fields_persist_through_log_projection_and_ful
             && data["description"] == "Updated task description text"
     )));
 
-    // 5. Verify SQLite projection queries before full replay.
+    // 5. Verify in-memory projection queries before full replay.
     let before_story =
         get_json::<StoryView>(&app, "/api/stories/story-plugins?project=pioneer").await;
     assert_eq!(before_story.data.story.title, "Edited Plugin Story Title");
@@ -1590,16 +1559,10 @@ async fn patch_story_and_task_text_fields_persist_through_log_projection_and_ful
     assert_eq!(before_task.title, "Edited Task Title");
     assert_eq!(before_task.description, "Updated task description text");
 
-    // 6. Delete index.sqlite and rebuild completely from seq 0 -> full replay preserves all edits!
+    // 6. Delete the projection and rebuild completely from seq 0 -> full replay preserves all edits!
     let final_seq = log.last_seq().unwrap();
     drop(app);
     drop(state);
-    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project_dir.join(suffix);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
 
     let (rebuilt_state, rebuild_reports) = HubState::open_with_options(
         &data_dir,
@@ -1813,7 +1776,7 @@ async fn patch_story_ready_stage_depends_on_sort_order_and_cycle_rejection() {
         log_snapshot_before_invalid
     );
 
-    // 5. Snapshot responses before delete-SQLite + full replay
+    // 5. Snapshot responses before cold start + full replay
     let (s1, before_stories_bytes) = get_bytes(&app, "/api/stories?project=pioneer").await;
     assert_eq!(s1, StatusCode::OK);
     let (s2, before_story_view_bytes) =
@@ -1823,12 +1786,6 @@ async fn patch_story_ready_stage_depends_on_sort_order_and_cycle_rejection() {
     let final_seq = log.last_seq().unwrap();
     drop(app);
     drop(state);
-    for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project_dir.join(suffix);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
 
     let (rebuilt_state, rebuild_reports) = HubState::open_with_options(
         &data_dir,
@@ -1847,7 +1804,7 @@ async fn patch_story_ready_stage_depends_on_sort_order_and_cycle_rejection() {
         get_bytes(&rebuilt_app, "/api/stories/story-bundle?project=pioneer").await;
     assert_eq!(s4, StatusCode::OK);
 
-    // Byte-for-byte identical after delete-SQLite + full replay!
+    // Byte-for-byte identical after cold start + full replay!
     assert_eq!(before_stories_bytes, after_stories_bytes);
     assert_eq!(before_story_view_bytes, after_story_view_bytes);
 
@@ -2237,12 +2194,6 @@ async fn task_edit_merges_only_submitted_fields_and_replays_without_lost_updates
     expected.blocked_reason = None;
     assert_eq!(cleared.data, expected);
     drop(app);
-    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-        let p = project.join(name);
-        if p.exists() {
-            fs::remove_file(p).unwrap();
-        }
-    }
     let (rebuilt, _) =
         HubState::open_with_options(&data_dir, PROJECTION_SCHEMA_VERSION, live, clock).unwrap();
     let replay = get_json::<Vec<Task>>(&router(rebuilt), uri).await;
@@ -2335,12 +2286,6 @@ async fn check_stage_receipts(clarity:bool) {
         assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     }
     drop(app);
-    for file in ["index.sqlite", "index.sqlite-shm", "index.sqlite-wal"] {
-        let path = project.join(file);
-        if path.exists() {
-            fs::remove_file(path).unwrap();
-        }
-    }
     let app = open();
     let result: ApiEnvelope<StoryView> = get_json(&app, &format!("{path}?project=pioneer")).await;
     assert_eq!(result.data.story.stage, StoryStage::OnTest);
@@ -2455,12 +2400,6 @@ async fn release_patch_is_scoped_authorized_and_replays_in_order() {
     let updated = get_json::<Vec<ReleaseView>>(&app, list).await.data;
     assert_eq!(updated[0].release, expected);
     drop(app);
-    for file in ["index.sqlite", "index.sqlite-shm", "index.sqlite-wal"] {
-        let file = project.join(file);
-        if file.exists() {
-            fs::remove_file(file).unwrap();
-        }
-    }
     let replay = get_json::<Vec<ReleaseView>>(&open(true), list).await.data;
     assert_eq!(json!(updated), json!(replay));
     assert_eq!(fs::read(log).unwrap(), after);
@@ -2560,16 +2499,83 @@ async fn complete_reopen_and_move_epic_after_replay() {
         let expected = read(&app, list).await;
         assert_eq!(expected != original, complete);
         drop(app);
-        for suffix in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-            let f = project.join(suffix);
-            if f.exists() {
-                fs::remove_file(f).unwrap()
-            }
-        }
         let cold = open();
         assert_eq!(read(&cold, list).await, expected);
         assert_eq!(read(&cold, "/api/stories?project=pioneer").await, stories);
         assert_eq!(read(&cold, story).await["story"]["epic_id"], "epic-storage");
         assert!(fs::read(&log).unwrap().starts_with(&before));
     }
+}
+
+fn assert_no_database(dir: &std::path::Path) {
+    for item in std::fs::read_dir(dir).unwrap() {
+        let item = item.unwrap();
+        assert!(!item.file_name().to_string_lossy().contains(".sqlite"));
+        if item.file_type().unwrap().is_dir() {
+            assert_no_database(&item.path());
+        }
+    }
+}
+
+#[test]
+fn memory_only_boot_append_and_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    seed_pioneer_0_1_0(data).unwrap();
+    let open = || HubState::open(data, LiveProbeConfig::default()).unwrap().0;
+    let state = open();
+    assert_no_database(data);
+    let log = EventLog::open(data.join("projects/pioneer")).unwrap();
+    log.append(&[EventRecord::edge(
+        log.last_seq().unwrap() + 1,
+        FIXED_TS,
+        "tester",
+        "story-jobs",
+        Relation::InRelease,
+        "0.1.1",
+        None,
+    )])
+    .unwrap();
+    assert_eq!(state.sync_all().unwrap()["pioneer"].events_applied, 1);
+    assert_no_database(data);
+    let expected = log.last_seq().unwrap();
+    drop(state);
+    let (_, reports) = HubState::open(data, LiveProbeConfig::default()).unwrap();
+    assert_eq!(reports["pioneer"].last_applied_seq, expected);
+    assert_no_database(data);
+}
+
+#[test]
+fn changed_prefix_replaces_edges_and_a_failed_batch_is_atomic() {
+    use pioneer_hub_server::projection::{MemoryProjectionStore, ProjectionStore};
+    let dir = tempfile::tempdir().unwrap();
+    let make = |id: &str| {
+        let log = EventLog::open(dir.path().join(id)).unwrap();
+        log.append(&[EventRecord::edge(
+            1,
+            FIXED_TS,
+            "tester",
+            "a",
+            Relation::DependsOn,
+            id,
+            None,
+        )])
+        .unwrap();
+        log
+    };
+    let store = MemoryProjectionStore::default();
+    store.sync_from_log(&make("first")).unwrap();
+    assert!(
+        store
+            .sync_from_log(&make("other"))
+            .unwrap()
+            .rebuilt_from_scratch
+    );
+    let end = |seq| EventRecord::end(seq, FIXED_TS, "tester", "a", Relation::DependsOn, "other");
+    assert!(store.apply_events(&[end(2), end(4)]).is_err());
+    assert_eq!(store.last_applied_seq().unwrap(), 1);
+    assert_eq!(
+        store.active_edges("a", &Relation::DependsOn).unwrap(),
+        ["other"]
+    );
 }

@@ -1,8 +1,7 @@
 //! Liminal-shaped append-only event log records (`node`, `edge`, `end`).
 //!
 //! Each `EventRecord` serializes as a single flat JSON object suitable for
-//! rotating JSONL segments (`events-0001.jsonl`) and clean replay into either
-//! SQLite (v1) or Pioneer 0.2's SLFS / Memory Store.
+//! rotating JSONL segments (`events-0001.jsonl`) and clean replay into the Rust in-memory projection.
 
 use std::collections::BTreeMap;
 use std::fmt;

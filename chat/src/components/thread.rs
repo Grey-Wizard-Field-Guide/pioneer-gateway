@@ -156,6 +156,24 @@ pub fn Thread(log: SessionLog, #[props(default)] pane: String, on_intent: EventH
             }
         });
     }
+    // Auto-scroll when a new in-flight mid-turn steer appears so the user always sees their message immediately.
+    {
+        let el = el.clone();
+        let mut last_inflight = use_hook(|| CopyValue::new(0usize));
+        use_effect(move || {
+            let count = log.inflight_steers.read().len();
+            let prev = *last_inflight.peek();
+            last_inflight.set(count);
+            if count > prev {
+                if let Some(e) = el.borrow().clone() {
+                    follow.set(true);
+                    unseen.set(0);
+                    fresh.set(false);
+                    e.set_scroll_top(e.scroll_height());
+                }
+            }
+        });
+    }
     // The newest row changing (a reply streaming in, a card's state) while away from the end
     // marks the button new. Subscribes to the newest row only; older pages put in front do not count.
     {
@@ -573,6 +591,14 @@ pub fn Thread(log: SessionLog, #[props(default)] pane: String, on_intent: EventH
                         }
                     }
                     div { style: "height: {pad_bottom}px" }
+                    {
+                        let inflight = log.inflight_steers.read().clone();
+                        rsx! {
+                            for steer in inflight {
+                                InflightSteerRow { key: "{steer.steer_id}", steer }
+                            }
+                        }
+                    }
                     if fork_last {
                         if let Some((name, when)) = fork_line.clone() {
                             ForkedFrom { name, when }
@@ -648,6 +674,61 @@ fn RewoundHere(when: String, record: String, on_intent: EventHandler<ChatIntent>
                 "Read the earlier branch"
             }
             span { class: "flex-1 h-px bg-line" }
+        }
+    }
+}
+
+/// One mid-turn steer currently in flight to the agent adapter, rendered directly in the thread
+/// immediately so user words never vanish while waiting for the agent's next step.
+#[component]
+fn InflightSteerRow(steer: crate::wire::InflightSteer) -> Element {
+    if let Some(from) = steer.mail_from {
+        return rsx! {
+            div { class: "flex min-w-0",
+                div { class: "row-gap min-w-0 flex-1 flex flex-col pb-[9px]",
+                    div {
+                        class: "inflight-mail-steer flex items-center gap-2 px-3 py-2 rounded-[10px] border border-dashed border-cyan/50 bg-cyan/5 text-[12px] text-cyan",
+                        "data-steer-state": "sending",
+                        "data-steer-id": "{steer.steer_id}",
+                        span { class: "size-[6px] rounded-full bg-yellow animate-pulse shrink-0" }
+                        span { class: "font-semibold shrink-0", "Mail from {from}" }
+                        span { class: "text-yellow text-[11px] font-semibold shrink-0", "· Sending at next step…" }
+                    }
+                }
+            }
+        };
+    }
+    let atts: Vec<crate::model::Att> = steer
+        .blocks
+        .iter()
+        .filter_map(|b| crate::model::att_of(b, &steer.text))
+        .collect();
+    rsx! {
+        div { class: "flex min-w-0",
+            div { class: "row-gap min-w-0 flex-1 flex flex-col pb-[9px]",
+                div { class: "user-row group flex justify-end min-w-0",
+                    div { class: "relative flex min-w-0 max-w-[min(720px,80%)]",
+                        div {
+                            class: "user-bubble inflight-steer min-w-0 bg-raised border border-blue-edge/60 rounded-[12px_12px_4px_12px] px-[13px] py-[9px] text-fg-strong whitespace-pre-wrap",
+                            "data-mid-turn": "yes",
+                            "data-steer-state": "sending",
+                            "data-steer-id": "{steer.steer_id}",
+                            div {
+                                class: "mid-turn-tag flex items-center gap-1.5 pb-1 text-yellow text-[11px] font-semibold",
+                                title: "Sent to the agent — it will pick this up at its next step. Click Stop & send now to interrupt immediately.",
+                                span { class: "size-[6px] rounded-full bg-yellow animate-pulse" }
+                                "Sending at next step…"
+                            }
+                            if !steer.text.is_empty() {
+                                "{steer.text}"
+                            }
+                            if !atts.is_empty() {
+                                super::attachments::SentAtts { atts }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

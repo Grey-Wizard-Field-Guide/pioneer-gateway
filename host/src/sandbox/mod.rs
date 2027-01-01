@@ -23,16 +23,20 @@ pub mod model;
 pub mod pre_tool_hook;
 
 pub use model::{
-    AccessRule, AccessTier, PathDecision, SessionAccessModel, SessionScratch,
+    AccessRule, AccessTier, PathDecision, SessionAccessModel, SessionOptIns, SessionScratch,
     footprint_has_session_scratch, is_kernel_excluded_secret_root,
-    is_kernel_excluded_secret_root_with_state, is_security_config_path,
-    is_sensitive_file_carveout, is_valid_session_scratch_id, register_gateway_state_dir,
+    is_kernel_excluded_secret_root_with_state, is_secondary_git_worktree, is_security_config_path,
+    is_sensitive_file_carveout, is_valid_session_scratch_id, register_gateway_mail_dir,
+    register_gateway_state_dir,
     resolve_path_strict, resolve_session_scratch,
 };
 pub(crate) use model::is_gateway_agent_runtime_subdir_current;
+#[cfg(test)]
+pub(crate) use model::is_gateway_runtime_session_dir_current;
 pub use pre_tool_hook::{
-    VERIFIED_SESSION_ENV_VAR, evaluate_pre_tool_guard_input_with_session,
-    extract_path_bearing_values, install_pre_tool_hook, maybe_run_pre_tool_guard,
+    VERIFIED_SESSION_ENV_VAR, VERIFIED_SESSION_FILE_ENV_VAR,
+    evaluate_pre_tool_guard_input_with_session, extract_path_bearing_values, install_pre_tool_hook,
+    maybe_run_pre_tool_guard, read_verified_session_id_from_file,
 };
 
 /// One materialized OS sandbox rule carrying explicit `R/W/X` access flags.

@@ -926,6 +926,20 @@ pub fn PermissionGate(
             }
         }
     };
+    let approval_gated = try_use_context::<crate::features::display_host::PaneApprovalGateCtx>()
+        .is_some_and(|c| (c.gated)());
+    if approval_gated {
+        return rsx! {
+            div {
+                class: if dangerous { "gate gate-display-locked relative outline-none border border-red/70 border-l-[3px] border-l-red rounded-[9px] bg-gate overflow-hidden px-3.5 py-2.5 text-[12px] text-fg-dim" } else { "gate gate-display-locked relative outline-none border border-yellow/70 border-l-[3px] border-l-yellow rounded-[9px] bg-gate overflow-hidden px-3.5 py-2.5 text-[12px] text-fg-dim" },
+                "data-approval-gated": "yes",
+                div { class: "flex items-center gap-2 text-yellow font-semibold text-[12px]",
+                    span { "⚠" }
+                    span { "Needs approval · open 1:1 Focus to review and answer" }
+                }
+            }
+        };
+    }
     let mut answer_key = answer.clone();
     let options_for_key = options.clone();
     let count = options.len();
@@ -937,6 +951,9 @@ pub fn PermissionGate(
             // Never steal focus on mount: a permission card arriving from any pane must not
             // blur an active composer (which stops voice dictation) or intercept Enter mid-typing.
             onkeydown: move |e| {
+                if approval_gated {
+                    return;
+                }
                 let k = e.key();
                 match k {
                     Key::Character(c) if c.len() == 1 && ("1"..="9").contains(&c.as_str()) => {
@@ -1062,6 +1079,7 @@ pub fn PermissionGate(
                                         autocomplete: "off",
                                         disabled: expired,
                                         "data-name": "host-exec-password",
+                                        "data-no-dictation": "true",
                                         placeholder: if expired { "Approval expired" } else { "Host password (optional — only if sudo requires authentication)" },
                                         value: "{host_pw}",
                                         onclick: move |e| e.stop_propagation(),

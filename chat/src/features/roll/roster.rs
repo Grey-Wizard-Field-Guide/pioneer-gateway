@@ -1943,64 +1943,60 @@ fn AgentFormModal(
                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                         div { class: "flex flex-col gap-1",
                             label { class: "text-[11.5px] font-medium text-muted", "Name (required)" }
-                            input {
-                                r#type: "text",
-                                class: "agent-form-name h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg-strong outline-none focus:border-blue",
-                                placeholder: "e.g. Pioneer Supervisor",
-                                value: "{name}",
-                                oninput: move |e| name.set(e.value()),
+                            crate::components::VoiceTextInput {
+                                class: "agent-form-name h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg-strong outline-none focus:border-blue".to_owned(),
+                                placeholder: "e.g. Pioneer Supervisor".to_owned(),
+                                value: name(),
+                                oninput: move |e: FormEvent| name.set(e.value()),
                             }
                         }
                         div { class: "flex flex-col gap-1",
                             label { class: "text-[11.5px] font-medium text-muted", "Role / Job Type" }
-                            input {
-                                r#type: "text",
-                                class: "agent-form-role h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg outline-none focus:border-blue",
-                                placeholder: "e.g. Engineering Supervisor",
-                                value: "{role}",
-                                oninput: move |e| role.set(e.value()),
+                            crate::components::VoiceTextInput {
+                                class: "agent-form-role h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg outline-none focus:border-blue".to_owned(),
+                                placeholder: "e.g. Engineering Supervisor".to_owned(),
+                                value: role(),
+                                oninput: move |e: FormEvent| role.set(e.value()),
                             }
                         }
                     }
                     div { class: "flex flex-col gap-1",
                         label { class: "text-[11.5px] font-medium text-muted", "Core Mission" }
-                        textarea {
-                            class: "agent-form-mission min-h-[68px] p-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12.5px] leading-relaxed outline-none focus:border-blue resize-y",
-                            placeholder: "2 to 3 lines describing this agent's ongoing mission",
-                            value: "{mission}",
-                            oninput: move |e| mission.set(e.value()),
+                        crate::components::VoiceTextArea {
+                            class: "agent-form-mission min-h-[68px] p-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12.5px] leading-relaxed outline-none focus:border-blue resize-y".to_owned(),
+                            placeholder: "2 to 3 lines describing this agent's ongoing mission".to_owned(),
+                            value: mission(),
+                            oninput: move |e: FormEvent| mission.set(e.value()),
                         }
                     }
                     div { class: "flex flex-col gap-1",
                         label { class: "text-[11.5px] font-medium text-muted", "Additional Instructions / Standing Rules" }
-                        textarea {
-                            class: "agent-form-rules min-h-[120px] p-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y",
-                            placeholder: "Workflow rules, approval boundaries, output standards (carried across every Roll)",
-                            value: "{rules}",
-                            oninput: move |e| rules.set(e.value()),
+                        crate::components::VoiceTextArea {
+                            class: "agent-form-rules min-h-[120px] p-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned(),
+                            placeholder: "Workflow rules, approval boundaries, output standards (carried across every Roll)".to_owned(),
+                            value: rules(),
+                            oninput: move |e: FormEvent| rules.set(e.value()),
                         }
                     }
                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                         if !is_edit {
                             div { class: "flex flex-col gap-1",
                                 label { class: "text-[11.5px] font-medium text-muted", "Workspace Folder" }
-                                input {
-                                    r#type: "text",
-                                    class: "agent-form-folder h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg font-mono text-[11.5px] outline-none focus:border-blue",
-                                    placeholder: "/path/to/workspace",
-                                    value: "{folder}",
-                                    oninput: move |e| folder.set(e.value()),
+                                crate::components::VoiceTextInput {
+                                    class: "agent-form-folder h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg font-mono text-[11.5px] outline-none focus:border-blue".to_owned(),
+                                    placeholder: "/path/to/workspace".to_owned(),
+                                    value: folder(),
+                                    oninput: move |e: FormEvent| folder.set(e.value()),
                                 }
                             }
                         }
                         div { class: "flex flex-col gap-1",
                             label { class: "text-[11.5px] font-medium text-muted", "Mailbox (optional)" }
-                            input {
-                                r#type: "text",
-                                class: "agent-form-mailbox h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg font-mono text-[11.5px] outline-none focus:border-blue",
-                                placeholder: "e.g. pioneer-supervisor",
-                                value: "{mailbox}",
-                                oninput: move |e| mailbox.set(e.value()),
+                            crate::components::VoiceTextInput {
+                                class: "agent-form-mailbox h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg font-mono text-[11.5px] outline-none focus:border-blue".to_owned(),
+                                placeholder: "e.g. pioneer-supervisor".to_owned(),
+                                value: mailbox(),
+                                oninput: move |e: FormEvent| mailbox.set(e.value()),
                             }
                             if renaming_mailbox {
                                 div { class: "text-[11px] text-blue", "Mail to the old address still routes here." }

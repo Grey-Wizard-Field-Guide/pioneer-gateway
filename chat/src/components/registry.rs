@@ -746,6 +746,7 @@ fn ChatBody(props: WidgetProps) -> Element {
                     queue: l.queue.read().clone(),
                     queue_mid: l.queue_mid.read().clone(),
                     queue_mail: l.queue_mail.read().clone(),
+                    inflight_steers: l.inflight_steers.read().len(),
                     queue_note: l.queue_note.read().clone(),
                     steering: entry.steering == Some(true),
                     log: Some(l),

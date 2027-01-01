@@ -70,6 +70,21 @@ pub fn PaneStatus(
         Some("USD") | None => format!("${c:.2}"),
         Some(other) => format!("{c:.2} {other}"),
     });
+    let posture_chip = crate::agents::on(wire::devflags::SECURITY_POSTURES_PREVIEW)
+        .then(|| e.runtime_posture.clone())
+        .flatten()
+        .map(|rp| {
+            let accept_all = crate::perms::accepting_all(e.session_id.0.as_ref());
+            let label = rp.effective.chip_label(accept_all);
+            let is_unsandboxed = rp.effective.is_unsandboxed();
+            let pending_restart = e.state != SessionState::Closed && rp.effective != rp.configured;
+            let cls = if is_unsandboxed {
+                "posture-chip shrink-0 inline-flex items-center gap-1 h-[18px] px-2 rounded-full border border-yellow/60 bg-yellow/10 text-yellow text-[10.5px] font-medium"
+            } else {
+                "posture-chip shrink-0 inline-flex items-center gap-1 h-[18px] px-2 rounded-full border border-green/50 bg-green/10 text-green text-[10.5px] font-medium"
+            };
+            (label, cls, is_unsandboxed, pending_restart)
+        });
     rsx! {
         div { class: "pane-status h-[22px] shrink-0 flex items-center gap-3 px-3 @[640px]:px-5 text-muted text-[11px] whitespace-nowrap overflow-hidden",
             "data-session": "{e.session_id.0}",
@@ -80,6 +95,21 @@ pub fn PaneStatus(
                 // Its agents and background commands working while it is not.
                 if e.state != SessionState::Working && e.others_working() {
                     span { class: "pane-agents text-blue shrink-0", "· {super::working_mark::things_word(e.agents_working(), e.commands_working())} working" }
+                }
+            }
+            if let Some((label, cls, is_unsandboxed, pending_restart)) = posture_chip {
+                span {
+                    class: "{cls}",
+                    "data-posture": if is_unsandboxed { "unsandboxed" } else { "protected" },
+                    title: if is_unsandboxed { "Running without OS file protection (Gateway secret env scrub stays active)" } else { "OS file protection active for this chat" },
+                    "{label}"
+                }
+                if pending_restart {
+                    span {
+                        class: "posture-restart-badge shrink-0 inline-flex items-center h-[18px] px-1.5 rounded-full border border-line2 bg-raised text-faint text-[10.5px]",
+                        title: "Posture changed in Settings; applies once this chat restarts",
+                        "Applies after restart"
+                    }
                 }
             }
             if let Some((used, size, pct)) = context {

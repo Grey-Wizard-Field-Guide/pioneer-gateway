@@ -50,6 +50,7 @@ pub mod workspace;
 pub mod memory;
 pub mod memory_backup;
 pub mod memory_capture;
+pub mod memory_mcp;
 pub mod sweep;
 pub mod dtview;
 pub mod machine;

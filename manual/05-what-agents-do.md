@@ -84,7 +84,7 @@ every folder. **Settings › Permissions** lists every kept answer and lets you 
 
 ## OS file protection
 
-**OS file protection** is **optional and off by default in Pioneer 0.1.3**. Turn it on in **Settings › Permissions**
+**OS file protection** is **optional and off by default in Pioneer 0.1.4**. Turn it on in **Settings › Permissions**
 (where you can toggle it globally and per agent). Turning OS file protection on, or adding a folder exception, applies
 to chats started or restarted after the change; restart open chats to cover them. When OS file protection is off,
 shell commands inside your project default to your agent's normal approval prompts (or your saved Application Grants /

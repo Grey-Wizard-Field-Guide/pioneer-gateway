@@ -565,12 +565,11 @@ pub fn RollFromHarnessModal(
                             // Name
                             div { class: "flex flex-col gap-1",
                                 label { class: "text-[11.5px] font-semibold text-muted", "Agent Name (required)" }
-                                input {
-                                    r#type: "text",
-                                    class: "harness-input-name h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg-strong text-[12.5px] outline-none focus:border-blue",
-                                    maxlength: "80",
-                                    value: "{name}",
-                                    oninput: move |e| name.set(e.value()),
+                                crate::components::VoiceTextInput {
+                                    class: "harness-input-name h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg-strong text-[12.5px] outline-none focus:border-blue".to_owned(),
+                                    maxlength: Some("80".to_owned()),
+                                    value: name(),
+                                    oninput: move |e: FormEvent| name.set(e.value()),
                                 }
                             }
 
@@ -592,13 +591,12 @@ pub fn RollFromHarnessModal(
                                         if drafting_field().as_deref() == Some("role") { "Drafting…" } else { "Draft" }
                                     }
                                 }
-                                input {
-                                    r#type: "text",
-                                    class: "harness-input-role h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12.5px] outline-none focus:border-blue",
-                                    maxlength: "80",
-                                    placeholder: "e.g. Build Engineer",
-                                    value: "{role}",
-                                    oninput: move |e| {
+                                crate::components::VoiceTextInput {
+                                    class: "harness-input-role h-8 px-2.5 rounded-[7px] border border-line2 bg-bg text-fg text-[12.5px] outline-none focus:border-blue".to_owned(),
+                                    maxlength: Some("80".to_owned()),
+                                    placeholder: "e.g. Build Engineer".to_owned(),
+                                    value: role(),
+                                    oninput: move |e: FormEvent| {
                                         role.set(e.value());
                                         ai_role.set(false);
                                     },
@@ -623,11 +621,11 @@ pub fn RollFromHarnessModal(
                                         if drafting_field().as_deref() == Some("mission") { "Drafting…" } else { "Draft" }
                                     }
                                 }
-                                textarea {
-                                    class: "harness-input-mission min-h-[68px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y",
-                                    placeholder: "What this agent owns and what done looks like.",
-                                    value: "{mission}",
-                                    oninput: move |e| {
+                                crate::components::VoiceTextArea {
+                                    class: "harness-input-mission min-h-[68px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned(),
+                                    placeholder: "What this agent owns and what done looks like.".to_owned(),
+                                    value: mission(),
+                                    oninput: move |e: FormEvent| {
                                         mission.set(e.value());
                                         ai_mission.set(false);
                                     },
@@ -652,11 +650,11 @@ pub fn RollFromHarnessModal(
                                         if drafting_field().as_deref() == Some("standing_rules") { "Drafting…" } else { "Draft" }
                                     }
                                 }
-                                textarea {
-                                    class: "harness-input-rules min-h-[96px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y",
-                                    placeholder: "Standing guardrails and rules carried into every Roll.",
-                                    value: "{standing_rules}",
-                                    oninput: move |e| {
+                                crate::components::VoiceTextArea {
+                                    class: "harness-input-rules min-h-[96px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned(),
+                                    placeholder: "Standing guardrails and rules carried into every Roll.".to_owned(),
+                                    value: standing_rules(),
+                                    oninput: move |e: FormEvent| {
                                         standing_rules.set(e.value());
                                         ai_rules.set(false);
                                     },
@@ -666,11 +664,11 @@ pub fn RollFromHarnessModal(
                             // Handoff Summary
                             div { class: "flex flex-col gap-1",
                                 label { class: "text-[11.5px] font-semibold text-muted", "Initial Handoff Notes (optional)" }
-                                textarea {
-                                    class: "harness-input-handoff min-h-[60px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y",
-                                    placeholder: "Key context for the first Pioneer session (shared as background notes only).",
-                                    value: "{handoff_summary}",
-                                    oninput: move |e| handoff_summary.set(e.value()),
+                                crate::components::VoiceTextArea {
+                                    class: "harness-input-handoff min-h-[60px] p-2 rounded-[7px] border border-line2 bg-bg text-fg text-[12px] leading-relaxed outline-none focus:border-blue resize-y".to_owned(),
+                                    placeholder: "Key context for the first Pioneer session (shared as background notes only).".to_owned(),
+                                    value: handoff_summary(),
+                                    oninput: move |e: FormEvent| handoff_summary.set(e.value()),
                                 }
                             }
 

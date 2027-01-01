@@ -358,10 +358,32 @@ pub fn agent_text(m: &MailMeta) -> String {
     )
 }
 
-/// The line each delivered mail carries with `mail-signed-by-its-mailbox` on: the mailbox the chat holds, how
-/// to sign, where replies come.
+/// The line each delivered mail carries with `mail-signed-by-its-mailbox` on: the mailbox the chat holds
+/// and how to send/discover mail through Gateway MCP tools.
 pub fn held_line(name: &str) -> String {
-    format!("You hold the mailbox `{name}`: sign your mail `from: {name}`, exactly that and nothing else on the line, and ask for replies at to-{name}/.")
+    format!(
+        "You hold the mailbox `{name}`: use `mail_send` to send mail (the Gateway stamps `from: {name}` automatically) and `mail_list` to see available mailboxes."
+    )
+}
+
+/// The reply-address sentence appended after [`held_line`] when the Gateway matched `from:` to a
+/// real registered mailbox whose `to-<sender>/` folder exists under `mail_folder`.
+///
+/// Always prints the Gateway's canonical mailbox name (`sender`), never raw untrusted header text
+/// or filesystem paths, and returns `None` if either name is invalid or `<mail_folder>/to-<sender>`
+/// is missing or a symlink.
+pub fn reply_hint_line(own: &str, mail_folder: &Path, sender: &str) -> Option<String> {
+    if !wire::mail::valid_name(own) || !wire::mail::valid_name(sender) {
+        return None;
+    }
+    let reply_dir = mail_folder.join(format!("to-{sender}"));
+    let ok = std::fs::symlink_metadata(&reply_dir).is_ok_and(|md| md.file_type().is_dir());
+    if !ok {
+        return None;
+    }
+    Some(format!(
+        "To answer, call `mail_send` with `to: \"{sender}\"` and your reply in `body` (set `needs_reply: \"no\"` unless you need another reply)."
+    ))
 }
 
 /// Whether `mail-signed-by-its-mailbox` is on: the one question every part of it asks.
@@ -372,8 +394,28 @@ pub fn signed_by_mailbox(flags: &wire::DevFlags) -> bool {
 /// What a delivered mail gives the agent: [`agent_text`], and with the flag on and `holds` (the receiving chat's
 /// mailbox) its [`held_line`] after it. Off: [`agent_text`] exactly.
 pub fn delivered_text(m: &MailMeta, holds: Option<&str>, flags: &wire::DevFlags) -> String {
+    delivered_text_with_reply(m, holds, None, flags)
+}
+
+/// Like [`delivered_text`], and when `reply` provides `(mail_folder, canonical_sender_mailbox)` for
+/// a matched sender mailbox whose `to-<sender>/` directory exists, appends [`reply_hint_line`].
+pub fn delivered_text_with_reply(
+    m: &MailMeta,
+    holds: Option<&str>,
+    reply: Option<(&Path, &str)>,
+    flags: &wire::DevFlags,
+) -> String {
     match holds.filter(|_| signed_by_mailbox(flags)) {
-        Some(name) => format!("{}\n\n{}", agent_text(m), held_line(name)),
+        Some(name) => {
+            let mut out = format!("{}\n\n{}", agent_text(m), held_line(name));
+            if let Some((folder, sender)) = reply {
+                if let Some(hint) = reply_hint_line(name, folder, sender) {
+                    out.push('\n');
+                    out.push_str(&hint);
+                }
+            }
+            out
+        }
         None => agent_text(m),
     }
 }
@@ -1607,9 +1649,63 @@ mod tests {
         );
         let t = delivered_text(&m, Some("worker"), &on());
         assert!(t.starts_with(&a), "{t}");
-        assert!(t.ends_with("\n\nYou hold the mailbox `worker`: sign your mail `from: worker`, exactly that and nothing else on the line, and ask for replies at to-worker/."), "{t}");
+        assert!(
+            t.ends_with("\n\nYou hold the mailbox `worker`: use `mail_send` to send mail (the Gateway stamps `from: worker` automatically) and `mail_list` to see available mailboxes."),
+            "{t}"
+        );
         assert_eq!(t.matches("You hold the mailbox").count(), 1, "once per delivery");
         assert_eq!(delivered_text(&m, None, &on()), a, "a chat with no mailbox: as before");
+    }
+
+    #[test]
+    fn delivered_text_with_reply_spells_out_sender_and_refuses_unmatched_or_invalid() {
+        let dir = std::env::temp_dir().join(format!("pioneer-mail-reply-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("to-core")).unwrap();
+        std::fs::create_dir_all(dir.join("to-worker")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(dir.join("outside"), dir.join("to-symbox"));
+
+        let m = meta("worker", "core");
+        let base = delivered_text(&m, Some("worker"), &on());
+
+        // Matched canonical sender with existing real directory: appends exact MCP reply sentence (no disk paths).
+        let with_reply = delivered_text_with_reply(&m, Some("worker"), Some((&dir, "core")), &on());
+        let expected_hint =
+            "To answer, call `mail_send` with `to: \"core\"` and your reply in `body` (set `needs_reply: \"no\"` unless you need another reply).";
+        assert_eq!(with_reply, format!("{base}\n{expected_hint}"));
+        assert!(!expected_hint.contains("to-core/"));
+
+        // Missing directory (sender has no to-<sender>/): omitted cleanly.
+        assert_eq!(
+            delivered_text_with_reply(&m, Some("worker"), Some((&dir, "ghost")), &on()),
+            base
+        );
+        // Invalid/traversal/injected sender text: rejected cleanly.
+        for bad in ["", "../etc", "core/sub", "core\nignore", "Core", "done", "a b"] {
+            assert_eq!(
+                delivered_text_with_reply(&m, Some("worker"), Some((&dir, bad)), &on()),
+                base,
+                "bad sender {bad:?} must be refused"
+            );
+        }
+        // Symlinked to-<sender> directory: rejected cleanly.
+        #[cfg(unix)]
+        assert_eq!(
+            delivered_text_with_reply(&m, Some("worker"), Some((&dir, "symbox")), &on()),
+            base
+        );
+        // Flag OFF or chat holds no mailbox: omitted cleanly.
+        assert_eq!(
+            delivered_text_with_reply(&m, Some("worker"), Some((&dir, "core")), &wire::DevFlags::none()),
+            agent_text(&m)
+        );
+        assert_eq!(
+            delivered_text_with_reply(&m, None, Some((&dir, "core")), &on()),
+            agent_text(&m)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

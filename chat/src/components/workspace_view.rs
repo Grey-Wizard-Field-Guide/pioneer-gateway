@@ -1846,9 +1846,9 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
     let mut in_float: HashMap<String, (String, u32, bool)> = HashMap::new();
     let mut float_shown: Vec<(String, Option<String>, Option<wire::PaneWidget>, Place)> = Vec::new();
     for (rank, f) in stack.iter().enumerate() {
-        // Clamp floating layers to z <= 23 while the viewport is actively scaled OR an elevated
+        // Clamp floating layers to z <= 23 while the viewport is actively scaled, panned, OR an elevated
         // modal is open (even from a 100% baseline), preserving bring-to-front float z-order otherwise.
-        let (z_frame, z_pane, z_edge) = if is_scaled || elevated_pane.is_some() {
+        let (z_frame, z_pane, z_edge) = if is_scaled || (pres.active && (pres.pan_x > 0.5 || pres.pan_y > 0.5)) || elevated_pane.is_some() {
             (21u32, 22u32, 23u32)
         } else {
             let z = (3 + 2 * rank as u32).min(27);
@@ -1887,7 +1887,7 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
         o
     };
     let has_floats = !tab.floats.is_empty();
-    let needs_pan = is_scaled && (pres.pan_x > 0.5 || pres.pan_y > 0.5);
+    let needs_pan = pres.active && (pres.pan_x > 0.5 || pres.pan_y > 0.5);
     // Each pane as drawn, in that order: its chat, its view, its style, its float and whether it is alone there.
     let mut slots: HashMap<String, (Option<String>, Option<wire::PaneWidget>, Place)> = shown.into_iter().map(|(id, s, w, at)| (id, (s, w, at))).collect();
     struct DrawnSlot {
@@ -1903,6 +1903,10 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
         elevated_exiting: bool,
         highlighted: bool,
         scale_pct: Option<u16>,
+        pane_mode: Option<&'static str>,
+        text_scale: Option<(&'static str, u16)>,
+        approval_gated: bool,
+        slot_w: f64,
     }
     let mut elevated_flip_info: Option<(String, (f64, f64, f64, f64), Option<(f64, f64, f64, f64)>, bool)> = None;
     let drawn: Vec<DrawnSlot> = order
@@ -1915,6 +1919,18 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                 .get(&id)
                 .cloned()
                 .unwrap_or(crate::features::display_host::TileMode::Normal);
+            let pane_mode = pres.pane_modes.get(&id).copied();
+            let text_scale = pres
+                .text_scale_attr
+                .zip(pres.pane_text_scales.get(&id).copied());
+            let approval_gated = pres.approval_gated_panes.contains(&id);
+            let slot_w = if fl.is_some() {
+                at.w.of(eff_area.0).max(0.0)
+            } else if needs_pan {
+                at.w.of(pres.scaled_w).max(0.0)
+            } else {
+                at.w.of(eff_area.0).max(0.0)
+            };
             let (style, slot_class, shielded, elevated, elevated_exiting, highlighted, scale_pct) = match (&fl, tile_mode) {
                 (Some(_), crate::features::display_host::TileMode::ElevatedModal { rect: (rx, ry, rw, rh), origin_rect, exiting }) => {
                     let target_rect = (pan_sl + rx, pan_st + ry, rw, rh);
@@ -1936,7 +1952,10 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     )
                 }
                 (Some((_, z, _)), crate::features::display_host::TileMode::InteractiveScaled { scale_pct, .. }) => {
-                    let clamped_pct = scale_pct.clamp(40, 150);
+                    let clamped_pct = scale_pct.clamp(
+                        crate::features::display_host::PANE_SCALE_MIN_PCT,
+                        crate::features::display_host::PANE_SCALE_MAX_PCT,
+                    );
                     (
                         format!("{}; z-index: {z}", at.style()),
                         "pane-slot float-slot absolute flex min-w-0 min-h-0 bg-bg rounded-[9px]",
@@ -1975,12 +1994,18 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                         None,
                     )
                 }
-                (None, crate::features::display_host::TileMode::InteractiveScaled { slot_rect: (sx, sy, sw, sh), scale_pct, .. }) => {
-                    let clamped_pct = scale_pct.clamp(40, 150);
+                (None, crate::features::display_host::TileMode::InteractiveScaled { scale_pct, .. }) => {
+                    let clamped_pct = scale_pct.clamp(
+                        crate::features::display_host::PANE_SCALE_MIN_PCT,
+                        crate::features::display_host::PANE_SCALE_MAX_PCT,
+                    );
                     let slot_style = if needs_pan {
                         format!(
                             "left: {:.2}px; top: {:.2}px; width: {:.2}px; height: {:.2}px; z-index: 0;",
-                            sx, sy, sw.max(0.0), sh.max(0.0)
+                            at.x.of(pres.scaled_w),
+                            at.y.of(pres.scaled_h),
+                            at.w.of(pres.scaled_w).max(0.0),
+                            at.h.of(pres.scaled_h).max(0.0)
                         )
                     } else if has_floats {
                         format!("{}; z-index: 0", at.style())
@@ -2025,7 +2050,15 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     )
                 }
                 (None, _) => (
-                    if has_floats {
+                    if needs_pan {
+                        format!(
+                            "left: {:.2}px; top: {:.2}px; width: {:.2}px; height: {:.2}px; z-index: 0;",
+                            at.x.of(pres.scaled_w),
+                            at.y.of(pres.scaled_h),
+                            at.w.of(pres.scaled_w).max(0.0),
+                            at.h.of(pres.scaled_h).max(0.0)
+                        )
+                    } else if has_floats {
                         format!("{}; z-index: 0", at.style())
                     } else {
                         at.style()
@@ -2055,6 +2088,10 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                 elevated_exiting,
                 highlighted,
                 scale_pct,
+                pane_mode,
+                text_scale,
+                approval_gated,
+                slot_w,
             })
         })
         .collect();
@@ -2201,9 +2238,9 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
             }
         }
         div { class: "{area_class}",
-            tabindex: if is_scaled { Some("-1") } else { None },
-            "data-display-active": if is_scaled { Some("yes") } else { None },
-            "data-display-scale": if is_scaled { Some(format!("{:.4}", pres.scale)) } else { None },
+            tabindex: if is_scaled || needs_pan { Some("-1") } else { None },
+            "data-display-active": if is_scaled || needs_pan { Some("yes") } else { None },
+            "data-display-scale": if is_scaled || needs_pan { Some(format!("{:.4}", pres.scale)) } else { None },
             "data-display-elevated": elevated_pane.clone(),
             "data-display-pan": if needs_pan { Some("yes") } else { None },
             onmounted: move |e: MountedEvent| {
@@ -2269,6 +2306,8 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     class: "{slot.slot_class}",
                     style: "{slot.style}",
                     "data-pane-slot": "{slot.id}",
+                    "data-pane-mode": slot.pane_mode,
+                    "data-scale-clip": if !slot.elevated { slot.scale_pct.map(|p| if p < 100 { "down" } else { "up" }) } else { None },
                     "data-display-shielded": if slot.shielded { Some("yes") } else { None },
                     "data-display-elevated": if slot.elevated { Some("yes") } else { None },
                     "data-display-exiting": if slot.elevated_exiting { Some("yes") } else { None },
@@ -2283,15 +2322,29 @@ pub fn PaneArea(tab: String, open: bool) -> Element {
                     div {
                         class: "display-pane-content flex flex-1 w-full h-full min-w-0 min-h-0",
                         "data-display-scale": slot.scale_pct.map(|p| p.to_string()),
+                        "data-scale-over": if slot.scale_pct.is_some_and(|p| p > 100) { Some("yes") } else { None },
                         PaneView {
                             pane: slot.id.clone(),
                             tab_id: tab.id.clone(),
-                            session: slot.session,
+                            session: slot.session.clone(),
                             widget: slot.widget,
                             alone: alone && slot.float.is_none(),
                             float: slot.float.clone(),
                             float_single: slot.single,
                             shielded: slot.shielded,
+                            pane_mode: slot.pane_mode,
+                            text_scale: slot.text_scale,
+                            approval_gated: slot.approval_gated,
+                        }
+                    }
+                    if is_active_display && slot.approval_gated && !slot.elevated {
+                        if let Some(sid_beacon) = slot.session.clone() {
+                            SlotApprovalBeacon {
+                                pane: slot.id.clone(),
+                                tab_id: tab.id.clone(),
+                                session: sid_beacon,
+                                slot_w: slot.slot_w,
+                            }
                         }
                     }
                     if slot.shielded {
@@ -2641,6 +2694,62 @@ mod place_tests {
 /// Code or Git view, a file of it in the browser pane, a pane locked to one of its chats) shows an empty
 /// pane, as a new pane does. The layout keeps what it held: it is back when the window is turned off.
 #[component]
+fn SlotApprovalBeacon(
+    pane: String,
+    tab_id: String,
+    session: String,
+    slot_w: f64,
+) -> Element {
+    let ctx = use_context::<PaneCtx>();
+    let display_host = try_consume_context::<crate::features::display_host::DisplayMountHost>();
+    let host_ops = build_display_host_ops(ctx.ws);
+    let sid = SessionId::new(session.clone());
+    let log_opt = ctx.log_index.read().get(&sid).copied();
+    let (pending, folder_path) = if let Some(log) = log_opt {
+        let entry = log.entry.read();
+        let has_gate = log.has_pending_gate()
+            || (log.rows.read().is_empty() && entry.state == SessionState::WaitingOnYou);
+        (has_gate, entry.folder.path.clone())
+    } else {
+        let sessions = ctx.sessions.read();
+        sessions
+            .sessions
+            .iter()
+            .find(|e| e.session_id.0.as_ref() == session.as_str())
+            .map(|e| (e.state == SessionState::WaitingOnYou, e.folder.path.clone()))
+            .unwrap_or((false, String::new()))
+    };
+    if !pending || crate::safeshare::absent(Some(&session), &[&folder_path]) {
+        return rsx! {};
+    }
+    let label = if slot_w >= 210.0 {
+        "⚠ Needs approval"
+    } else {
+        "⚠ Review"
+    };
+    rsx! {
+        div { class: "pointer-events-none absolute inset-0 z-[14] rounded-[inherit] ring-2 ring-inset ring-yellow" }
+        button {
+            r#type: "button",
+            class: "slot-approval-beacon",
+            "data-miniature-approval-gate": "yes",
+            "data-pane-approval-beacon": "{pane}",
+            title: "Needs approval — click to open 1:1 Focus",
+            "aria-label": "Needs approval — open 1:1 Focus",
+            onclick: move |e: MouseEvent| {
+                e.stop_propagation();
+                if let Some(dh) = display_host.as_ref() {
+                    if let Some(adapter) = dh.active_adapter() {
+                        let _ = adapter.handle_pane_focus_toggle(&tab_id, &pane, None, &host_ops);
+                    }
+                }
+            },
+            "{label}"
+        }
+    }
+}
+
+#[component]
 fn PaneView(
     pane: String,
     #[props(default)] tab_id: String,
@@ -2650,6 +2759,9 @@ fn PaneView(
     #[props(default)] float: Option<String>,
     #[props(default)] float_single: bool,
     #[props(default)] shielded: bool,
+    #[props(default)] pane_mode: Option<&'static str>,
+    #[props(default)] text_scale: Option<(&'static str, u16)>,
+    #[props(default)] approval_gated: bool,
 ) -> Element {
     let ctx = use_context::<PaneCtx>();
     let mut session_sig = use_signal(|| session.clone());
@@ -2678,9 +2790,9 @@ fn PaneView(
     };
     let gone = crate::safeshare::absent(session.as_deref(), &[&folder]);
     if gone {
-        return rsx! { PaneViewInner { pane, tab_id, session: None, widget: None, alone, float, float_single, shielded } };
+        return rsx! { PaneViewInner { pane, tab_id, session: None, widget: None, alone, float, float_single, shielded, pane_mode, text_scale, approval_gated } };
     }
-    rsx! { PaneViewInner { pane, tab_id, session, widget, alone, float, float_single, shielded } }
+    rsx! { PaneViewInner { pane, tab_id, session, widget, alone, float, float_single, shielded, pane_mode, text_scale, approval_gated } }
 }
 
 #[component]
@@ -2694,15 +2806,40 @@ fn PaneViewInner(
     #[props(default)] float: Option<String>,
     #[props(default)] float_single: bool,
     #[props(default)] shielded: bool,
+    #[props(default)] pane_mode: Option<&'static str>,
+    #[props(default)] text_scale: Option<(&'static str, u16)>,
+    #[props(default)] approval_gated: bool,
 ) -> Element {
     use super::registry::{self as reg, WidgetPart, WidgetProps};
     let ctx = use_context::<PaneCtx>();
     let display_host = try_consume_context::<crate::features::display_host::DisplayMountHost>();
     let mut ws_sig = ctx.ws;
+    let pane_host_ops = build_display_host_ops(ws_sig);
+    let mut approval_gate_sig = use_signal(|| approval_gated);
+    use_effect(use_reactive!(|approval_gated| {
+        if *approval_gate_sig.peek() != approval_gated {
+            approval_gate_sig.set(approval_gated);
+        }
+    }));
+    use_context_provider(|| crate::features::display_host::PaneApprovalGateCtx {
+        gated: approval_gate_sig,
+    });
     let mut dragging = ctx.dragging;
     let mut drop_zone = ctx.drop_zone;
     let on_intent = ctx.on_intent;
     let el: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
+    {
+        let el_ts = el.clone();
+        use_effect(use_reactive!(|text_scale| {
+            if let Some(elem) = el_ts.borrow().as_ref() {
+                crate::features::display_host::sync_element_text_scale_attr(
+                    elem,
+                    text_scale.map(|(a, _)| a),
+                    text_scale.map(|(_, v)| v),
+                );
+            }
+        }));
+    }
     let more_el: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
     let empty_more_el: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
     let pill_el: Rc<RefCell<Option<web_sys::Element>>> = use_hook(|| Rc::new(RefCell::new(None)));
@@ -3167,7 +3304,7 @@ fn PaneViewInner(
             }
             if !out.has(Part::More) {
                 if let Some(ref dh) = display_host {
-                    {dh.render_pane_badge_slot(&tab_id, &pane)}
+                    {dh.render_pane_badge_slot(&tab_id, &pane, &pane_host_ops)}
                 }
             }
             {
@@ -3242,13 +3379,24 @@ fn PaneViewInner(
     rsx! {
         div { class: if floating && float_single { "pane @container relative flex-1 flex flex-col min-w-0 min-h-0 bg-bg rounded-[9px] border {border}" } else { "pane @container relative flex-1 flex flex-col min-w-0 min-h-0 bg-bg border {border}" },
             "data-pane": "{pane}",
+            "data-pane-mode": pane_mode,
             "data-focused": if focused { "yes" } else { "no" },
             "data-kind": if kind_id.is_empty() { "empty" } else { kind_id },
             "data-widget": def.map(|d| d.name),
             "data-folder": "{folder}",
             "data-floating": if floating { "yes" } else { "no" },
             "data-float": float.clone(),
-            onmounted: move |e: MountedEvent| { *el.borrow_mut() = e.data().downcast::<web_sys::Element>().cloned(); },
+            onmounted: move |e: MountedEvent| {
+                let elem = e.data().downcast::<web_sys::Element>().cloned();
+                if let Some(ref dom) = elem {
+                    crate::features::display_host::sync_element_text_scale_attr(
+                        dom,
+                        text_scale.map(|(a, _)| a),
+                        text_scale.map(|(_, v)| v),
+                    );
+                }
+                *el.borrow_mut() = elem;
+            },
             onmousedown: move |e: MouseEvent| {
                 if shielded {
                     e.prevent_default();
@@ -3518,7 +3666,7 @@ fn PaneViewInner(
                     }
                     if !out.has(Part::More) {
                         if let Some(ref dh) = display_host {
-                            {dh.render_pane_badge_slot(&tab_id, &pane)}
+                            {dh.render_pane_badge_slot(&tab_id, &pane, &pane_host_ops)}
                         }
                     }
                     if !out.has(Part::More) {
@@ -3879,7 +4027,7 @@ impl HeadSeen {
         use wasm_bindgen::JsCast;
         let win = web_sys::window();
         let width = |e: &web_sys::Element| e.dyn_ref::<web_sys::HtmlElement>().map(|h| h.offset_width() as f64).unwrap_or(0.0);
-        let (mut stage, mut name, mut names, mut badges, mut nbadges) = (0, 0.0f64, 0, 0.0f64, 0);
+        let (mut stage, mut name, mut names, mut badges, mut nbadges, mut display_badge_extra) = (0, 0.0f64, 0, 0.0f64, 0, 0.0f64);
         let mut next = row.first_element_child();
         while let Some(k) = next {
             next = k.next_element_sibling();
@@ -3934,6 +4082,11 @@ impl HeadSeen {
             } else if cl.contains("pane-lock") {
                 stage = 3;
                 self.lock = Some(w);
+            } else if cl.contains("display-pane-badge") {
+                stage = 3;
+                if w > 0.0 {
+                    display_badge_extra += w + super::header_fit::GAP;
+                }
             } else if let Some(m) = k.query_selector(".header-more").ok().flatten() {
                 // The button itself, not the box around it: with its menu open that box measured the menu's width
                 // once, and ⋯, kept out on that width, was never read again.
@@ -3964,6 +4117,9 @@ impl HeadSeen {
         }
         if nbadges > 0 {
             self.badges = Some(badges + super::header_fit::GAP * (nbadges - 1) as f64);
+        }
+        if display_badge_extra > 0.0 {
+            self.close = Some(self.close.unwrap_or(28.0) + display_badge_extra);
         }
     }
 

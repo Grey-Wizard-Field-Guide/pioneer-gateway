@@ -69,6 +69,11 @@ impl Held {
                 Op::SetAgentSandbox { agent, .. } => format!("perm-sandbox-agent:{}", agent.0),
                 Op::SetDeviceDefault { category, .. } => format!("perm-device-default:{}", category.id()),
                 Op::SetFolderDevice { folder, category, .. } => format!("perm-device-folder:{folder}:{}", category.id()),
+                Op::SetFolderPosture { folder, .. } => format!("perm-posture-folder:{folder}"),
+                Op::SetChatPosture { session_id, .. } => format!("perm-posture-chat:{session_id}"),
+                Op::ApplyPostureToIdle { .. } => "perm-posture-apply-idle".into(),
+                Op::SetProjectEnvOptIn { folder, .. } => format!("perm-env-opt-in:{folder}"),
+                Op::SetChatConfigOptIn { session_id, target, .. } => format!("perm-chat-cfg-opt-in:{session_id}:{target}"),
             },
             Held::MemoryBackupSetting { key, .. } => format!("memory-backup:{key}"),
         }

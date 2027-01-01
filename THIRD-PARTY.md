@@ -257,7 +257,6 @@ Each part's own licence files are in `licences/<name>-<version>/` where it ships
 | lazy_static | Rust crate | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs | yes |
 | libc | Rust crate | 0.2.190 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc | yes |
 | libloading | Rust crate | 0.8.9 | ISC | https://github.com/nagisa/rust_libloading/ | yes |
-| libsqlite3-sys | Rust crate | 0.41.0 | MIT | https://github.com/rusqlite/rusqlite | yes |
 | linux-raw-sys | Rust crate | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys | yes |
 | litemap | Rust crate | 0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x | yes |
 | litrs | Rust crate | 1.0.0 | MIT OR Apache-2.0 | https://github.com/LukasKalbertodt/litrs | yes |

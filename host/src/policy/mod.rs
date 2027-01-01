@@ -9,7 +9,12 @@ pub mod break_glass;
 pub mod shell_lexer;
 pub mod triager;
 
-pub use boundary::{ActionKind, ClassifiedAction, ServicePorts, classify_action};
+pub use boundary::{
+    ActionKind, BoundaryOptions, ClassifiedAction, ProtectedBoundaryConfig, ServicePorts,
+    classify_action_full,
+};
+#[cfg(test)]
+pub use boundary::classify_action;
 pub use break_glass::{
     BreakGlassOutput, ZeroizingSecret, invalidate_sudo_timestamp_sync, run_host_break_glass,
     run_host_break_glass_cancellable, take_host_auth_secret, zeroize_string,

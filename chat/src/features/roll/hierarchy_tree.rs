@@ -1364,23 +1364,21 @@ pub fn HierarchyTreeView(
 
                                     label { class: "flex flex-col gap-1",
                                         span { class: "text-[11px] text-muted", "Name" }
-                                        input {
-                                            r#type: "text",
-                                            class: "h-7 px-2 rounded-lg border border-line2 bg-bg text-fg outline-none focus:border-blue",
-                                            placeholder: "e.g. Backend Lead",
-                                            value: "{draft.name}",
-                                            oninput: move |e| manual_draft.write().name = e.value(),
+                                        crate::components::VoiceTextInput {
+                                            class: "h-7 px-2 rounded-lg border border-line2 bg-bg text-fg outline-none focus:border-blue".to_owned(),
+                                            placeholder: "e.g. Backend Lead".to_owned(),
+                                            value: draft.name.clone(),
+                                            oninput: move |e: FormEvent| manual_draft.write().name = e.value(),
                                         }
                                     }
                                     div { class: "grid grid-cols-2 gap-2",
                                         label { class: "flex flex-col gap-1",
                                             span { class: "text-[11px] text-muted", "Role" }
-                                            input {
-                                                r#type: "text",
-                                                class: "h-7 px-2 rounded-lg border border-line2 bg-bg text-fg outline-none focus:border-blue",
-                                                placeholder: "e.g. Backend",
-                                                value: "{draft.role}",
-                                                oninput: move |e| manual_draft.write().role = e.value(),
+                                            crate::components::VoiceTextInput {
+                                                class: "h-7 px-2 rounded-lg border border-line2 bg-bg text-fg outline-none focus:border-blue".to_owned(),
+                                                placeholder: "e.g. Backend".to_owned(),
+                                                value: draft.role.clone(),
+                                                oninput: move |e: FormEvent| manual_draft.write().role = e.value(),
                                             }
                                         }
                                         label { class: "flex flex-col gap-1",
@@ -1403,12 +1401,11 @@ pub fn HierarchyTreeView(
                                     }
                                     label { class: "flex flex-col gap-1",
                                         span { class: "text-[11px] text-muted", "Working folder" }
-                                        input {
-                                            r#type: "text",
-                                            class: "h-7 px-2 rounded-lg border border-line2 bg-bg font-mono text-[11px] text-fg outline-none focus:border-blue",
-                                            placeholder: "Inherit parent folder",
-                                            value: "{draft.working_folder}",
-                                            oninput: move |e| {
+                                        crate::components::VoiceTextInput {
+                                            class: "h-7 px-2 rounded-lg border border-line2 bg-bg font-mono text-[11px] text-fg outline-none focus:border-blue".to_owned(),
+                                            placeholder: "Inherit parent folder".to_owned(),
+                                            value: draft.working_folder.clone(),
+                                            oninput: move |e: FormEvent| {
                                                 let mut d = manual_draft.write();
                                                 d.working_folder = e.value();
                                                 d.wider_warning = None;
@@ -1418,18 +1415,18 @@ pub fn HierarchyTreeView(
                                     }
                                     label { class: "flex flex-col gap-1",
                                         span { class: "text-[11px] text-muted", "Core Mission (starter prompt)" }
-                                        textarea {
-                                            class: "min-h-[72px] p-2 rounded-lg border border-line2 bg-bg text-fg text-[11.5px] outline-none focus:border-blue",
-                                            value: "{draft.core_mission}",
-                                            oninput: move |e| manual_draft.write().core_mission = e.value(),
+                                        crate::components::VoiceTextArea {
+                                            class: "min-h-[72px] p-2 rounded-lg border border-line2 bg-bg text-fg text-[11.5px] outline-none focus:border-blue".to_owned(),
+                                            value: draft.core_mission.clone(),
+                                            oninput: move |e: FormEvent| manual_draft.write().core_mission = e.value(),
                                         }
                                     }
                                     label { class: "flex flex-col gap-1",
                                         span { class: "text-[11px] text-muted", "Standing Rules (picked up on next Roll)" }
-                                        textarea {
-                                            class: "min-h-[72px] p-2 rounded-lg border border-line2 bg-bg text-fg text-[11.5px] outline-none focus:border-blue",
-                                            value: "{draft.standing_rules}",
-                                            oninput: move |e| manual_draft.write().standing_rules = e.value(),
+                                        crate::components::VoiceTextArea {
+                                            class: "min-h-[72px] p-2 rounded-lg border border-line2 bg-bg text-fg text-[11.5px] outline-none focus:border-blue".to_owned(),
+                                            value: draft.standing_rules.clone(),
+                                            oninput: move |e: FormEvent| manual_draft.write().standing_rules = e.value(),
                                         }
                                     }
 

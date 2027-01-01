@@ -80,7 +80,9 @@ impl BoundaryTriager {
                     _ => false,
                 })
             }
-            ActionKind::LocalWorkspaceCommand { command, norm } | ActionKind::ExternalCommand { command, norm, .. } => {
+            ActionKind::LocalWorkspaceCommand { command, norm }
+            | ActionKind::ProjectWrite { command, norm }
+            | ActionKind::ExternalCommand { command, norm, .. } => {
                 let exact = crate::risk::exact_words(command);
                 rows().find(|r| match &r.scope {
                     Scope::Prefix { words } => !words.is_empty() && norm == words,
@@ -179,7 +181,7 @@ impl RiskTriager for BoundaryTriager {
                     };
                 }
             }
-            ActionKind::LocalWorkspaceCommand { .. } if os_guarded => {
+            ActionKind::LocalWorkspaceCommand { .. } | ActionKind::ProjectWrite { .. } if os_guarded => {
                 return TriageDecision::Allow {
                     by: AnsweredBy::ProjectDefault,
                     note: Some("local workspace command inside approved folders".into()),
@@ -264,6 +266,7 @@ impl RiskTriager for BoundaryTriager {
             ),
             ActionKind::ExternalMcp { server, tool } => (Risk::Changes, format!("calls third-party MCP tool {server}/{tool}"), None, false, None),
             ActionKind::LocalWorkspaceCommand { .. } => (Risk::Changes, "runs local command (OS file protection unavailable)".into(), None, false, None),
+            ActionKind::ProjectWrite { .. } => (Risk::Changes, "resets or cleans exclusive worktree (OS file protection unavailable)".into(), None, false, None),
             ActionKind::ExternalCommand { reason, .. } => (Risk::Changes, reason.clone(), None, false, None),
             ActionKind::HardBlock { .. } | ActionKind::BreakGlass { .. } => unreachable!(),
         };

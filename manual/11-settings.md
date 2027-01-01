@@ -21,7 +21,7 @@ Settings restarts the Gateway or stops a chat. Three kinds of change are differe
   allowed addresses (**Remote access**) are never changed by an Editor message or web page without you. Every open
   Editor asks "Allow this change?". The change is made only when you click **Allow**. **Refuse** drops it, and an
   unanswered change expires after five minutes. *(Note: when **OS file protection** is off, which is the default in
-  0.1.3, an agent runs as your user account and can reach files you can; turn on **OS file protection** in
+  0.1.4, an agent runs as your user account and can reach files you can; turn on **OS file protection** in
   [Permissions](#permissions) if you want OS-level confinement.)*
 - **Changes that apply to new or restarted chats.** Turning **OS file protection** on, adding a folder exception, or
   changing hardware device access applies to chats started or restarted after the change. Restart open chats to cover
@@ -173,7 +173,7 @@ Switch to the **Projects** tab on the left to see every project, its folders and
 
 Pioneer separates permissions into two layers:
 
-1. **OS file protection (optional, off by default in Pioneer 0.1.3).** Turn it on with the master **OS file
+1. **OS file protection (optional, off by default in Pioneer 0.1.4).** Turn it on with the master **OS file
    protection** toggle at the top, and toggle individual agents underneath. Turning OS file protection on, or adding a
    folder exception, applies to chats started or restarted after the change; restart open chats to cover them. When OS
    file protection is enabled, Linux **Landlock** filesystem rules confine each enabled agent to its project folder and
@@ -434,8 +434,10 @@ By default the Gateway listens on `127.0.0.1` only. You have two clean ways to o
 - **Agent Teams & Org Canvas:** Adds an org-hierarchy Tree view, Team Management drawer, and owner-approved roster and team edit proposals inside the Agent Roster.
 - **Unified Agent Identity:** Keeps an agent's name, icon, current chat and mailbox together in one record.
 - **Shared project Rust cache:** Lets several copies (git worktrees) of one Rust project share compiled code, so builds are quicker. It needs **Agent build resource limits** turned on, `sccache` and `bubblewrap` installed, and a Linux 7.x kernel with Landlock ABI v9 (not available on stock Ubuntu 24.04). Without them, each chat keeps its own cache.
-- **Pioneer Hub:** Opens an existing Pioneer Hub planning board in a workspace pane. It cannot create a new board, so it is only useful if you already have a Hub folder.
+- **Pioneer Hub:** Opens an existing Pioneer Hub planning board in a workspace pane using SQLite-free pure-Rust storage. It cannot create a new board, so it is only useful if you already have a Hub folder.
 - **Contextual right-click menus:** Replaces chat and pane right-click menus with focused contextual menus, flyout submenus, shut-down chat registration, and Agent Roster row context menus.
+- **Voice dictation in every text input:** Enables voice dictation across text inputs and textareas throughout Pioneer (beyond the chat message box), with cursor-preserving insertion and inline microphone controls.
+- **Security postures & quiet permissions:** Reduces routine sandbox prompts, persists sticky per-chat Accept All across restarts, adds a calm Harness Native opt-out, allows safe secondary-worktree resets, and adds explicit project config opt-ins.
 
 ## About
 

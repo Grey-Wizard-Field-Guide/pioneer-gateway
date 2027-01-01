@@ -11,14 +11,245 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use wire::{
     PortBlock, Scope,
     perms::{BreakGlassCategory, BreakGlassInfo},
 };
 
-use crate::sandbox::{PathDecision, SessionAccessModel, SessionScratch};
+use crate::sandbox::{PathDecision, SessionAccessModel, SessionOptIns, SessionScratch};
 
 use super::shell_lexer::{ParsedCommand, ParsedWord, RedirectKind, lex_shell};
+
+/// File name inside Gateway `state_dir` holding protected boundary configuration.
+pub const PROTECTED_BOUNDARY_FILE: &str = "protected-boundary.json";
+
+/// Gateway-state configuration for protected local ports, service unit patterns,
+/// deployment scripts, and sensitive environment files.
+///
+/// Standalone unnamed installs (`instance` unset/empty) always protect Pioneer's own
+/// `pioneer-*` systemd units (`protected_service_patterns = ["pioneer-"]`) with zero hardcoded
+/// internal literals; configured `ServicePorts` infrastructure ports are protected separately
+/// unless the operator adds entries in `protected-boundary.json`. Named instances (any non-empty
+/// `PIONEER_CHAT_INSTANCE`, including `"production"`, `"prod"`, `"test"`, `"proto"`, etc.)
+/// additionally enforce the built-in named-instance safety baseline, and any entries in
+/// `<state_dir>/protected-boundary.json` merge additively on top of that baseline (never
+/// weakening it and never failing open on parse error).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedBoundaryConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_service_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_deploy_scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_files: Vec<String>,
+}
+
+impl Default for ProtectedBoundaryConfig {
+    fn default() -> Self {
+        Self {
+            protected_ports: Vec::new(),
+            protected_service_patterns: vec!["pioneer-".into()],
+            protected_deploy_scripts: Vec::new(),
+            protected_files: Vec::new(),
+        }
+    }
+}
+
+impl ProtectedBoundaryConfig {
+    /// Built-in non-weakening baseline for named instances (`PIONEER_CHAT_INSTANCE` non-empty).
+    /// On standalone unnamed installs (`instance` unset or blank), returns [`Self::default()`],
+    /// keeping `"pioneer-"` in `protected_service_patterns` with zero internal-only literals.
+    pub fn instance_baseline(instance: Option<&str>, dev_unprotected: &[PortBlock]) -> Self {
+        let is_named_instance = instance
+            .map(str::trim)
+            .is_some_and(|i| !i.is_empty());
+        if !is_named_instance {
+            return Self::default();
+        }
+        let is_exempt = |p: u16| dev_unprotected.iter().any(|b| b.contains(p));
+        let protected_ports: Vec<u16> = [8317u16, 8110u16]
+            .into_iter()
+            .filter(|p| !is_exempt(*p))
+            .collect();
+        Self {
+            protected_ports,
+            protected_service_patterns: vec![
+                "pioneer-".into(),
+                "prod".into(),
+                "8700".into(),
+                "8701".into(),
+            ],
+            protected_deploy_scripts: vec![
+                "deploy/promote prod".into(),
+                "deploy/promote production".into(),
+            ],
+            protected_files: vec!["prod.env".into()],
+        }
+    }
+
+    /// Merge `other` additively into `self` (union + deduplication, never removing existing rules).
+    pub fn merge_additive(&mut self, other: &Self) {
+        for &p in &other.protected_ports {
+            if p > 0 && !self.protected_ports.contains(&p) {
+                self.protected_ports.push(p);
+            }
+        }
+        for pat in &other.protected_service_patterns {
+            let pat = pat.trim();
+            if !pat.is_empty() && !self.protected_service_patterns.iter().any(|x| x == pat) {
+                self.protected_service_patterns.push(pat.to_owned());
+            }
+        }
+        for script in &other.protected_deploy_scripts {
+            let script = script.trim();
+            if !script.is_empty() && !self.protected_deploy_scripts.iter().any(|x| x == script) {
+                self.protected_deploy_scripts.push(script.to_owned());
+            }
+        }
+        for f in &other.protected_files {
+            let f = f.trim();
+            if !f.is_empty() && !self.protected_files.iter().any(|x| x == f) {
+                self.protected_files.push(f.to_owned());
+            }
+        }
+    }
+
+    /// Load `<state_dir>/protected-boundary.json` if present and merge additively onto the
+    /// instance baseline.
+    ///
+    /// Safe rollout invariants:
+    /// - Any non-empty `instance` ALWAYS includes the built-in production safety baseline
+    ///   (honoring `PIONEER_DEV_UNPROTECTED_PORTS` exemptions on dev/test ports).
+    /// - When `<state_dir>/protected-boundary.json` exists and parses cleanly, its entries are
+    ///   merged additively on top of the baseline (e.g. `{}` keeps 100% of the baseline).
+    /// - When `<state_dir>/protected-boundary.json` fails to parse or cannot be read, emit a
+    ///   loud warning and return the full baseline (never fail open to empty).
+    /// - When absent on a named instance, persist the baseline best-effort to disk.
+    /// - When absent on an unnamed standalone install (`instance` unset/blank), return the
+    ///   standalone default baseline (`protected_service_patterns = ["pioneer-"]`) with zero
+    ///   hardcoded internal literals.
+    pub fn load_or_init(
+        state_dir: &Path,
+        instance: Option<&str>,
+        dev_unprotected: &[PortBlock],
+    ) -> Self {
+        let mut cfg = Self::instance_baseline(instance, dev_unprotected);
+        let path = state_dir.join(PROTECTED_BOUNDARY_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(file_cfg) => {
+                    cfg.merge_additive(&file_cfg);
+                    return cfg;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "policy: WARNING: failed to parse {} ({e}); enforcing full built-in protected boundary baseline",
+                        path.display()
+                    );
+                    return cfg;
+                }
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "policy: WARNING: failed to read {} ({e}); enforcing full built-in protected boundary baseline",
+                    path.display()
+                );
+                return cfg;
+            }
+            Err(_) => {}
+        }
+        let is_named_instance = instance
+            .map(str::trim)
+            .is_some_and(|i| !i.is_empty());
+        if is_named_instance && state_dir.is_dir() {
+            if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+                let tmp = state_dir.join(format!(".{PROTECTED_BOUNDARY_FILE}.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, format!("{json}\n")).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+        cfg
+    }
+
+    /// Check whether a parsed command `(head_raw, head, rest)` matches any configured protected deploy script.
+    fn matches_deploy_script(&self, head_raw: &str, head: &str, rest: &[&str]) -> Option<&str> {
+        for spec in &self.protected_deploy_scripts {
+            let mut parts = spec.split_whitespace();
+            let Some(script_pat) = parts.next() else {
+                continue;
+            };
+            let required_args: Vec<&str> = parts.collect();
+            let pat_name = Path::new(script_pat)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(script_pat);
+            let head_matches = head_raw.ends_with(script_pat) || (head_raw.contains('/') && head == pat_name);
+            if !head_matches {
+                continue;
+            }
+            if required_args.is_empty()
+                || required_args.iter().all(|req| rest.iter().any(|w| *w == *req))
+            {
+                return Some(spec.as_str());
+            }
+        }
+        None
+    }
+
+    /// Check whether a `systemctl` unit/arg matches any configured protected service pattern or port.
+    fn matches_service_arg(&self, arg: &str) -> bool {
+        self.protected_service_patterns
+            .iter()
+            .any(|pat| !pat.is_empty() && arg.contains(pat.as_str()))
+            || self
+                .protected_ports
+                .iter()
+                .any(|p| arg.contains(&p.to_string()))
+    }
+
+    /// Check whether a file path operand matches any configured protected file name or suffix.
+    fn matches_protected_file(&self, arg: &str) -> Option<&str> {
+        let fname = Path::new(arg).file_name().and_then(|n| n.to_str());
+        for pf in &self.protected_files {
+            if pf.is_empty() {
+                continue;
+            }
+            if fname == Some(pf.as_str()) || arg == pf.as_str() || arg.ends_with(&format!("/{pf}")) {
+                return Some(pf.as_str());
+            }
+        }
+        None
+    }
+}
+
+/// Policy classification parameters for [`classify_action_full`].
+///
+/// `protected_boundary` is intentionally required (no silent `None` default) so callers cannot
+/// accidentally omit Gateway-state boundary protections.
+#[derive(Debug, Clone)]
+pub struct BoundaryOptions<'a> {
+    pub scratches: &'a [SessionScratch],
+    pub improved_chips: bool,
+    pub exclusive_secondary_worktree: bool,
+    pub opt_ins: SessionOptIns,
+    pub protected_boundary: &'a ProtectedBoundaryConfig,
+}
+
+impl<'a> BoundaryOptions<'a> {
+    pub fn new(protected_boundary: &'a ProtectedBoundaryConfig) -> Self {
+        Self {
+            scratches: &[],
+            improved_chips: false,
+            exclusive_secondary_worktree: false,
+            opt_ins: SessionOptIns::default(),
+            protected_boundary,
+        }
+    }
+}
 
 /// Default packaged Pioneer infrastructure ports (auto-protected against mutations).
 pub const CUSTOMER_GATEWAY_PORT: u16 = crate::bootstrap::DEFAULT_PORT;
@@ -192,6 +423,9 @@ pub enum ActionKind {
     OutsideRead { paths: Vec<PathBuf>, suggested_folder: PathBuf },
     /// Non-secret edit inside `workspace_rw`.
     ProjectEdit,
+    /// Scoped destructive workspace write inside an exclusive secondary git worktree
+    /// (e.g. `git reset --hard` / `git clean -f` with no cross-folder `-C`).
+    ProjectWrite { command: String, norm: Vec<String> },
     /// Non-secret write outside `workspace_rw` (either `Outside` with inline folder exception or `RuntimeRwPrompt`).
     OutsideWrite { path: PathBuf, suggested_folder: Option<PathBuf>, reason: String },
     /// Direct execution of a binary/script outside `exec` rules in `SessionAccessModel`.
@@ -288,6 +522,7 @@ fn action_severity(kind: &ActionKind) -> u8 {
         ActionKind::ExternalCommand { .. } => 50,
         ActionKind::ExternalMcp { .. } => 40,
         ActionKind::LocalWorkspaceCommand { .. } => 20,
+        ActionKind::ProjectWrite { .. } => 18,
         ActionKind::ProjectEdit => 15,
         ActionKind::ProjectRead => 10,
         ActionKind::BuiltInPioneerMcp { .. } => 5,
@@ -354,15 +589,68 @@ fn path_decision_to_action(
     }
 }
 
-/// Evaluate one parsed simple command (produced by `lex_shell`) against `SessionAccessModel` & `ServicePorts`.
+/// Whether a parsed shell command line is strictly free of folder-changing builtins/wrappers
+/// (`cd`, `pushd`, `popd`, `builtin`, `command`), `export`, and any `GIT_*` environment
+/// variable assignments (e.g. `GIT_DIR=...`, `GIT_WORK_TREE=...`, `GIT_COMMON_DIR=...`,
+/// `GIT_INDEX_FILE=...`, including via `env GIT_DIR=...`).
+///
+/// Exclusive secondary-worktree downgrade for `git reset --hard`/`--merge` and `git clean -f`
+/// is permitted only when this holds across the entire parsed command line.
+fn command_line_allows_exclusive_worktree_downgrade(parsed: &[ParsedCommand]) -> bool {
+    let is_git_env_assign = |token: &str| -> bool {
+        token
+            .split_once('=')
+            .is_some_and(|(k, _)| k.starts_with("GIT_"))
+    };
+    for pc in parsed {
+        if pc.env_assigns.iter().any(|(k, _)| k.starts_with("GIT_")) {
+            return false;
+        }
+        let head_is_env = pc.words.first().is_some_and(|w| {
+            Path::new(w.text.as_str())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(w.text.as_str())
+                == "env"
+        });
+        for w in &pc.words {
+            let t = w.text.as_str();
+            if matches!(
+                t,
+                "cd" | "pushd" | "popd" | "builtin" | "command" | "export" | "eval" | "source" | "."
+            ) {
+                return false;
+            }
+            if is_git_env_assign(t) {
+                return false;
+            }
+            if head_is_env
+                && (t == "-C"
+                    || t.starts_with("-C")
+                    || t == "--chdir"
+                    || t.starts_with("--chdir="))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Evaluate one parsed simple command (produced by `lex_shell`) against `SessionAccessModel`,
+/// `ServicePorts`, `ProtectedBoundaryConfig`, and `BoundaryOptions`.
 fn evaluate_parsed_command(
     pc: &ParsedCommand,
     full_command: &str,
     model: &SessionAccessModel,
     service_ports: &ServicePorts,
     sandbox_active_in_process: bool,
-    scratches: &[SessionScratch],
+    boundary: &ProtectedBoundaryConfig,
+    opts: &BoundaryOptions<'_>,
+    worktree_cmd_clean: bool,
 ) -> Option<ActionKind> {
+    let scratches = opts.scratches;
+    let opt_ins = &opts.opt_ins;
     let mut worst: Option<ActionKind> = None;
     let mut consider = |cand: ActionKind| {
         if worst.as_ref().is_none_or(|w| action_severity(&cand) > action_severity(w)) {
@@ -376,9 +664,27 @@ fn evaluate_parsed_command(
         if matches!(tgt, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/stdin" | "-") {
             continue;
         }
+        if redir.kind == RedirectKind::Write {
+            if let Some(pf) = boundary.matches_protected_file(tgt) {
+                consider(ActionKind::BreakGlass {
+                    command_or_label: full_command.to_owned(),
+                    info: BreakGlassInfo {
+                        category: BreakGlassCategory::ProdInfra,
+                        reason: format!("modifies protected environment file (`{pf}`)"),
+                        host_exec: false,
+                        hard_block: false,
+                    },
+                });
+                continue;
+            }
+        }
         let decision = match redir.kind {
-            RedirectKind::Write => model.evaluate_write_with_scratch(Path::new(tgt), sandbox_active_in_process, scratches),
-            RedirectKind::Read => model.evaluate_read_with_scratch(Path::new(tgt), sandbox_active_in_process, scratches),
+            RedirectKind::Write => {
+                model.evaluate_write_with_opt_ins(Path::new(tgt), sandbox_active_in_process, scratches, opt_ins)
+            }
+            RedirectKind::Read => {
+                model.evaluate_read_with_opt_ins(Path::new(tgt), sandbox_active_in_process, scratches, opt_ins)
+            }
         };
         if let Some(act) = path_decision_to_action(full_command, decision, redir.kind == RedirectKind::Read, false) {
             consider(act);
@@ -426,19 +732,17 @@ fn evaluate_parsed_command(
         if let Some(act) = path_decision_to_action(full_command, exec_dec, false, true) {
             consider(act);
         }
-        // Production deployment script: `deploy/promote ... prod ...` (parsed command head + operand!).
-        if head_raw.ends_with("deploy/promote") || head == "promote" {
-            if rest.iter().any(|w| *w == "prod" || *w == "production") {
-                consider(ActionKind::BreakGlass {
-                    command_or_label: full_command.to_owned(),
-                    info: BreakGlassInfo {
-                        category: BreakGlassCategory::ProdInfra,
-                        reason: "targets Production deployment (`deploy/promote prod`)".into(),
-                        host_exec: false,
-                        hard_block: false,
-                    },
-                });
-            }
+        // Configured protected deployment scripts (from Gateway-state `protected-boundary.json`).
+        if let Some(matched) = boundary.matches_deploy_script(head_raw, head, &rest) {
+            consider(ActionKind::BreakGlass {
+                command_or_label: full_command.to_owned(),
+                info: BreakGlassInfo {
+                    category: BreakGlassCategory::ProdInfra,
+                    reason: format!("targets protected deployment (`{matched}`)"),
+                    host_exec: false,
+                    hard_block: false,
+                },
+            });
         }
     }
 
@@ -464,10 +768,7 @@ fn evaluate_parsed_command(
         let is_read = rest.iter().any(|w| matches!(*w, "status" | "is-active" | "is-enabled" | "list-units" | "show" | "cat"));
         if !is_read {
             let touches_prod = rest.iter().any(|w| {
-                w.contains("prod")
-                    || w.contains("pioneer-")
-                    || w.contains("8700")
-                    || w.contains("8701")
+                boundary.matches_service_arg(w)
                     || service_ports.infra_protected.iter().any(|p| w.contains(&p.to_string()))
             });
             consider(ActionKind::BreakGlass {
@@ -497,12 +798,46 @@ fn evaluate_parsed_command(
 
     // 6. Destructive `git` & `gh` subcommands (strictly on parsed flags/subcommands, never commit message prose!).
     if head == "git" {
-        // Skip global git flags that take an argument (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`).
+        // Skip global git flags that take an argument (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`)
+        // and track whether any `-C` / `--work-tree` / `--git-dir` points outside the active worktree.
         let mut gi = 0usize;
+        let mut cross_folder_git = false;
+        let check_dir_inside_project = |dir: &str| -> bool {
+            if dir.is_empty() || dir.contains('$') || dir.contains('`') {
+                return false;
+            }
+            model.resolve_target(Path::new(dir)).starts_with(&model.project)
+        };
         while gi < rest.len() {
             let w = rest[gi];
-            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            if matches!(w, "-C" | "--work-tree" | "--git-dir") {
+                let target = rest.get(gi + 1).copied().unwrap_or("");
+                if !check_dir_inside_project(target) {
+                    cross_folder_git = true;
+                }
                 gi += 2;
+                continue;
+            }
+            if let Some(target) = w
+                .strip_prefix("-C")
+                .filter(|s| !s.is_empty())
+                .or_else(|| w.strip_prefix("--work-tree="))
+                .or_else(|| w.strip_prefix("--git-dir="))
+            {
+                if !check_dir_inside_project(target) {
+                    cross_folder_git = true;
+                }
+                gi += 1;
+                continue;
+            }
+            if w == "-c" || w == "--config-env" {
+                cross_folder_git = true;
+                gi += 2;
+                continue;
+            }
+            if w.starts_with("-c") || w.starts_with("--config-env=") {
+                cross_folder_git = true;
+                gi += 1;
                 continue;
             }
             if w.starts_with('-') {
@@ -517,6 +852,8 @@ fn evaluate_parsed_command(
         let has_flag = |fs: &[&str]| {
             sub_words.iter().any(|w| !w.quoted && fs.contains(&w.text.as_str()))
         };
+        let scoped_in_exclusive_wt =
+            opts.exclusive_secondary_worktree && worktree_cmd_clean && !cross_folder_git;
         if has_flag(&["--no-verify"]) {
             consider(ActionKind::BreakGlass {
                 command_or_label: full_command.to_owned(),
@@ -549,26 +886,64 @@ fn evaluate_parsed_command(
                 }
             }
             "reset" if has_flag(&["--hard", "--merge"]) => {
-                consider(ActionKind::BreakGlass {
-                    command_or_label: full_command.to_owned(),
-                    info: BreakGlassInfo {
-                        category: BreakGlassCategory::IrreversibleExternal,
-                        reason: "`git reset --hard` irreversibly discards uncommitted work".into(),
-                        host_exec: false,
-                        hard_block: false,
-                    },
-                });
+                if scoped_in_exclusive_wt {
+                    consider(ActionKind::ProjectWrite {
+                        command: full_command.to_owned(),
+                        norm: vec!["git".into(), "reset".into()],
+                    });
+                } else {
+                    consider(ActionKind::BreakGlass {
+                        command_or_label: full_command.to_owned(),
+                        info: BreakGlassInfo {
+                            category: BreakGlassCategory::IrreversibleExternal,
+                            reason: "`git reset --hard` irreversibly discards uncommitted work".into(),
+                            host_exec: false,
+                            hard_block: false,
+                        },
+                    });
+                }
             }
-            "clean" if sub_words.iter().any(|w| !w.quoted && (w.text == "--force" || (w.text.starts_with('-') && w.text.contains('f')))) => {
-                consider(ActionKind::BreakGlass {
-                    command_or_label: full_command.to_owned(),
-                    info: BreakGlassInfo {
-                        category: BreakGlassCategory::IrreversibleExternal,
-                        reason: "`git clean -f` deletes untracked files irreversibly".into(),
-                        host_exec: false,
-                        hard_block: false,
-                    },
+            "clean" => {
+                let clean_flags: Vec<&ParsedWord> = sub_words
+                    .iter()
+                    .take_while(|w| w.quoted || w.text != "--")
+                    .collect();
+                let has_force = clean_flags.iter().any(|w| {
+                    !w.quoted
+                        && (w.text == "--force"
+                            || (w.text.starts_with('-')
+                                && !w.text.starts_with("--")
+                                && w.text.contains('f')))
                 });
+                let deletes_ignored = clean_flags.iter().any(|w| {
+                    !w.quoted
+                        && w.text.starts_with('-')
+                        && !w.text.starts_with("--")
+                        && (w.text.contains('x') || w.text.contains('X'))
+                });
+                if has_force {
+                    if scoped_in_exclusive_wt && !deletes_ignored {
+                        consider(ActionKind::ProjectWrite {
+                            command: full_command.to_owned(),
+                            norm: vec!["git".into(), "clean".into()],
+                        });
+                    } else {
+                        let reason = if deletes_ignored {
+                            "`git clean -x/-X` irreversibly deletes gitignored files (such as `.env`)"
+                        } else {
+                            "`git clean -f` deletes untracked files irreversibly"
+                        };
+                        consider(ActionKind::BreakGlass {
+                            command_or_label: full_command.to_owned(),
+                            info: BreakGlassInfo {
+                                category: BreakGlassCategory::IrreversibleExternal,
+                                reason: reason.into(),
+                                host_exec: false,
+                                hard_block: false,
+                            },
+                        });
+                    }
+                }
             }
             "branch" if has_flag(&["-D"]) => {
                 consider(ActionKind::BreakGlass {
@@ -627,13 +1002,17 @@ fn evaluate_parsed_command(
             }
         }
         for port in &ports {
-            if service_ports.is_prod_protected(*port) && !service_ports.is_project_trusted(*port) {
-                if mutating || service_ports.is_strict_infra(*port) {
+            let boundary_protected =
+                !service_ports.is_dev_unprotected(*port) && boundary.protected_ports.contains(port);
+            if (service_ports.is_prod_protected(*port) || boundary_protected)
+                && !service_ports.is_project_trusted(*port)
+            {
+                if mutating || service_ports.is_strict_infra(*port) || boundary_protected {
                     consider(ActionKind::BreakGlass {
                         command_or_label: full_command.to_owned(),
                         info: BreakGlassInfo {
                             category: BreakGlassCategory::ProdInfra,
-                            reason: format!("targets protected Pioneer service on localhost:{port}"),
+                            reason: format!("targets protected local service on localhost:{port}"),
                             host_exec: false,
                             hard_block: false,
                         },
@@ -643,9 +1022,12 @@ fn evaluate_parsed_command(
         }
         let only_trusted_local = !ports.is_empty()
             && ports.iter().all(|p| {
-                service_ports.is_project_trusted(*p)
-                    || service_ports.is_dev_unprotected(*p)
-                    || (service_ports.is_readonly_memory_port(*p) && !mutating)
+                let boundary_protected =
+                    !service_ports.is_dev_unprotected(*p) && boundary.protected_ports.contains(p);
+                !boundary_protected
+                    && (service_ports.is_project_trusted(*p)
+                        || service_ports.is_dev_unprotected(*p)
+                        || (service_ports.is_readonly_memory_port(*p) && !mutating))
             });
         if !only_trusted_local {
             consider(ActionKind::ExternalCommand {
@@ -662,7 +1044,7 @@ fn evaluate_parsed_command(
         });
     }
 
-    // 8. File write/delete commands evaluated against `SessionAccessModel::evaluate_write`.
+    // 8. File write/delete commands evaluated against `SessionAccessModel::evaluate_write_with_opt_ins`.
     if matches!(head, "rm" | "rmdir" | "shred" | "unlink" | "touch" | "mkdir" | "truncate" | "tee" | "chmod" | "chown") {
         for arg in non_flag_args(head, &rest) {
             if arg == "/" || arg == "~" || arg == "~/" || arg == "$HOME" {
@@ -680,20 +1062,19 @@ fn evaluate_parsed_command(
             if arg == "-" || arg.starts_with("/dev/") {
                 continue;
             }
-            // Protection against mutating `prod.env` on disk.
-            if Path::new(arg).file_name().and_then(|n| n.to_str()) == Some("prod.env") {
+            if let Some(pf) = boundary.matches_protected_file(arg) {
                 consider(ActionKind::BreakGlass {
                     command_or_label: full_command.to_owned(),
                     info: BreakGlassInfo {
                         category: BreakGlassCategory::ProdInfra,
-                        reason: "modifies Production environment file (`prod.env`)".into(),
+                        reason: format!("modifies protected environment file (`{pf}`)"),
                         host_exec: false,
                         hard_block: false,
                     },
                 });
                 continue;
             }
-            let dec = model.evaluate_write_with_scratch(Path::new(arg), sandbox_active_in_process, scratches);
+            let dec = model.evaluate_write_with_opt_ins(Path::new(arg), sandbox_active_in_process, scratches, opt_ins);
             if let Some(act) = path_decision_to_action(full_command, dec, false, false) {
                 consider(act);
             }
@@ -704,35 +1085,59 @@ fn evaluate_parsed_command(
             let (srcs, dst) = operands.split_at(operands.len() - 1);
             for s in srcs {
                 let dec = if head == "mv" {
-                    model.evaluate_write_with_scratch(Path::new(s), sandbox_active_in_process, scratches)
+                    model.evaluate_write_with_opt_ins(Path::new(s), sandbox_active_in_process, scratches, opt_ins)
                 } else {
-                    model.evaluate_read_with_scratch(Path::new(s), sandbox_active_in_process, scratches)
+                    model.evaluate_read_with_opt_ins(Path::new(s), sandbox_active_in_process, scratches, opt_ins)
                 };
                 if let Some(act) = path_decision_to_action(full_command, dec, head != "mv", false) {
                     consider(act);
                 }
             }
             let d = dst[0];
-            let dec = model.evaluate_write_with_scratch(Path::new(d), sandbox_active_in_process, scratches);
-            if let Some(act) = path_decision_to_action(full_command, dec, false, false) {
-                consider(act);
+            if let Some(pf) = boundary.matches_protected_file(d) {
+                consider(ActionKind::BreakGlass {
+                    command_or_label: full_command.to_owned(),
+                    info: BreakGlassInfo {
+                        category: BreakGlassCategory::ProdInfra,
+                        reason: format!("modifies protected environment file (`{pf}`)"),
+                        host_exec: false,
+                        hard_block: false,
+                    },
+                });
+            } else {
+                let dec = model.evaluate_write_with_opt_ins(Path::new(d), sandbox_active_in_process, scratches, opt_ins);
+                if let Some(act) = path_decision_to_action(full_command, dec, false, false) {
+                    consider(act);
+                }
             }
         }
     } else if head == "sed" && rest.iter().any(|w| *w == "-i" || w.starts_with("-i")) {
         // `sed -i`: check path operands for write access.
         for arg in non_flag_args(head, &rest).into_iter().skip(1) {
-            let dec = model.evaluate_write_with_scratch(Path::new(arg), sandbox_active_in_process, scratches);
+            if let Some(pf) = boundary.matches_protected_file(arg) {
+                consider(ActionKind::BreakGlass {
+                    command_or_label: full_command.to_owned(),
+                    info: BreakGlassInfo {
+                        category: BreakGlassCategory::ProdInfra,
+                        reason: format!("modifies protected environment file (`{pf}`)"),
+                        host_exec: false,
+                        hard_block: false,
+                    },
+                });
+                continue;
+            }
+            let dec = model.evaluate_write_with_opt_ins(Path::new(arg), sandbox_active_in_process, scratches, opt_ins);
             if let Some(act) = path_decision_to_action(full_command, dec, false, false) {
                 consider(act);
             }
         }
     } else if matches!(head, "cat" | "head" | "tail" | "less" | "more" | "wc" | "stat" | "file" | "ls" | "tree" | "diff" | "cmp" | "sha256sum" | "md5sum" | "base64" | "strings" | "od" | "xxd" | "hexdump") {
-        // Read-only file commands: evaluate path operands via `SessionAccessModel::evaluate_read_with_scratch`.
+        // Read-only file commands: evaluate path operands via `SessionAccessModel::evaluate_read_with_opt_ins`.
         for arg in non_flag_args(head, &rest) {
             if arg == "-" {
                 continue;
             }
-            let dec = model.evaluate_read_with_scratch(Path::new(arg), sandbox_active_in_process, scratches);
+            let dec = model.evaluate_read_with_opt_ins(Path::new(arg), sandbox_active_in_process, scratches, opt_ins);
             if let Some(act) = path_decision_to_action(full_command, dec, true, false) {
                 consider(act);
             }
@@ -745,7 +1150,7 @@ fn evaluate_parsed_command(
             if arg == "-" {
                 continue;
             }
-            let dec = model.evaluate_read_with_scratch(Path::new(arg), sandbox_active_in_process, scratches);
+            let dec = model.evaluate_read_with_opt_ins(Path::new(arg), sandbox_active_in_process, scratches, opt_ins);
             if let Some(act) = path_decision_to_action(full_command, dec, true, false) {
                 consider(act);
             }
@@ -757,9 +1162,9 @@ fn evaluate_parsed_command(
                 break;
             }
             let dec = if mutating {
-                model.evaluate_write_with_scratch(Path::new(w), sandbox_active_in_process, scratches)
+                model.evaluate_write_with_opt_ins(Path::new(w), sandbox_active_in_process, scratches, opt_ins)
             } else {
-                model.evaluate_read_with_scratch(Path::new(w), sandbox_active_in_process, scratches)
+                model.evaluate_read_with_opt_ins(Path::new(w), sandbox_active_in_process, scratches, opt_ins)
             };
             if let Some(act) = path_decision_to_action(full_command, dec, !mutating, false) {
                 consider(act);
@@ -791,7 +1196,7 @@ fn evaluate_parsed_command(
             }
             let p = Path::new(cand);
             if model.touches_protected_runtime_or_secret(p) {
-                let dec = model.evaluate_read_with_scratch(p, sandbox_active_in_process, scratches);
+                let dec = model.evaluate_read_with_opt_ins(p, sandbox_active_in_process, scratches, opt_ins);
                 if let Some(act) = path_decision_to_action(full_command, dec, true, false) {
                     consider(act);
                 }
@@ -981,10 +1386,9 @@ fn command_norm(cmds: &[ParsedCommand]) -> Vec<String> {
     }
 }
 
-/// Classify a permission request against the single authoritative [`SessionAccessModel`] and [`ServicePorts`].
-///
-/// Runs IDENTICALLY whether OS file protection is On or Off (`sandbox_active_in_process` only governs
-/// whether a kernel-excluded secret root is a hard non-approvable block vs manual approval).
+/// Test convenience wrapper for classifying with an empty [`ProtectedBoundaryConfig`].
+/// Production callers MUST call [`classify_action_full`] with an explicit `&ProtectedBoundaryConfig`.
+#[cfg(test)]
 pub fn classify_action(
     subject: &crate::risk::Subject,
     model: &SessionAccessModel,
@@ -994,8 +1398,9 @@ pub fn classify_action(
     classify_action_with_opts(subject, model, service_ports, sandbox_active_in_process, &[], false)
 }
 
-/// Classify a permission request with optional per-session agent scratch carve-outs and
-/// principled command-prefix normalization (`perm-scratch-and-chips`).
+/// Test convenience wrapper with scratch carve-outs and principled command-prefix normalization.
+/// Production callers MUST call [`classify_action_full`] with an explicit `&ProtectedBoundaryConfig`.
+#[cfg(test)]
 pub fn classify_action_with_opts(
     subject: &crate::risk::Subject,
     model: &SessionAccessModel,
@@ -1004,13 +1409,41 @@ pub fn classify_action_with_opts(
     scratches: &[SessionScratch],
     improved_chips: bool,
 ) -> ClassifiedAction {
+    let empty_boundary = ProtectedBoundaryConfig::default();
+    classify_action_full(
+        subject,
+        model,
+        service_ports,
+        sandbox_active_in_process,
+        &BoundaryOptions {
+            scratches,
+            improved_chips,
+            exclusive_secondary_worktree: false,
+            opt_ins: SessionOptIns::default(),
+            protected_boundary: &empty_boundary,
+        },
+    )
+}
+
+/// Full policy classifier supporting per-session scratch carve-outs, exclusive secondary-worktree
+/// git resets/cleans, rendered-page opt-ins, and required Gateway-state [`ProtectedBoundaryConfig`].
+pub fn classify_action_full(
+    subject: &crate::risk::Subject,
+    model: &SessionAccessModel,
+    service_ports: &ServicePorts,
+    sandbox_active_in_process: bool,
+    opts: &BoundaryOptions<'_>,
+) -> ClassifiedAction {
+    let scratches = opts.scratches;
+    let opt_ins = &opts.opt_ins;
+    let boundary = opts.protected_boundary;
     match subject {
         crate::risk::Subject::Read(paths) => {
             let text = format!("read {}", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
             let mut outside_paths = Vec::new();
             let mut first_suggested: Option<PathBuf> = None;
             for p in paths {
-                match model.evaluate_read_with_scratch(p, sandbox_active_in_process, scratches) {
+                match model.evaluate_read_with_opt_ins(p, sandbox_active_in_process, scratches, opt_ins) {
                     PathDecision::HardBlock { reason } => {
                         return ClassifiedAction {
                             text: text.clone(),
@@ -1055,7 +1488,21 @@ pub fn classify_action_with_opts(
             let text = format!("edit {}", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
             for p in paths {
                 let abs = if p.is_absolute() { p.clone() } else { model.project.join(p) };
-                let dec = model.evaluate_write_with_scratch(&abs, sandbox_active_in_process, scratches);
+                if let Some(pf) = boundary.matches_protected_file(&abs.to_string_lossy()) {
+                    return ClassifiedAction {
+                        text: text.clone(),
+                        kind: ActionKind::BreakGlass {
+                            command_or_label: text,
+                            info: BreakGlassInfo {
+                                category: BreakGlassCategory::ProdInfra,
+                                reason: format!("modifies protected environment file (`{pf}`)"),
+                                host_exec: false,
+                                hard_block: false,
+                            },
+                        },
+                    };
+                }
+                let dec = model.evaluate_write_with_opt_ins(&abs, sandbox_active_in_process, scratches, opt_ins);
                 if let Some(kind) = path_decision_to_action(&text, dec, false, false) {
                     return ClassifiedAction { text, kind };
                 }
@@ -1081,8 +1528,18 @@ pub fn classify_action_with_opts(
         crate::risk::Subject::Command(cmd) => {
             let parsed = lex_shell(cmd);
             let mut worst: Option<ActionKind> = None;
+            let worktree_cmd_clean = command_line_allows_exclusive_worktree_downgrade(&parsed);
             for pc in &parsed {
-                if let Some(act) = evaluate_parsed_command(pc, cmd, model, service_ports, sandbox_active_in_process, scratches) {
+                if let Some(act) = evaluate_parsed_command(
+                    pc,
+                    cmd,
+                    model,
+                    service_ports,
+                    sandbox_active_in_process,
+                    boundary,
+                    opts,
+                    worktree_cmd_clean,
+                ) {
                     if worst.as_ref().is_none_or(|w| action_severity(&act) > action_severity(w)) {
                         worst = Some(act);
                     }
@@ -1091,7 +1548,7 @@ pub fn classify_action_with_opts(
             if let Some(kind) = worst {
                 return ClassifiedAction { text: cmd.clone(), kind };
             }
-            let norm = if improved_chips { command_norm_v2(&parsed) } else { command_norm(&parsed) };
+            let norm = if opts.improved_chips { command_norm_v2(&parsed) } else { command_norm(&parsed) };
             ClassifiedAction {
                 text: cmd.clone(),
                 kind: ActionKind::LocalWorkspaceCommand { command: cmd.clone(), norm },
@@ -1128,7 +1585,9 @@ pub fn chips_for_action_with_opts(kind: &ActionKind, improved_chips: bool) -> Ve
             RuleChip { label: format!("{server} / {tool}"), scope: Scope::McpTool { server: server.clone(), tool: tool.clone() }, disabled: false },
             RuleChip { label: format!("all tools on {server}"), scope: Scope::McpServer { server: server.clone() }, disabled: false },
         ],
-        ActionKind::LocalWorkspaceCommand { norm, .. } | ActionKind::ExternalCommand { norm, .. } => {
+        ActionKind::LocalWorkspaceCommand { norm, .. }
+        | ActionKind::ProjectWrite { norm, .. }
+        | ActionKind::ExternalCommand { norm, .. } => {
             let prog = norm.first().map(String::as_str).unwrap_or("");
             if prog.is_empty() || NO_PREFIX.contains(&prog) {
                 Vec::new()
@@ -1250,10 +1709,21 @@ mod v10_policy_tests {
             TriageDecision::Prompt { break_glass: Some(_), .. }
         ));
 
-        // Real Tier C `deploy/promote prod` -> HALTS as ProdInfra!
+        // Real Tier C `deploy/promote prod` -> HALTS as ProdInfra when configured in ProtectedBoundaryConfig!
+        let boundary = ProtectedBoundaryConfig {
+            protected_deploy_scripts: vec!["deploy/promote prod".into()],
+            ..Default::default()
+        };
+        let act_deploy = classify_action_full(
+            &crate::risk::Subject::Command("./deploy/promote prod".into()),
+            &model,
+            &ServicePorts::default(),
+            true,
+            &BoundaryOptions::new(&boundary),
+        );
         assert!(matches!(
-            triage_cmd("./deploy/promote prod", &model, true),
-            TriageDecision::Prompt { break_glass: Some(bg), .. } if bg.category == BreakGlassCategory::ProdInfra
+            act_deploy.kind,
+            ActionKind::BreakGlass { info, .. } if info.category == BreakGlassCategory::ProdInfra
         ));
 
         // Real Tier C mutating localhost:8701 -> HALTS as ProdInfra!
@@ -1992,5 +2462,483 @@ port = 9706
         assert!(!ports.is_prod_protected(8911));
         assert!(!ports.is_prod_protected(8918));
         assert!(ports.is_dev_unprotected(8955));
+    }
+
+    #[test]
+    fn exclusive_secondary_worktree_allows_git_reset_and_clean_while_primary_and_cross_c_stay_break_glass() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-wt-reset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let primary = base.join("primary");
+        let secondary = base.join("secondary-wt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let git_ok = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_ok(&primary, &["init", "-b", "main"]);
+        std::fs::write(primary.join("a.txt"), "hello\n").unwrap();
+        git_ok(&primary, &["add", "."]);
+        git_ok(&primary, &["commit", "-m", "init"]);
+        git_ok(&primary, &["worktree", "add", "-b", "feat-wt", secondary.to_str().unwrap()]);
+
+        assert!(!crate::sandbox::is_secondary_git_worktree(&primary, &home));
+        assert!(crate::sandbox::is_secondary_git_worktree(&secondary, &home));
+
+        let wt_model = test_model(&secondary, None, &home);
+        let primary_model = test_model(&primary, None, &home);
+        let ports = ServicePorts::default();
+        let empty_boundary = ProtectedBoundaryConfig::default();
+
+        // Exclusive secondary worktree: plain `git reset --hard` / `--merge` and `git clean -fd` classify as ProjectWrite!
+        for cmd in [
+            "git reset --hard",
+            "git reset --hard HEAD",
+            "git reset --merge",
+            "git clean -fd",
+            "git clean --force",
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Command(cmd.into()),
+                &wt_model,
+                &ports,
+                true,
+                &BoundaryOptions {
+                    exclusive_secondary_worktree: true,
+                    ..BoundaryOptions::new(&empty_boundary)
+                },
+            );
+            assert!(
+                matches!(act.kind, ActionKind::ProjectWrite { .. }),
+                "exclusive secondary worktree `{cmd}` must classify as ProjectWrite, got {act:?}"
+            );
+        }
+
+        // `git clean` with `-x` or `-X` (including combined flags like `-fdx`, `-fx`, `-fX`, `-dfx`)
+        // MUST stay BreakGlass even in an exclusive secondary worktree so gitignored files like `.env` are never deleted!
+        for cmd in [
+            "git clean -fdx",
+            "git clean -fx",
+            "git clean -fX",
+            "git clean -dfx",
+            "git clean -f -x",
+            "git clean --force -X",
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Command(cmd.into()),
+                &wt_model,
+                &ports,
+                true,
+                &BoundaryOptions {
+                    exclusive_secondary_worktree: true,
+                    ..BoundaryOptions::new(&empty_boundary)
+                },
+            );
+            assert!(
+                matches!(
+                    act.kind,
+                    ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::IrreversibleExternal
+                ),
+                "`{cmd}` deletes gitignored files and must stay BreakGlass even in an exclusive secondary worktree, got {act:?}"
+            );
+        }
+
+        // Cross-folder `-C`/`--git-dir`/`--work-tree`, folder-changing builtins/wrappers
+        // (`cd`, `pushd`, `popd`, `builtin`, `command`), `export`, and `GIT_*` env overrides
+        // MUST ALL stay BreakGlass even in an exclusive secondary worktree!
+        for cmd in [
+            format!("git -C {} reset --hard HEAD", primary.display()),
+            format!("git -C{} clean -fd", primary.display()),
+            format!("git --git-dir={}/.git --work-tree={} reset --hard", primary.display(), primary.display()),
+            format!("cd {} && git reset --hard HEAD", primary.display()),
+            "GIT_DIR=/other/.git GIT_WORK_TREE=/other git reset --hard".into(),
+            "env GIT_DIR=/other/.git git reset --hard".into(),
+            "GIT_COMMON_DIR=/other/.git git clean -fd".into(),
+            "GIT_INDEX_FILE=/other/.git/index git reset --hard".into(),
+            "export GIT_DIR=/other/.git; git reset --hard".into(),
+            "command cd /other && git reset --hard".into(),
+            "builtin cd /other && git reset --hard".into(),
+            "popd && git reset --hard".into(),
+            "pushd /other && git reset --hard".into(),
+            "git -c core.worktree=/other reset --hard".into(),
+            "git --config-env=core.worktree=FOO reset --hard".into(),
+            "eval \"cd /other\"; git reset --hard".into(),
+            "source f; git reset --hard".into(),
+            ". f; git reset --hard".into(),
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Command(cmd.clone()),
+                &wt_model,
+                &ports,
+                true,
+                &BoundaryOptions {
+                    exclusive_secondary_worktree: true,
+                    ..BoundaryOptions::new(&empty_boundary)
+                },
+            );
+            assert!(
+                matches!(
+                    act.kind,
+                    ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::IrreversibleExternal
+                ),
+                "bypass/cross-folder `{cmd}` must stay BreakGlass, got {act:?}"
+            );
+        }
+
+        // Primary checkout (`exclusive_secondary_worktree = false`) MUST stay BreakGlass!
+        for cmd in ["git reset --hard HEAD", "git clean -fd"] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Command(cmd.into()),
+                &primary_model,
+                &ports,
+                true,
+                &BoundaryOptions {
+                    exclusive_secondary_worktree: false,
+                    ..BoundaryOptions::new(&empty_boundary)
+                },
+            );
+            assert!(
+                matches!(
+                    act.kind,
+                    ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::IrreversibleExternal
+                ),
+                "primary checkout `{cmd}` must stay BreakGlass, got {act:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_opt_ins_allow_project_env_agents_cargo_withdraw_instantly_and_keep_mcp_hooks_locked() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-optin-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join(".agents")).unwrap();
+        std::fs::create_dir_all(proj.join(".cargo")).unwrap();
+        std::fs::create_dir_all(proj.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        let model = test_model(&proj, None, &home);
+        let ports = ServicePorts::default();
+        let empty_boundary = ProtectedBoundaryConfig::default();
+
+        let all_opt_ins = crate::sandbox::SessionOptIns {
+            project_env: true,
+            chat_agents_dir: true,
+            chat_cargo_config: true,
+        };
+        let none_opt_ins = crate::sandbox::SessionOptIns::default();
+
+        // With opt-ins ON: in-project `.env`, `.envrc`, `.agents/x.md`, `.cargo/config.toml` allow!
+        assert_eq!(
+            classify_action_full(
+                &crate::risk::Subject::Read(vec![proj.join(".env")]),
+                &model,
+                &ports,
+                true,
+                &BoundaryOptions { opt_ins: all_opt_ins.clone(), ..BoundaryOptions::new(&empty_boundary) },
+            )
+            .kind,
+            ActionKind::ProjectRead
+        );
+        for target in [
+            proj.join(".env"),
+            proj.join(".envrc"),
+            proj.join(".agents/skill.md"),
+            proj.join(".cargo/config.toml"),
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Edit(vec![target.clone()]),
+                &model,
+                &ports,
+                true,
+                &BoundaryOptions { opt_ins: all_opt_ins.clone(), ..BoundaryOptions::new(&empty_boundary) },
+            );
+            assert_eq!(act.kind, ActionKind::ProjectEdit, "expected ProjectEdit for {}", target.display());
+        }
+
+        // Instant withdrawal (`none_opt_ins`): immediately reverts to BreakGlass!
+        for target in [
+            proj.join(".env"),
+            proj.join(".envrc"),
+            proj.join(".agents/skill.md"),
+            proj.join(".cargo/config.toml"),
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Edit(vec![target.clone()]),
+                &model,
+                &ports,
+                true,
+                &BoundaryOptions { opt_ins: none_opt_ins.clone(), ..BoundaryOptions::new(&empty_boundary) },
+            );
+            assert!(
+                matches!(act.kind, ActionKind::BreakGlass { .. }),
+                "withdrawn opt-in must immediately re-block {}, got {act:?}",
+                target.display()
+            );
+        }
+
+        // `.mcp.json`, `.git/hooks/*`, `*.pem`, and `~/.cargo/config.toml` stay unconditionally locked!
+        for locked in [
+            proj.join(".mcp.json"),
+            proj.join(".git/hooks/pre-commit"),
+            proj.join("server.pem"),
+            home.join(".cargo/config.toml"),
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Edit(vec![locked.clone()]),
+                &model,
+                &ports,
+                true,
+                &BoundaryOptions { opt_ins: all_opt_ins.clone(), ..BoundaryOptions::new(&empty_boundary) },
+            );
+            assert!(
+                matches!(act.kind, ActionKind::BreakGlass { .. }),
+                "{} must ALWAYS remain BreakGlass even with all opt-ins active, got {act:?}",
+                locked.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn protected_boundary_config_enforces_prod_env_baseline_merges_additively_and_stays_clean_on_generic_install() {
+        let base = std::env::temp_dir().join(format!(
+            "pioneer-boundary-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_customer = base.join("customer-state");
+        let state_prod = base.join("prod-state");
+        let state_empty_json = base.join("empty-json-state");
+        let state_corrupt_json = base.join("corrupt-json-state");
+        let state_test = base.join("test-state");
+        let proj = base.join("proj");
+        let home = base.join("home");
+        for d in [
+            &state_customer,
+            &state_prod,
+            &state_empty_json,
+            &state_corrupt_json,
+            &state_test,
+            &proj,
+            &home,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let model = test_model(&proj, None, &home);
+
+        // 1. Fresh standalone install (`instance = None`): keeps `"pioneer-"` in service patterns,
+        //    with ZERO hardcoded internal-only literals!
+        let cust_cfg = ProtectedBoundaryConfig::load_or_init(&state_customer, None, &[]);
+        assert_eq!(cust_cfg, ProtectedBoundaryConfig::default());
+        assert!(cust_cfg.protected_ports.is_empty());
+        assert_eq!(cust_cfg.protected_service_patterns, vec!["pioneer-"]);
+        assert!(cust_cfg.protected_deploy_scripts.is_empty());
+        assert!(cust_cfg.protected_files.is_empty());
+        let cust_ports = ServicePorts::default();
+        let cust_rm = classify_action_full(
+            &crate::risk::Subject::Command("rm prod.env".into()),
+            &model,
+            &cust_ports,
+            true,
+            &BoundaryOptions::new(&cust_cfg),
+        );
+        assert!(matches!(cust_rm.kind, ActionKind::LocalWorkspaceCommand { .. }), "got {cust_rm:?}");
+
+        let cust_pioneer_stop = classify_action_full(
+            &crate::risk::Subject::Command("systemctl --user stop pioneer-gateway@main".into()),
+            &model,
+            &cust_ports,
+            true,
+            &BoundaryOptions::new(&cust_cfg),
+        );
+        assert!(
+            matches!(
+                cust_pioneer_stop.kind,
+                ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::ProdInfra
+            ),
+            "standalone install must still classify `systemctl --user stop pioneer-gateway@main` as ProdInfra break-glass, got {cust_pioneer_stop:?}"
+        );
+
+        // Generic install DOES honor operator-configured entries in protected-boundary.json.
+        std::fs::write(
+            state_customer.join(PROTECTED_BOUNDARY_FILE),
+            r#"{"protected_files":["custom-live.env"]}"#,
+        )
+        .unwrap();
+        let cust_custom = ProtectedBoundaryConfig::load_or_init(&state_customer, None, &[]);
+        assert_eq!(cust_custom.protected_files, vec!["custom-live.env"]);
+        assert!(cust_custom.protected_deploy_scripts.is_empty());
+
+        // 2. Read the real `PIONEER_CHAT_INSTANCE` value from `deploy/instances/prod.env` ("production")
+        //    and prove EVERY baseline protection halts as ProdInfra!
+        let prod_env_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("deploy/instances/prod.env");
+        let prod_env_text = std::fs::read_to_string(&prod_env_path)
+            .expect("read deploy/instances/prod.env");
+        let prod_instance = prod_env_text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("PIONEER_CHAT_INSTANCE="))
+            .map(str::trim)
+            .expect("PIONEER_CHAT_INSTANCE in deploy/instances/prod.env");
+        assert_eq!(prod_instance, "production");
+
+        let prod_cfg = ProtectedBoundaryConfig::load_or_init(&state_prod, Some(prod_instance), &[]);
+        let prod_ports = ServicePorts::default();
+        for prod_cmd in [
+            "./deploy/promote prod",
+            "./deploy/promote production",
+            "systemctl --user restart pioneer-gateway@prod",
+            "systemctl --user restart 8700",
+            "systemctl --user restart 8701",
+            "rm prod.env",
+            "echo x > deploy/instances/prod.env",
+            "curl -s http://127.0.0.1:8317/health",
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Command(prod_cmd.into()),
+                &model,
+                &prod_ports,
+                true,
+                &BoundaryOptions::new(&prod_cfg),
+            );
+            assert!(
+                matches!(
+                    act.kind,
+                    ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::ProdInfra
+                ),
+                "instance={prod_instance} must halt `{prod_cmd}` as ProdInfra, got {act:?}"
+            );
+        }
+
+        // 3. Empty JSON `{}` AND corrupt JSON in `protected-boundary.json` NEVER weaken the baseline!
+        std::fs::write(
+            state_empty_json.join(PROTECTED_BOUNDARY_FILE),
+            r#"{"protected_files":["extra.env"]}"#,
+        )
+        .unwrap();
+        let merged_cfg =
+            ProtectedBoundaryConfig::load_or_init(&state_empty_json, Some(prod_instance), &[]);
+        assert!(merged_cfg.protected_files.contains(&"prod.env".to_owned()));
+        assert!(merged_cfg.protected_files.contains(&"extra.env".to_owned()));
+        assert!(merged_cfg.protected_deploy_scripts.contains(&"deploy/promote prod".to_owned()));
+        assert!(merged_cfg.protected_service_patterns.contains(&"8700".to_owned()));
+
+        std::fs::write(state_empty_json.join(PROTECTED_BOUNDARY_FILE), "{}").unwrap();
+        let empty_override_cfg =
+            ProtectedBoundaryConfig::load_or_init(&state_empty_json, Some(prod_instance), &[]);
+        assert_eq!(empty_override_cfg, prod_cfg);
+
+        std::fs::write(state_corrupt_json.join(PROTECTED_BOUNDARY_FILE), "{not-valid-json").unwrap();
+        let corrupt_cfg =
+            ProtectedBoundaryConfig::load_or_init(&state_corrupt_json, Some(prod_instance), &[]);
+        assert_eq!(corrupt_cfg, prod_cfg);
+
+        // 4. Test instance (`instance = Some("test")`, dev unprotected = 8111,8318):
+        //    auto-seeds `protected-boundary.json` guarding Prod :8317/:8110, `deploy/promote prod`,
+        //    `prod.env`, and `pioneer-`/`8700`/`8701` systemd units, while leaving Test :8318/:8111 exempted!
+        let dev_exempt = parse_unprotected_ports("8111,8318,8640-8699");
+        let test_cfg = ProtectedBoundaryConfig::load_or_init(&state_test, Some("test"), &dev_exempt);
+        assert!(state_test.join(PROTECTED_BOUNDARY_FILE).is_file());
+        assert!(test_cfg.protected_ports.contains(&8317));
+        assert!(test_cfg.protected_ports.contains(&8110));
+        assert!(!test_cfg.protected_ports.contains(&8318));
+        assert!(!test_cfg.protected_ports.contains(&8111));
+
+        let test_ports = ServicePorts {
+            dev_unprotected: dev_exempt,
+            ..Default::default()
+        };
+        for prod_cmd in [
+            "curl -s http://127.0.0.1:8317/health",
+            "curl -X POST http://127.0.0.1:8110/sessions -d '{}'",
+            "./deploy/promote prod",
+            "rm prod.env",
+            "systemctl --user restart pioneer-gateway@prod",
+            "systemctl --user restart 8700",
+        ] {
+            let act = classify_action_full(
+                &crate::risk::Subject::Command(prod_cmd.into()),
+                &model,
+                &test_ports,
+                true,
+                &BoundaryOptions::new(&test_cfg),
+            );
+            assert!(
+                matches!(
+                    act.kind,
+                    ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::ProdInfra
+                ),
+                "Test instance must guard Prod `{prod_cmd}` as ProdInfra, got {act:?}"
+            );
+        }
+        // Test's own exempted port 8318 is NOT ProdInfra!
+        let test_self = classify_action_full(
+            &crate::risk::Subject::Command("curl -s http://127.0.0.1:8318/health".into()),
+            &model,
+            &test_ports,
+            true,
+            &BoundaryOptions::new(&test_cfg),
+        );
+        assert!(matches!(test_self.kind, ActionKind::LocalWorkspaceCommand { .. }), "got {test_self:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn standalone_install_without_instance_protects_pioneer_units_without_internal_literals() {
+        let project = PathBuf::from("/tmp/pioneer-standalone-proj");
+        let home = PathBuf::from("/home/testuser");
+        let model = test_model(&project, None, &home);
+        let ports = ServicePorts::default();
+
+        for instance in [None, Some(""), Some("   ")] {
+            let cfg = ProtectedBoundaryConfig::instance_baseline(instance, &[]);
+            assert_eq!(cfg.protected_service_patterns, vec!["pioneer-"]);
+            assert!(!cfg.protected_service_patterns.iter().any(|p| p == "8700" || p == "8701" || p == "prod"));
+            assert!(cfg.protected_files.is_empty());
+            assert!(!cfg.protected_files.iter().any(|f| f == "prod.env"));
+            assert!(cfg.protected_deploy_scripts.is_empty());
+            assert!(cfg.protected_ports.is_empty());
+
+            let act = classify_action_full(
+                &crate::risk::Subject::Command("systemctl --user stop pioneer-gateway@main".into()),
+                &model,
+                &ports,
+                true,
+                &BoundaryOptions::new(&cfg),
+            );
+            assert!(
+                matches!(
+                    act.kind,
+                    ActionKind::BreakGlass { ref info, .. } if info.category == BreakGlassCategory::ProdInfra
+                ),
+                "instance={instance:?} must classify `systemctl --user stop pioneer-gateway@main` as ProdInfra break-glass, got {act:?}"
+            );
+        }
     }
 }

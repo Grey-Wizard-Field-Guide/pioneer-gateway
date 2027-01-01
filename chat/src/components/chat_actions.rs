@@ -462,9 +462,10 @@ pub fn chat_items_compact(
     v
 }
 
-/// Compact pane layout menu (`context-menu-rethink` ON): at most 3 top-level rows (`Split pane >`,
-/// `Change view >`, `Move pane…`). `Float`, `Lock`, and `Close` live in the pane header bar (and
-/// resurface in `Header · didn't fit` whenever a narrow pane crunches them out).
+/// Compact pane layout menu (`context-menu-rethink` ON): promotes `Split right` and `Split down`
+/// directly to top-level rows under `PANE`, followed by `Change view >` and `Move pane…`.
+/// `Float`, `Lock`, and `Close` live in the pane header bar (and resurface in `Header · didn't fit`
+/// whenever a narrow pane crunches them out).
 pub fn pane_items_compact(
     pane: &str,
     now: &str,
@@ -492,20 +493,6 @@ fn pane_items_compact_with_views(
     explicit: bool,
 ) -> Vec<MenuItem> {
     let p = || pane.to_owned();
-    let split_children = vec![
-        MenuItem {
-            label: "Split right",
-            key: "Alt \\",
-            icon: "split-right",
-            intent: MenuAction::Intent(ChatIntent::PaneSplit { pane: p(), dir: wire::SplitDir::Row }),
-        },
-        MenuItem {
-            label: "Split down",
-            key: "Alt -",
-            icon: "split-down",
-            intent: MenuAction::Intent(ChatIntent::PaneSplit { pane: p(), dir: wire::SplitDir::Column }),
-        },
-    ];
     let mut view_children = Vec::new();
     for &(id, change_label, glyph) in views {
         let intent = ChatIntent::ChangePane { pane: p(), to: id.to_owned() };
@@ -537,7 +524,18 @@ fn pane_items_compact_with_views(
 
     let mut v = vec![
         heading("Pane", "layout"),
-        MenuItem { label: "Split pane", key: "", icon: "split-right", intent: MenuAction::Submenu(split_children) },
+        MenuItem {
+            label: "Split right",
+            key: "Alt \\",
+            icon: "split-right",
+            intent: MenuAction::Intent(ChatIntent::PaneSplit { pane: p(), dir: wire::SplitDir::Row }),
+        },
+        MenuItem {
+            label: "Split down",
+            key: "Alt -",
+            icon: "split-down",
+            intent: MenuAction::Intent(ChatIntent::PaneSplit { pane: p(), dir: wire::SplitDir::Column }),
+        },
         MenuItem { label: "Change view", key: "", icon: "grid", intent: MenuAction::Submenu(view_children) },
     ];
     if !floating {
@@ -727,7 +725,7 @@ pub fn ActionMenu(
         let root_el = root_el.clone();
         move |idx: usize| {
             let computed = root_el.borrow().as_ref().zip(web_sys::window()).map(|(el, w)| {
-                let menu_box = el.parent_element().unwrap_or_else(|| el.clone());
+                let menu_box = el.closest(".menu-box").ok().flatten().unwrap_or_else(|| el.clone());
                 let z = css_zoom(&menu_box);
                 let vw = w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1200.0);
                 let mr = menu_box.get_bounding_client_rect();
@@ -877,7 +875,8 @@ pub fn ActionMenu(
                     let root_el = root_el.clone();
                     move |e: MountedEvent| {
                         if let Some(el) = e.data().downcast::<web_sys::Element>() {
-                            *root_el.borrow_mut() = el.parent_element().or_else(|| Some(el.clone()));
+                            *root_el.borrow_mut() =
+                                Some(el.closest(".menu-box").ok().flatten().unwrap_or_else(|| el.clone()));
                         }
                     }
                 },
@@ -1014,6 +1013,7 @@ pub fn ActionMenu(
         if let Some(si) = open_sub() {
             if let Some(MenuAction::Submenu(children_render)) = items_sub.get(si).map(|m| &m.intent) {
                 MenuBox {
+                    key: "sub-box-{si}",
                     class: "menu-submenu fixed z-50 min-w-[190px] rounded-[9px] border border-line2 bg-panel p-1 shadow-[0_12px_30px_rgba(0,0,0,.5)]".to_owned(),
                     style: sub_style(),
                     dialog: Some("pane-submenu".to_owned()),
@@ -1293,12 +1293,15 @@ mod tests {
         let chat_pane = chat_items_compact(&live, None, Some("p1".into()), false, true);
         let sample_views = &[("code", "Change to Code", "code"), ("git", "Change to Git", "git")];
         let pane_part = pane_items_compact_with_views("p1", sample_views, true, true, false, false, true);
-        // 5 base chat items (+ up to 2 injected agent rows = 7) + 3 pane rows = <= 10 top-level rows.
+        // 5 base chat items (+ up to 2 injected agent rows = 7) + 4 pane rows (Split right, Split down, Change view, Move pane) = <= 11 top-level rows.
         let chat_non_headings: Vec<_> = chat_pane.iter().filter(|m| m.intent != MenuAction::Heading).collect();
         let pane_non_headings: Vec<_> = pane_part.iter().filter(|m| m.intent != MenuAction::Heading).collect();
         assert_eq!(chat_non_headings.len(), 5);
-        assert_eq!(pane_non_headings.len(), 3);
-        assert!(chat_non_headings.len() + 2 + pane_non_headings.len() <= 10);
+        assert_eq!(pane_non_headings.len(), 4);
+        assert!(chat_non_headings.len() + 2 + pane_non_headings.len() <= 11);
+        assert!(pane_non_headings.iter().any(|m| m.label == "Split right" && matches!(m.intent, MenuAction::Intent(ChatIntent::PaneSplit { dir: wire::SplitDir::Row, .. }))));
+        assert!(pane_non_headings.iter().any(|m| m.label == "Split down" && matches!(m.intent, MenuAction::Intent(ChatIntent::PaneSplit { dir: wire::SplitDir::Column, .. }))));
+        assert!(!pane_non_headings.iter().any(|m| m.label == "Split pane"));
         // Float, Lock, Close are not duplicated in the compact pane group.
         for forbidden in ["Float pane", "Put back", "Lock pane", "Unlock pane", "Close pane"] {
             assert!(!pane_non_headings.iter().any(|m| m.label == forbidden), "unexpected duplicate {forbidden}");

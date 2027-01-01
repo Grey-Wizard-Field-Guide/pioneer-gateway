@@ -165,6 +165,13 @@ pub fn ChatPage(
     use_context_provider(|| crate::agents::declare(crate::agents::AgentsCtx(registry)));
     use_context_provider(|| super::open_box::OpenCtx { registry, dirs, folders, found, mode: open_mode });
     use_context_provider(|| crate::prefs::PrefsCtx { state: settings, folders });
+    if let Some(fui) = try_use_context::<super::text_input::FieldDictationUiSignal>() {
+        use_context_provider(|| crate::field_dictation::FieldDictationCtx {
+            state: fui.0,
+            dictation,
+            on_intent,
+        });
+    }
     use_context_provider(|| super::approval_tray::ScrolledUpPanesCtx(Signal::new(std::collections::HashSet::new())));
     use_context_provider(|| super::approval_tray::WaitingPopoverOpenCtx(Signal::new(false)));
     super::approval_tray::use_provide_approval_clock();
@@ -1474,6 +1481,40 @@ pub fn ChatPage(
                             span { class: "truncate min-w-0 flex-1 text-left", "Search chats, folders…" }
                         }
                         div { class: "flex-1 min-w-2" }
+                        if crate::agents::on(wire::devflags::SECURITY_POSTURES_PREVIEW) {
+                            {
+                                let unsandboxed_active = sessions
+                                    .read()
+                                    .sessions
+                                    .iter()
+                                    .filter(|s| !crate::safeshare::absent_entry(s))
+                                    .filter(|s| {
+                                        s.archived_at.is_none()
+                                            && s.state != wire::SessionState::Closed
+                                            && s.runtime_posture
+                                                .as_ref()
+                                                .is_some_and(|rp| !rp.sandbox_active && rp.effective.is_unsandboxed())
+                                    })
+                                    .count();
+                                rsx! {
+                                    if unsandboxed_active > 0 {
+                                        button {
+                                            r#type: "button",
+                                            class: "unsandboxed-counter-pill h-[26px] shrink-0 inline-flex items-center gap-1.5 px-2.5 rounded-[7px] border border-yellow/60 bg-yellow/10 text-yellow text-[12px] font-medium cursor-pointer hover:bg-yellow/20",
+                                            "data-count": "{unsandboxed_active}",
+                                            title: "One or more running chats are using Harness Native without OS file protection",
+                                            onclick: move |_| on_intent.call(ChatIntent::OpenSettings { section: Some(crate::model::Section::Permissions), folder: None }),
+                                            span { class: "size-[7px] rounded-full bg-yellow" }
+                                            if unsandboxed_active == 1 {
+                                                "1 unsandboxed chat active"
+                                            } else {
+                                                "{unsandboxed_active} unsandboxed chats active"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         super::status_line::TopStatus {
                             link: link(),
                             waiting: sessions.read().sessions.iter().filter(|s| !crate::safeshare::absent_entry(s)).filter(|s| s.archived_at.is_none() && s.state == wire::SessionState::WaitingOnYou).count(),
@@ -1541,6 +1582,40 @@ pub fn ChatPage(
                         span { class: "truncate min-w-0 flex-1 hidden min-[1280px]:inline", "Open… chats, folders, conversations" }
                         span { class: "truncate min-w-0 flex-1 min-[1280px]:hidden", "Open…" }
                         span { class: "shrink-0 kbd", "Ctrl K" }
+                    }
+                    if crate::agents::on(wire::devflags::SECURITY_POSTURES_PREVIEW) {
+                        {
+                            let unsandboxed_active = sessions
+                                .read()
+                                .sessions
+                                .iter()
+                                .filter(|s| !crate::safeshare::absent_entry(s))
+                                .filter(|s| {
+                                    s.archived_at.is_none()
+                                        && s.state != wire::SessionState::Closed
+                                        && s.runtime_posture
+                                            .as_ref()
+                                            .is_some_and(|rp| !rp.sandbox_active && rp.effective.is_unsandboxed())
+                                })
+                                .count();
+                            rsx! {
+                                if unsandboxed_active > 0 {
+                                    button {
+                                        r#type: "button",
+                                        class: "unsandboxed-counter-pill h-7 shrink-0 inline-flex items-center gap-1.5 px-2.5 rounded-[7px] border border-yellow/60 bg-yellow/10 text-yellow text-[12px] font-medium cursor-pointer hover:bg-yellow/20",
+                                        "data-count": "{unsandboxed_active}",
+                                        title: "One or more running chats are using Harness Native without OS file protection",
+                                        onclick: move |_| on_intent.call(ChatIntent::OpenSettings { section: Some(crate::model::Section::Permissions), folder: None }),
+                                        span { class: "size-[7px] rounded-full bg-yellow" }
+                                        if unsandboxed_active == 1 {
+                                            "1 unsandboxed chat active"
+                                        } else {
+                                            "{unsandboxed_active} unsandboxed chats active"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     super::status_line::TopStatus {
                         link: link(),
@@ -1627,6 +1702,9 @@ pub fn ChatPage(
             }
             if roll_on {
                 crate::features::roll::RollDialogHost {}
+            }
+            if registry.read().dev_flags.on(wire::devflags::DICTATION_EVERYWHERE) {
+                super::UniversalDictationOverlay {}
             }
             super::ApprovalTray {
                 ws,

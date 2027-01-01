@@ -34,7 +34,7 @@ use crate::mutations::{
     build_resolve_decision, build_update_story, build_update_task,
 };
 use crate::projection::{
-    PROJECTION_SCHEMA_VERSION, ProjectionStore, SqliteProjectionStore, SyncReport,
+    PROJECTION_SCHEMA_VERSION, ProjectionStore, MemoryProjectionStore, SyncReport,
     build_doc_content_view, build_story_view, merge_datasets, query_assets, query_components,
     query_decisions, query_docs, query_epics, query_projects, query_releases, query_stories,
     query_tasks, resolve_project_id, validate_dataset,
@@ -72,7 +72,7 @@ struct ProjectHandle {
     priorities: Option<priority::Cache>,
     project_dir: PathBuf,
     log: EventLog,
-    projection: SqliteProjectionStore,
+    projection: MemoryProjectionStore,
     dataset: DataSet,
 }
 
@@ -84,7 +84,7 @@ struct ProjectEntry {
     inner: RwLock<ProjectHandle>,
 }
 
-/// Shared application state holding all per-project event logs, SQLite projections,
+/// Shared application state holding all per-project event logs, in-memory projections,
 /// live probe configuration, clock, and exclusive dual-lock guard.
 #[derive(Clone)]
 pub struct HubState {
@@ -104,7 +104,7 @@ pub struct HubState {
 impl HubState {
     /// Open `data_dir`, acquire the exclusive dual-lock (`<root>/.hub.lock` + Unix dir-fd),
     /// discover projects under `<data_dir>/projects/<slug>`,
-    /// synchronize each project's disposable `index.sqlite`, and validate its dataset.
+    /// synchronize each project's in-memory projection, and validate its dataset.
     pub fn open(
         data_dir: impl Into<PathBuf>,
         live_config: LiveProbeConfig,
@@ -195,11 +195,9 @@ impl HubState {
     }
 
     /// Synchronize every project directory under `<data_dir>/projects/` from its event log
-    /// into its disposable `index.sqlite` projection.
+    /// into its in-memory projection.
     ///
-    /// Performs incremental replay when `index.sqlite` is intact and matches
-    /// `projection_schema_version`, or a full rebuild from `seq 0` whenever
-    /// `index.sqlite` was deleted or the schema version changed.
+    /// Replay only new events unless the log prefix or schema changed.
     pub fn sync_all(&self) -> Result<BTreeMap<String, SyncReport>, ServerError> {
         let projects_root = self.data_dir.join("projects");
         let mut discovered_slugs = Vec::new();
@@ -224,21 +222,9 @@ impl HubState {
         let mut reports = BTreeMap::new();
         for slug in discovered_slugs {
             let project_dir = projects_root.join(&slug);
-            let db_path = project_dir.join("index.sqlite");
-
-            // If index.sqlite was deleted externally while we still held an open handle,
-            // reopen it so SQLite creates a fresh file and replays from seq 0.
-            let need_reopen = match guard.get(&slug) {
-                None => true,
-                Some(_) => !db_path.exists(),
-            };
-
-            if need_reopen {
+            if !guard.contains_key(&slug) {
                 let log = EventLog::open(&project_dir)?;
-                let projection = SqliteProjectionStore::open_with_schema_version(
-                    &db_path,
-                    self.projection_schema_version,
-                )?;
+                let projection = MemoryProjectionStore::new(self.projection_schema_version);
                 let report = projection.sync_from_log(&log)?;
                 let dataset = projection.load_dataset()?;
                 validate_dataset(&dataset)?;
@@ -358,7 +344,7 @@ impl HubState {
     /// a per-project mutation under that project's write mutex.
     ///
     /// Validation runs strictly BEFORE any disk write: an invalid mutation returns
-    /// HTTP 400 (`ServerError::Validation`) leaving the event log and `index.sqlite` untouched.
+    /// HTTP 400 (`ServerError::Validation`) leaving the event log and the projection untouched.
     fn commit_project_mutation<F, R>(
         &self,
         requested_project: &ProjectId,
@@ -383,7 +369,7 @@ impl HubState {
     ///
     /// Validation runs strictly BEFORE any file write or event append: an invalid
     /// mutation returns HTTP 400 (`ServerError::Validation` or `ServerError::BadRequest`)
-    /// leaving files, the event log, and `index.sqlite` untouched.
+    /// leaving files, the event log, and the projection untouched.
     fn commit_project_mutation_with_files<F, R>(
         &self,
         requested_project: &ProjectId,
@@ -436,7 +422,7 @@ impl HubState {
             let h=entry.inner.read().map_err(|_|ServerError::Projection("Workflow lock".into()))?;
             workflow::guard_retired(&h,&candidate_ds)?;
         }
-        // Enforce every domain invariant BEFORE writing any file, event log, or SQLite.
+        // Enforce every domain invariant BEFORE writing any file, event log, or projection.
         validate_dataset(&candidate_ds)?;
 
         for file in pending_files {

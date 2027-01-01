@@ -45,6 +45,8 @@ fn reported_by<'a>(s: &HubState, p: &str, raw: &'a Value) -> Result<&'a str> {
     }
     Ok(by)
 }
+#[cfg(test)]
+thread_local! {static FAIL_PROJECTION: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
 fn save(
     h: &mut ProjectHandle,
     ds: &DataSet,
@@ -58,10 +60,10 @@ fn save(
         if !events.is_empty() {
             h.projection.apply_events(events)?;
         }
-        journal::project(
-            &SqliteConn::open(&h.project_dir.join("index.sqlite"))?,
-            &row,
-        )?;
+        #[cfg(test)]
+        if FAIL_PROJECTION.replace(false) {
+            return Err(ServerError::Projection("injected failure".into()));
+        }
         if !events.is_empty() {
             h.dataset = h.projection.load_dataset()?;
             h.advance_priorities(events);
@@ -490,10 +492,7 @@ mod tests {
                 &headers,
             )
         };
-        SqliteConn::open(&dir.join("index.sqlite"))
-            .unwrap()
-            .execute_batch("DROP TABLE workflow_events")
-            .unwrap();
+        FAIL_PROJECTION.set(true);
         for _ in 0..2 {
             assert!(
                 send()

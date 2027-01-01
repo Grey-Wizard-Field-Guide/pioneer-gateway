@@ -12,8 +12,10 @@ use std::{cell::Cell, rc::Rc};
 
 pub use feature_slots::input_bus::{
     ALT_CLICK_DRAG_GUARD_PX, ARBITRATION_ORDER, InputArbitrationScope, ShellInputDecision,
-    SurfaceTargetContext, arbitrate_alt_click, arbitrate_dblclick, arbitrate_keyboard_scope,
-    arbitrate_wheel, classify_target_scope, dominant_wheel_delta,
+    SurfaceTargetContext, WHEEL_DELTA_MODE_LINE, WHEEL_DELTA_MODE_PAGE, WHEEL_DELTA_MODE_PIXEL,
+    WHEEL_EVENT_CLAMP_PX, arbitrate_alt_click, arbitrate_dblclick, arbitrate_keyboard_scope,
+    arbitrate_wheel, arbitrate_wheel_with_mode, classify_target_scope, dominant_wheel_delta,
+    normalize_wheel_delta,
 };
 
 use super::display_host::{DisplayHostOps, DisplayMountHost};
@@ -57,12 +59,49 @@ fn inspect_surface_target(
     let in_pane_header = el.closest(".pane-header").ok().flatten().is_some();
     let in_interactive_header_control = el
         .closest(
-            "button, a, input, textarea, select, [contenteditable='true'], .session-title, [data-owns-dblclick='yes'], .display-pane-badge",
+            "button, a, input, textarea, select, [contenteditable='true'], .session-title, [data-owns-dblclick='yes'], .display-pane-badge, [data-miniature-approval-gate='yes']",
         )
         .ok()
         .flatten()
         .is_some();
-    let in_pane_badge = el.closest(".display-pane-badge").ok().flatten().is_some();
+    let in_pane_badge = el
+        .closest(".display-pane-badge, [data-miniature-approval-gate='yes']")
+        .ok()
+        .flatten()
+        .is_some();
+
+    // Detect whether target sits inside an inner horizontally scrollable block (e.g., wide <pre>,
+    // code block, diff, or table) so Shift+Wheel preserves native horizontal scroll there.
+    let mut in_horiz_scrollable = false;
+    if !in_pane_header && !in_modal_or_menu {
+        if let Some(win) = web_sys::window() {
+            let mut cur = Some(el.clone());
+            while let Some(node) = cur {
+                let cl = node.class_list();
+                if cl.contains("thread")
+                    || cl.contains("thread-body")
+                    || cl.contains("pane")
+                    || cl.contains("display-pane-content")
+                    || cl.contains("pane-slot")
+                    || cl.contains("pane-area")
+                {
+                    break;
+                }
+                if node.scroll_width() > node.client_width() + 1 {
+                    if let Ok(Some(cs)) = win.get_computed_style(&node) {
+                        if let Ok(ox) = cs.get_property_value("overflow-x") {
+                            let ox = ox.trim();
+                            if ox == "auto" || ox == "scroll" {
+                                in_horiz_scrollable = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                cur = node.parent_element();
+            }
+        }
+    }
 
     let ctx = SurfaceTargetContext {
         in_modal_or_menu,
@@ -73,6 +112,7 @@ fn inspect_surface_target(
         in_pane_header,
         in_interactive_header_control,
         in_pane_badge,
+        in_horiz_scrollable,
     };
     let resolved = slot.zip(pane_id);
     (ctx, resolved)
@@ -174,61 +214,58 @@ impl ShellInputBusGuard {
         };
         let _ = el.set_attribute("data-display-input-bus", "1");
 
-        // 1. Capture-phase non-passive `wheel` (Alt + Wheel dominant-axis per-pane scaling).
+        // 1. Capture-phase non-passive `wheel`:
+        //    - `Shift + Wheel` -> per-pane Scale (with wide <pre>/code horizontal scroll coexistence)
+        //    - `Alt + Wheel` -> per-pane text reflow
         let wheel_opts = web_sys::AddEventListenerOptions::new();
         wheel_opts.set_capture(true);
         wheel_opts.set_passive(false);
         let tid_wh = tab_id.to_owned();
         let host_wh = host.clone();
         let rt_wh = rt.clone();
-        let raf_pending = Rc::new(Cell::new(false));
         let wheel = Closure::<dyn FnMut(web_sys::WheelEvent)>::new(move |ev: web_sys::WheelEvent| {
-            // Fast path: skip all DOM inspection during normal non-Alt scrolling.
-            if !ev.alt_key() || ev.ctrl_key() || ev.meta_key() {
+            // Fast path: skip all DOM inspection during normal non-modifier scrolling.
+            if (!ev.shift_key() && !ev.alt_key()) || ev.ctrl_key() || ev.meta_key() {
                 return;
             }
             let Some(target) = event_target_element(ev.target()) else {
                 return;
             };
             let (ctx, resolved) = inspect_surface_target(&target);
-            let decision = arbitrate_wheel(
+            let decision = arbitrate_wheel_with_mode(
                 &ctx,
                 ev.ctrl_key(),
                 ev.meta_key(),
                 ev.alt_key(),
+                ev.shift_key(),
                 ev.get_modifier_state("AltGraph"),
                 ev.delta_x(),
                 ev.delta_y(),
+                ev.delta_mode(),
             );
-            let ShellInputDecision::PaneWheelScale { delta } = decision else {
-                return;
-            };
             let Some((_, pane_id)) = resolved else {
                 return;
             };
-            if raf_pending.get() {
-                ev.prevent_default();
-                ev.stop_propagation();
-                return;
-            }
-            let _rt_guard = dioxus::prelude::dioxus_core::RuntimeGuard::new(rt_wh.clone());
-            if let Some(adapter) = host_wh.active_adapter() {
-                if adapter.handle_pane_wheel_scale(&tid_wh, &pane_id, delta) {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    raf_pending.set(true);
-                    let flag = raf_pending.clone();
-                    if let Some(win) = web_sys::window() {
-                        let release = Closure::once_into_js(move || {
-                            flag.set(false);
-                        });
-                        if win.request_animation_frame(release.unchecked_ref()).is_err() {
-                            raf_pending.set(false);
+            match decision {
+                ShellInputDecision::PaneWheelScale { delta } => {
+                    let _rt_guard = dioxus::prelude::dioxus_core::RuntimeGuard::new(rt_wh.clone());
+                    if let Some(adapter) = host_wh.active_adapter() {
+                        if adapter.handle_pane_wheel_scale(&tid_wh, &pane_id, delta) {
+                            ev.prevent_default();
+                            ev.stop_propagation();
                         }
-                    } else {
-                        raf_pending.set(false);
                     }
                 }
+                ShellInputDecision::PaneWheelTextScale { delta } => {
+                    let _rt_guard = dioxus::prelude::dioxus_core::RuntimeGuard::new(rt_wh.clone());
+                    if let Some(adapter) = host_wh.active_adapter() {
+                        if adapter.handle_pane_wheel_text_scale(&tid_wh, &pane_id, delta) {
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                        }
+                    }
+                }
+                _ => {}
             }
         });
         let _ = el.add_event_listener_with_callback_and_add_event_listener_options(
@@ -394,8 +431,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            arbitrate_wheel(&fl, false, false, true, false, 120.0, 0.0),
+            arbitrate_wheel(&fl, false, false, false, true, false, 120.0, 0.0),
             ShellInputDecision::PaneWheelScale { delta: 120.0 }
+        );
+        assert_eq!(
+            arbitrate_wheel(&fl, false, false, true, false, false, 120.0, 0.0),
+            ShellInputDecision::PaneWheelTextScale { delta: 120.0 }
         );
     }
 }

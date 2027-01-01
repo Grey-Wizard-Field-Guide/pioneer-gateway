@@ -130,6 +130,90 @@ fn set_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) {}
 
+/// Create a fresh owner-only (`0700`) per-launch runtime-session directory
+/// `<state_dir>/runtime-sessions/<pid>-<16hex>/` BEFORE sandbox wrapping so Landlock mounts
+/// ONLY this single directory read-only to the spawned chat (never the parent `runtime-sessions/`
+/// directory). Records the owning Gateway PID for orphaned-directory cleanup on startup.
+pub fn make_runtime_session_dir(state_dir: &Path) -> std::io::Result<PathBuf> {
+    let root = state_dir.join("runtime-sessions");
+    std::fs::create_dir_all(&root)?;
+    set_mode(&root, 0o700);
+    for _ in 0..8 {
+        let nonce = format!("{}-{}{}", std::process::id(), random_hex8(), random_hex8());
+        let dir = root.join(&nonce);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                set_mode(&dir, 0o700);
+                let pid_file = dir.join("pid");
+                let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+                set_mode(&pid_file, 0o600);
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique runtime session dir",
+    ))
+}
+
+/// Atomically write the host-verified wire `session_id` into `<runtime_session_dir>/sid`
+/// (temp file + mode `0o444` + `fs::rename`) so `--pre-tool-guard` can read the verified ID
+/// for brand-new `Open::New` / `Open::Fork` sessions without widening Landlock.
+pub fn write_verified_session_file(runtime_session_dir: &Path, sid: &str) -> std::io::Result<()> {
+    if !crate::sandbox::is_valid_session_scratch_id(sid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid session scratch id",
+        ));
+    }
+    let tmp = runtime_session_dir.join(format!(".sid.tmp.{}.{}", std::process::id(), random_hex8()));
+    let dst = runtime_session_dir.join("sid");
+    std::fs::write(&tmp, format!("{sid}\n"))?;
+    set_mode(&tmp, 0o444);
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Safe startup cleanup sweep for orphaned `<state_dir>/runtime-sessions/<nonce>/` directories
+/// whose owning Gateway PID is no longer alive.
+pub fn sweep_stale_runtime_sessions(state_dir: &Path) {
+    let root = state_dir.join("runtime-sessions");
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if !crate::sandbox::model::is_valid_runtime_session_nonce(&name_s) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let pid_from_file = std::fs::read_to_string(path.join("pid"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        let pid_from_name = name_s.split('-').next().and_then(|s| s.parse::<u32>().ok());
+        let Some(pid) = pid_from_file.or(pid_from_name) else {
+            continue;
+        };
+        if pid_is_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
 /// Create a fresh owner-only (`0700`) per-session disk cache directory `<data>/cache/s/<pid>-<8hex>/`
 /// with `npm/`, `sc/`, and `cc/` subdirectories BEFORE sandbox wrapping so Landlock can admit
 /// only this single directory.

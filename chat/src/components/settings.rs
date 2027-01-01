@@ -2175,6 +2175,43 @@ fn ProjectsPage() -> Element {
     }
 }
 
+/// True if `folder` equals, sits inside, or contains (is a parent directory of) any folder
+/// belonging to a `private: true` project.
+fn folder_is_private_in_ws(folder: &str, projects: &[wire::Project]) -> bool {
+    fn norm(p: &str) -> &str {
+        let t = p.trim();
+        if t == "/" {
+            "/"
+        } else {
+            t.trim_end_matches('/')
+        }
+    }
+    let f = norm(folder);
+    if f.is_empty() {
+        return false;
+    }
+    let contains = |ancestor: &str, descendant: &str| -> bool {
+        if ancestor == descendant {
+            return true;
+        }
+        if ancestor == "/" {
+            return descendant.starts_with('/');
+        }
+        descendant
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for p in projects.iter().filter(|p| p.private) {
+        for pf in &p.folders {
+            let pfn = norm(pf);
+            if !pfn.is_empty() && (contains(pfn, f) || contains(f, pfn)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[component]
 fn FolderDetailPage(
     pane: String,
@@ -2463,6 +2500,16 @@ fn FolderDetailPage(
             FolderFolding { folder: f.clone() }
             SectionHead { title: "HARDWARE DEVICES HERE".to_owned(), note: "applies to new or restarted chats".to_owned() }
             FolderDevices { folder: f.clone() }
+            if crate::agents::on(wire::devflags::SECURITY_POSTURES_PREVIEW) {
+                {
+                    let ws_snap = ctx.ws.read();
+                    let folder_is_priv = folder_is_private_in_ws(&f, &ws_snap.projects);
+                    rsx! {
+                        SectionHead { title: "SECURITY POSTURE & DEV OPT-INS".to_owned(), note: "exact folder only · never inherited by subfolders or worktrees".to_owned() }
+                        FolderPostureAndOptIns { folder: f.clone(), is_private: folder_is_priv }
+                    }
+                }
+            }
             SectionHead { title: "PROJECTS".to_owned() }
             Card {
                 if projects.is_empty() {
@@ -2632,6 +2679,219 @@ fn FolderDevices(folder: String) -> Element {
                                 option { value: "", selected: mine.is_none(), "{inherit_label}" }
                                 option { value: "on", selected: mine == Some(true), "On" }
                                 option { value: "off", selected: mine == Some(false), "Off" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact-folder execution posture selector, 1-click idle session refresh, and practical dev
+/// opt-ins (`.env*`/`.envrc` + per-chat `.agents` / `.cargo/config.toml`) under
+/// `security-postures-preview`.
+#[component]
+fn FolderPostureAndOptIns(folder: String, is_private: bool) -> Element {
+    let pane_ctx = use_context::<PaneCtx>();
+    let Some(ctx) = try_use_context::<crate::perms::PermsCtx>() else { return rsx! {} };
+    let mut confirm_no_prompts = use_signal(|| false);
+    let p = ctx.state.read().clone();
+    let send = ctx.send;
+    let current_posture = if is_private {
+        wire::perms::SandboxPosture::OsSandboxed
+    } else {
+        p.folder_postures
+            .get(&folder)
+            .copied()
+            .unwrap_or(wire::perms::SandboxPosture::OsSandboxed)
+    };
+    let env_opt_in = p.project_env_opt_ins.get(&folder).copied().unwrap_or(false);
+    let sessions_here: Vec<wire::SessionEntry> = pane_ctx
+        .sessions
+        .read()
+        .sessions
+        .iter()
+        .filter(|s| s.folder.path == folder && s.archived_at.is_none() && !crate::safeshare::absent_entry(s))
+        .cloned()
+        .collect();
+    let idle_restart_count = sessions_here
+        .iter()
+        .filter(|s| {
+            s.state == wire::SessionState::Idle
+                && s.runtime_posture
+                    .as_ref()
+                    .is_some_and(|rp| rp.effective != rp.configured)
+        })
+        .count();
+    let folder_for_sel = folder.clone();
+    let folder_for_confirm = folder.clone();
+    let folder_for_idle = folder.clone();
+    let folder_for_env = folder.clone();
+    rsx! {
+        Card {
+            div { class: "folder-posture-section flex flex-col text-[12.5px]",
+                div { class: "px-4 py-2.5 border-b border-raised flex flex-col gap-2",
+                    div { class: "flex flex-wrap items-center gap-2",
+                        div { class: "flex flex-col min-w-0 flex-1",
+                            span { class: "text-fg-strong font-medium", "Execution posture" }
+                            span { class: "text-faint text-[11.5px]",
+                                if is_private {
+                                    "Private projects always stay OS Sandboxed."
+                                } else {
+                                    "Applies only to this exact folder (never inherited by subfolders, worktrees, or forks)."
+                                }
+                            }
+                        }
+                        select {
+                            class: "folder-posture-select h-7 px-2 rounded-md border border-line2 bg-card text-fg text-[12px] cursor-pointer disabled:opacity-60",
+                            disabled: is_private,
+                            value: match current_posture {
+                                wire::perms::SandboxPosture::OsSandboxed => "os_sandboxed",
+                                wire::perms::SandboxPosture::HarnessNative => "harness_native",
+                                wire::perms::SandboxPosture::HarnessNativeNoPrompts => "harness_native_no_prompts",
+                            },
+                            onchange: move |e| {
+                                match e.value().as_str() {
+                                    "os_sandboxed" => {
+                                        confirm_no_prompts.set(false);
+                                        send.call(wire::perms::PermissionsOp::SetFolderPosture {
+                                            folder: folder_for_sel.clone(),
+                                            posture: wire::perms::SandboxPosture::OsSandboxed,
+                                        });
+                                    }
+                                    "harness_native" => {
+                                        confirm_no_prompts.set(false);
+                                        send.call(wire::perms::PermissionsOp::SetFolderPosture {
+                                            folder: folder_for_sel.clone(),
+                                            posture: wire::perms::SandboxPosture::HarnessNative,
+                                        });
+                                    }
+                                    "harness_native_no_prompts" => {
+                                        confirm_no_prompts.set(true);
+                                    }
+                                    _ => {}
+                                }
+                            },
+                            option { value: "os_sandboxed", selected: current_posture == wire::perms::SandboxPosture::OsSandboxed, "OS Sandboxed" }
+                            option { value: "harness_native", selected: current_posture == wire::perms::SandboxPosture::HarnessNative, "Harness Native · Agent asks first" }
+                            option { value: "harness_native_no_prompts", selected: current_posture == wire::perms::SandboxPosture::HarnessNativeNoPrompts, "No sandbox · No prompts" }
+                        }
+                    }
+                    if confirm_no_prompts() && !is_private {
+                        div { class: "folder-posture-confirm p-2.5 rounded-md border border-yellow/60 bg-yellow/10 flex flex-col gap-2 text-[12px]",
+                            span { class: "text-fg-strong font-medium",
+                                "Confirm No sandbox · No prompts for this exact folder?"
+                            }
+                            span { class: "text-fg-dim text-[11.5px]",
+                                "Chats in this folder will run without OS file protection and without routine approval prompts. Gateway secret env scrub and protected local service guards remain active."
+                            }
+                            div { class: "flex items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "confirm-no-prompts-btn h-7 px-2.5 rounded-md border border-yellow/70 bg-yellow/20 text-fg-strong text-[11.5px] font-semibold cursor-pointer hover:bg-yellow/30",
+                                    onclick: move |_| {
+                                        confirm_no_prompts.set(false);
+                                        send.call(wire::perms::PermissionsOp::SetFolderPosture {
+                                            folder: folder_for_confirm.clone(),
+                                            posture: wire::perms::SandboxPosture::HarnessNativeNoPrompts,
+                                        });
+                                    },
+                                    "Enable No sandbox · No prompts"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "h-7 px-2.5 rounded-md border border-line2 bg-card text-fg text-[11.5px] cursor-pointer hover:border-blue",
+                                    onclick: move |_| confirm_no_prompts.set(false),
+                                    "Cancel"
+                                }
+                            }
+                        }
+                    }
+                    if idle_restart_count > 0 {
+                        div { class: "posture-idle-refresh flex flex-wrap items-center gap-2 pt-1 text-[11.5px]",
+                            span { class: "text-faint", "Shut-down chats apply automatically on next start." }
+                            button {
+                                r#type: "button",
+                                class: "restart-idle-posture-btn ml-auto h-7 px-2.5 rounded-md border border-blue/60 bg-blue/10 text-blue text-[11.5px] font-medium cursor-pointer hover:bg-blue/20",
+                                onclick: move |_| {
+                                    send.call(wire::perms::PermissionsOp::ApplyPostureToIdle {
+                                        folder: Some(folder_for_idle.clone()),
+                                    });
+                                },
+                                if idle_restart_count == 1 {
+                                    "Restart 1 idle session now"
+                                } else {
+                                    "Restart {idle_restart_count} idle sessions now"
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "px-4 py-2.5 border-b border-raised flex items-center gap-3",
+                    div { class: "flex flex-col min-w-0 flex-1",
+                        span { class: "text-fg-strong font-medium", "Allow in-project .env* and .envrc access" }
+                        span { class: "text-faint text-[11.5px]", "Folder-scoped opt-in; takes effect and withdraws immediately. Keep secrets out of shared repos." }
+                    }
+                    PermBox {
+                        on: env_opt_in,
+                        name: format!("project-env-opt-in:{folder}"),
+                        on_change: move |on: bool| {
+                            send.call(wire::perms::PermissionsOp::SetProjectEnvOptIn {
+                                folder: folder_for_env.clone(),
+                                on,
+                            });
+                        },
+                    }
+                }
+                if !sessions_here.is_empty() {
+                    div { class: "px-4 py-2.5 flex flex-col gap-1.5",
+                        div { class: "flex items-center justify-between gap-2",
+                            span { class: "text-fg-strong font-medium", "Per-chat config opt-ins" }
+                            span { class: "text-faint text-[11px]", ".mcp.json and .git/hooks stay locked · never copied on fork" }
+                        }
+                        for sess in sessions_here.iter().take(6) {
+                            {
+                                let sid = sess.session_id.0.to_string();
+                                let label = sess.shown_name();
+                                let opts = p.chat_config_opt_ins.get(&sid);
+                                let agents_on = opts.is_some_and(|v| v.iter().any(|t| t == ".agents"));
+                                let cargo_on = opts.is_some_and(|v| v.iter().any(|t| t == ".cargo/config.toml"));
+                                let sid_a = sid.clone();
+                                let sid_c = sid.clone();
+                                rsx! {
+                                    div { key: "cfg-opt-{sid}", class: "flex flex-wrap items-center gap-3 py-1 border-b border-raised last:border-b-0 text-[12px]",
+                                        span { class: "text-fg truncate min-w-0 flex-1", "{label}" }
+                                        label { class: "inline-flex items-center gap-1.5 cursor-pointer text-fg-dim",
+                                            PermBox {
+                                                on: agents_on,
+                                                name: format!("chat-opt:{sid}:.agents"),
+                                                on_change: move |on: bool| {
+                                                    send.call(wire::perms::PermissionsOp::SetChatConfigOptIn {
+                                                        session_id: sid_a.clone(),
+                                                        target: ".agents".into(),
+                                                        on,
+                                                    });
+                                                },
+                                            }
+                                            code { class: "font-mono text-[11px]", ".agents" }
+                                        }
+                                        label { class: "inline-flex items-center gap-1.5 cursor-pointer text-fg-dim",
+                                            PermBox {
+                                                on: cargo_on,
+                                                name: format!("chat-opt:{sid}:.cargo/config.toml"),
+                                                on_change: move |on: bool| {
+                                                    send.call(wire::perms::PermissionsOp::SetChatConfigOptIn {
+                                                        session_id: sid_c.clone(),
+                                                        target: ".cargo/config.toml".into(),
+                                                        on,
+                                                    });
+                                                },
+                                            }
+                                            code { class: "font-mono text-[11px]", ".cargo/config.toml" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2823,6 +3083,53 @@ fn PermissionsSection(agents: Vec<AgentEntry>, #[props(default)] folder: String,
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            if crate::agents::on(wire::devflags::SECURITY_POSTURES_PREVIEW) {
+                {
+                    let idle_all = pane_ctx
+                        .sessions
+                        .read()
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            s.state == wire::SessionState::Idle
+                                && s.archived_at.is_none()
+                                && s.runtime_posture
+                                    .as_ref()
+                                    .is_some_and(|rp| rp.effective != rp.configured)
+                        })
+                        .count();
+                    let active_folder = folder.clone();
+                    let folder_is_priv = {
+                        let ws_snap = pane_ctx.ws.read();
+                        !active_folder.is_empty()
+                            && folder_is_private_in_ws(&active_folder, &ws_snap.projects)
+                    };
+                    rsx! {
+                        if idle_all > 0 {
+                            div { class: "perm-posture-refresh-banner settings-card mb-3 px-3 py-2 rounded-[10px] border border-blue/50 bg-blue/10 flex flex-wrap items-center gap-2 text-[12px]",
+                                span { class: "text-fg-strong",
+                                    if idle_all == 1 {
+                                        "1 idle session is waiting to apply updated security posture."
+                                    } else {
+                                        "{idle_all} idle sessions are waiting to apply updated security posture."
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "restart-idle-posture-btn ml-auto h-7 px-2.5 rounded-md border border-blue/60 bg-card text-blue text-[11.5px] font-semibold cursor-pointer hover:bg-blue/15",
+                                    onclick: move |_| send.call(wire::perms::PermissionsOp::ApplyPostureToIdle { folder: None }),
+                                    if idle_all == 1 { "Restart 1 idle session now" } else { "Restart {idle_all} idle sessions now" }
+                                }
+                            }
+                        }
+                        if !active_folder.is_empty() {
+                            div { class: "mb-3",
+                                FolderPostureAndOptIns { folder: active_folder, is_private: folder_is_priv }
                             }
                         }
                     }
@@ -5078,6 +5385,8 @@ fn PrototypesSection() -> Element {
                                         && entry.name != wire::devflags::UNIFIED_AGENT_IDENTITY
                                         && entry.name != wire::devflags::RUST_PROJECT_SCCACHE
                                         && entry.name != wire::devflags::CONTEXT_MENU_RETHINK
+                                        && entry.name != wire::devflags::DICTATION_EVERYWHERE
+                                        && entry.name != wire::devflags::SECURITY_POSTURES_PREVIEW
                                     {
                                         crate::features::roll::PrototypeInlineSettings { flag: entry.name.clone() }
                                     }
@@ -5416,7 +5725,7 @@ mod tests {
             session_id: agent_client_protocol_schema::v1::SessionId::new(p.to_owned()), agent: AgentId("codex".into()), kind: AgentKind::of("codex"),
             folder: wire::Folder { path: p.into(), name: String::new(), display: String::new(), branch: None }, title: None, state: wire::SessionState::Closed,
             updated_at: String::new(), modes: None, subagents: vec![], config_options: None, usage: None, commands: vec![], name: None, archived_at: None,
-            elsewhere: None, steering: None, prompt_caps: None, parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None,
+            elsewhere: None, steering: None, prompt_caps: None, parent: None, tasks: vec![], agent_session: None, branches: vec![], icon: None, keep_running: false, chosen: Default::default(), commands_ref: None, options_ref: None, ran_in: None, held: None, runtime_posture: None,
         };
         let s = wire::Sessions { sessions: vec![e("/x/b"), e("/x/off")] };
         let folders = vec![FolderSettings { path: "/x/a".into(), listed: Some(true), ..Default::default() }, FolderSettings { path: "/x/off".into(), listed: Some(false), ..Default::default() }];
@@ -5457,6 +5766,7 @@ mod tests {
             options_ref: None,
             ran_in: None,
             held: None,
+            runtime_posture: None,
         };
         let listed = vec![
             ListedFolder { path: "/p/3dArt-Department".into(), name: "3dArt-Department".into(), why: "listed".into() },

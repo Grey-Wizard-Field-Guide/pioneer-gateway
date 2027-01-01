@@ -17,7 +17,7 @@ use wire::{
         ACCEPT_ALL_ID, ALWAYS_ALLOW_ID, AllowRow, BREAK_GLASS_ID, BreakGlassInfo, DeviceAccess,
         DeviceOverride, DiskGrant, FOLDER_GRANT_ALLOW_ID, FOLDER_GRANT_RESTART_ID,
         FOLDER_GRANT_SAVE_DENY_ID, GrantScope, InlineFolderGrantInfo, Mask, Permissions,
-        PermissionsOp,
+        PermissionsOp, SandboxPosture, StickyAcceptAll,
     },
 };
 
@@ -88,6 +88,27 @@ impl Perms {
                 if ov.camera.is_some() {
                     entry.camera = ov.camera;
                 }
+            }
+        }
+        // Canonicalize `folder_postures` and `project_env_opt_ins` keys on load.
+        if !state.folder_postures.is_empty() {
+            let raw = std::mem::take(&mut state.folder_postures);
+            for (k, posture) in raw {
+                if posture == SandboxPosture::OsSandboxed {
+                    continue;
+                }
+                let norm = crate::sandbox::resolve_path_strict(Path::new(&k)).display().to_string();
+                state.folder_postures.insert(norm, posture);
+            }
+        }
+        if !state.project_env_opt_ins.is_empty() {
+            let raw = std::mem::take(&mut state.project_env_opt_ins);
+            for (k, on) in raw {
+                if !on {
+                    continue;
+                }
+                let norm = crate::sandbox::resolve_path_strict(Path::new(&k)).display().to_string();
+                state.project_env_opt_ins.insert(norm, true);
             }
         }
         state.trouble = trouble;
@@ -168,6 +189,183 @@ impl Perms {
         set(&mut self.state.accept_all, chat.to_owned(), true)
     }
 
+    /// Turn Accept-all on for `chat` and, when `persist` is true and the chat is running under an
+    /// active OS sandbox (`posture == SandboxPosture::OsSandboxed`), persist a sticky binding keyed
+    /// strictly on `(session_id, agent_id, canonical_folder, posture)` in `permissions.json`.
+    pub fn accept_all_sticky(
+        &mut self,
+        chat: &str,
+        agent: &AgentId,
+        folder: &str,
+        posture: SandboxPosture,
+        sandbox_active: bool,
+        persist: bool,
+    ) -> Result<bool, String> {
+        if chat.is_empty() {
+            return Ok(false);
+        }
+        let changed_mem = self.accept_all(chat, agent);
+        if persist
+            && sandbox_active
+            && posture == SandboxPosture::OsSandboxed
+            && self.state.sandbox_effective_for(agent)
+        {
+            let norm_folder = crate::sandbox::resolve_path_strict(Path::new(folder))
+                .display()
+                .to_string();
+            let entry = StickyAcceptAll {
+                session_id: chat.to_owned(),
+                agent_id: agent.clone(),
+                folder: norm_folder,
+                posture,
+            };
+            let before = self.state.sticky_accept_all.clone();
+            self.state.sticky_accept_all.retain(|x| x.session_id != chat);
+            self.state.sticky_accept_all.push(entry);
+            if self.state.sticky_accept_all != before {
+                self.save()?;
+                return Ok(true);
+            }
+        } else {
+            let before = self.state.sticky_accept_all.len();
+            self.state.sticky_accept_all.retain(|x| x.session_id != chat);
+            if self.state.sticky_accept_all.len() != before {
+                self.save()?;
+                return Ok(true);
+            }
+        }
+        Ok(changed_mem)
+    }
+
+    /// Restore matching sticky per-chat Accept All entries on Gateway startup (or flag activation).
+    /// Drops any entry whose `(agent_id, folder, posture)` no longer matches or whose posture is
+    /// not `OsSandboxed`. Does nothing when `postures_flag_on` is false or the OS sandbox is off.
+    pub fn restore_sticky_accept_all(
+        &mut self,
+        sessions: &[wire::SessionEntry],
+        projects: &[wire::Project],
+        postures_flag_on: bool,
+        sandbox_available: bool,
+    ) -> bool {
+        if !postures_flag_on || !sandbox_available || !self.state.sandbox_enabled {
+            return false;
+        }
+        let mut kept = Vec::with_capacity(self.state.sticky_accept_all.len());
+        let mut changed_disk = false;
+        let mut restored_any = false;
+        for entry in std::mem::take(&mut self.state.sticky_accept_all) {
+            if entry.posture != SandboxPosture::OsSandboxed {
+                changed_disk = true;
+                continue;
+            }
+            let Some(sess) = sessions.iter().find(|s| s.session_id.0.as_ref() == entry.session_id) else {
+                // Keep entry for sessions not yet loaded/archived unless mismatched, or drop if deleted?
+                // Keep only if session still exists in sessions list so stale deleted chats are cleaned up.
+                changed_disk = true;
+                continue;
+            };
+            let sess_folder = crate::sandbox::resolve_path_strict(Path::new(&sess.folder.path))
+                .display()
+                .to_string();
+            let entry_folder = crate::sandbox::resolve_path_strict(Path::new(&entry.folder))
+                .display()
+                .to_string();
+            let is_private = folder_is_private(Path::new(&sess.folder.path), projects);
+            let eff_posture = effective_posture_for(
+                &self.state,
+                Some(&entry.session_id),
+                Path::new(&sess.folder.path),
+                is_private,
+                postures_flag_on,
+            );
+            let matches = sess.agent == entry.agent_id
+                && sess_folder == entry_folder
+                && eff_posture == SandboxPosture::OsSandboxed
+                && self.state.sandbox_effective_for(&sess.agent);
+            if matches {
+                self.accepting.insert(entry.session_id.clone(), entry.agent_id.clone());
+                if set(&mut self.state.accept_all, entry.session_id.clone(), true) {
+                    restored_any = true;
+                }
+                kept.push(entry);
+            } else {
+                changed_disk = true;
+            }
+        }
+        self.state.sticky_accept_all = kept;
+        if changed_disk {
+            let _ = self.save();
+        }
+        restored_any || changed_disk
+    }
+
+    /// Clear in-memory `accept_all` entries restored from `sticky_accept_all` when
+    /// `security-postures-preview` is toggled OFF live, without deleting persisted preferences.
+    pub fn clear_sticky_in_memory(&mut self) -> bool {
+        let sticky_ids: Vec<String> = self
+            .state
+            .sticky_accept_all
+            .iter()
+            .map(|e| e.session_id.clone())
+            .collect();
+        let mut changed = false;
+        for sid in sticky_ids {
+            if self.accepting.remove(&sid).is_some() {
+                changed = true;
+            }
+            if set(&mut self.state.accept_all, sid, false) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Reconcile sticky Accept All for a live session on start/restart: auto-drops any entry on
+    /// mismatch of `(session_id, agent_id, folder, posture)` or whenever the chat runs without a
+    /// live kernel sandbox (`HarnessNative*` or `SandboxKind::None`).
+    pub fn reconcile_sticky_for_session(
+        &mut self,
+        session_id: &str,
+        agent: &AgentId,
+        folder: &str,
+        effective_posture: SandboxPosture,
+        sandbox_active: bool,
+    ) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let norm_folder = crate::sandbox::resolve_path_strict(Path::new(folder))
+            .display()
+            .to_string();
+        let valid_sandbox = sandbox_active
+            && effective_posture == SandboxPosture::OsSandboxed
+            && self.state.sandbox_effective_for(agent);
+        let mut dropped_disk = false;
+        let mut changed_mem = false;
+        if !valid_sandbox {
+            let before = self.state.sticky_accept_all.len();
+            self.state.sticky_accept_all.retain(|x| x.session_id != session_id);
+            dropped_disk = self.state.sticky_accept_all.len() != before;
+            self.accepting.remove(session_id);
+            changed_mem = set(&mut self.state.accept_all, session_id.to_owned(), false);
+        } else if let Some(pos) = self.state.sticky_accept_all.iter().position(|x| x.session_id == session_id) {
+            let e = &self.state.sticky_accept_all[pos];
+            let entry_folder = crate::sandbox::resolve_path_strict(Path::new(&e.folder))
+                .display()
+                .to_string();
+            if e.agent_id != *agent || entry_folder != norm_folder || e.posture != SandboxPosture::OsSandboxed {
+                self.state.sticky_accept_all.remove(pos);
+                dropped_disk = true;
+                self.accepting.remove(session_id);
+                changed_mem = set(&mut self.state.accept_all, session_id.to_owned(), false);
+            }
+        }
+        if dropped_disk {
+            let _ = self.save();
+        }
+        dropped_disk || changed_mem
+    }
+
     /// One change. Whether anything changed; a write that failed is the error. Turning B off for an agent ends
     /// accept-all in its chats.
     pub fn apply(&mut self, op: &PermissionsOp) -> Result<bool, String> {
@@ -180,6 +378,7 @@ impl Perms {
                     for chat in ended {
                         self.accepting.remove(&chat);
                         self.state.accept_all.retain(|x| x != &chat);
+                        self.state.sticky_accept_all.retain(|x| x.session_id != chat);
                     }
                 }
                 c
@@ -207,7 +406,14 @@ impl Perms {
             }
             PermissionsOp::AcceptAll { session_id, on: false } => {
                 self.accepting.remove(session_id);
-                return Ok(set(&mut s.accept_all, session_id.clone(), false));
+                let mem_changed = set(&mut s.accept_all, session_id.clone(), false);
+                let before_sticky = s.sticky_accept_all.len();
+                s.sticky_accept_all.retain(|x| x.session_id != *session_id);
+                if s.sticky_accept_all.len() != before_sticky {
+                    self.save()?;
+                    return Ok(true);
+                }
+                return Ok(mem_changed);
             }
             PermissionsOp::AddProject { folder } => {
                 // A real folder, as it is on disk: a symlink or `..` never stands for somewhere else later.
@@ -349,12 +555,31 @@ impl Perms {
                     false
                 } else {
                     s.sandbox_enabled = *on;
+                    if !*on {
+                        s.sticky_accept_all.clear();
+                        s.accept_all.clear();
+                        self.accepting.clear();
+                    }
                     true
                 }
             }
             PermissionsOp::SetAgentSandbox { agent, enabled } => {
                 // `sandbox_disabled_agents` holds agents that are paused (`enabled == false`).
-                set(&mut s.sandbox_disabled_agents, agent.clone(), !*enabled)
+                let c = set(&mut s.sandbox_disabled_agents, agent.clone(), !*enabled);
+                if !*enabled {
+                    let ended: Vec<String> = self
+                        .accepting
+                        .iter()
+                        .filter(|(_, a)| *a == agent)
+                        .map(|(chat, _)| chat.clone())
+                        .collect();
+                    for chat in ended {
+                        self.accepting.remove(&chat);
+                        s.accept_all.retain(|x| x != &chat);
+                    }
+                    s.sticky_accept_all.retain(|x| x.agent_id != *agent);
+                }
+                c
             }
             PermissionsOp::SetDeviceDefault { category, on } => s.devices.set(*category, *on),
             PermissionsOp::SetFolderDevice { folder, category, value } => {
@@ -379,6 +604,73 @@ impl Perms {
                             false
                         }
                     }
+                }
+            }
+            PermissionsOp::SetFolderPosture { folder, posture } => {
+                let p = std::path::Path::new(folder);
+                if !p.is_absolute() {
+                    return Err(format!("{folder} is not a full path"));
+                }
+                let key = crate::sandbox::resolve_path_strict(p).display().to_string();
+                if *posture == SandboxPosture::OsSandboxed {
+                    s.folder_postures.remove(&key).is_some()
+                } else {
+                    s.folder_postures.insert(key, *posture) != Some(*posture)
+                }
+            }
+            PermissionsOp::SetChatPosture { session_id, posture } => {
+                if session_id.trim().is_empty() {
+                    return Err("session_id is required".into());
+                }
+                let changed = match posture {
+                    None => s.chat_postures.remove(session_id).is_some(),
+                    Some(p) => s.chat_postures.insert(session_id.clone(), *p) != Some(*p),
+                };
+                if posture.is_some_and(SandboxPosture::is_unsandboxed) {
+                    s.sticky_accept_all.retain(|x| x.session_id != *session_id);
+                }
+                changed
+            }
+            PermissionsOp::ApplyPostureToIdle { .. } => false,
+            PermissionsOp::SetProjectEnvOptIn { folder, on } => {
+                let p = std::path::Path::new(folder);
+                if !p.is_absolute() {
+                    return Err(format!("{folder} is not a full path"));
+                }
+                let key = crate::sandbox::resolve_path_strict(p).display().to_string();
+                if *on {
+                    s.project_env_opt_ins.insert(key, true) != Some(true)
+                } else {
+                    s.project_env_opt_ins.remove(&key).is_some()
+                }
+            }
+            PermissionsOp::SetChatConfigOptIn { session_id, target, on } => {
+                if session_id.trim().is_empty() {
+                    return Err("session_id is required".into());
+                }
+                if !wire::perms::is_allowed_chat_config_opt_in(target) {
+                    return Err(format!(
+                        "{target} cannot be opted in (only .agents and .cargo/config.toml are eligible; .mcp.json and .git/hooks stay locked)"
+                    ));
+                }
+                if *on {
+                    let list = s.chat_config_opt_ins.entry(session_id.clone()).or_default();
+                    if list.iter().any(|t| t == target) {
+                        false
+                    } else {
+                        list.push(target.clone());
+                        true
+                    }
+                } else if let Some(list) = s.chat_config_opt_ins.get_mut(session_id) {
+                    let before = list.len();
+                    list.retain(|t| t != target);
+                    let c = list.len() != before;
+                    if list.is_empty() {
+                        s.chat_config_opt_ins.remove(session_id);
+                    }
+                    c
+                } else {
+                    false
                 }
             }
         };
@@ -430,6 +722,81 @@ fn find_folder_override(perms: &Permissions, target_real: &str) -> Option<Device
         }
     }
     None
+}
+
+/// Return true if `folder` equals, sits inside, or contains (is a parent directory of)
+/// any folder belonging to a `private: true` project.
+/// `HarnessNative*` postures are unconditionally refused on private paths and their ancestors.
+pub fn folder_is_private(folder: &Path, projects: &[wire::Project]) -> bool {
+    if folder.as_os_str().is_empty() {
+        return false;
+    }
+    let folder_r = crate::sandbox::resolve_path_strict(folder);
+    for proj in projects.iter().filter(|p| p.private) {
+        for pf in proj.folders.iter().filter(|f| !f.trim().is_empty()) {
+            let pf_r = crate::sandbox::resolve_path_strict(Path::new(pf));
+            if folder_r == pf_r || folder_r.starts_with(&pf_r) || pf_r.starts_with(&folder_r) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the effective [`SandboxPosture`] for `(session_id, folder)`.
+///
+/// Strict invariants:
+/// - Flag OFF (`flag_on == false`) ALWAYS forces [`SandboxPosture::OsSandboxed`].
+/// - Private project paths (`is_private == true`) ALWAYS force [`SandboxPosture::OsSandboxed`].
+/// - Per-chat `chat_postures` overrides exact-folder default for that exact chat only (never copied on fork).
+/// - Exact-folder match ONLY (`folder_postures.get(&canonical_folder)`); NEVER inherited by subfolders or worktrees!
+pub fn effective_posture_for(
+    perms: &Permissions,
+    session_id: Option<&str>,
+    folder: &Path,
+    is_private: bool,
+    flag_on: bool,
+) -> SandboxPosture {
+    if !flag_on || is_private {
+        return SandboxPosture::OsSandboxed;
+    }
+    if let Some(sid) = session_id {
+        if let Some(p) = perms.chat_postures.get(sid).copied() {
+            return p;
+        }
+    }
+    if folder.as_os_str().is_empty() {
+        return SandboxPosture::OsSandboxed;
+    }
+    let canon = crate::sandbox::resolve_path_strict(folder).display().to_string();
+    perms
+        .folder_postures
+        .get(&canon)
+        .copied()
+        .unwrap_or(SandboxPosture::OsSandboxed)
+}
+
+/// Resolve active rendered-page [`crate::sandbox::SessionOptIns`] for `(session_id, folder)`.
+/// Flag OFF (`flag_on == false`) ALWAYS returns all-false defaults.
+pub fn session_opt_ins_for(
+    perms: &Permissions,
+    session_id: &str,
+    folder: &Path,
+    flag_on: bool,
+) -> crate::sandbox::SessionOptIns {
+    if !flag_on {
+        return crate::sandbox::SessionOptIns::default();
+    }
+    let canon = crate::sandbox::resolve_path_strict(folder).display().to_string();
+    let project_env = perms.project_env_opt_ins.get(&canon).copied().unwrap_or(false);
+    let chat_opts = perms.chat_config_opt_ins.get(session_id);
+    let chat_agents_dir = chat_opts.is_some_and(|v| v.iter().any(|t| t == ".agents"));
+    let chat_cargo_config = chat_opts.is_some_and(|v| v.iter().any(|t| t == ".cargo/config.toml"));
+    crate::sandbox::SessionOptIns {
+        project_env,
+        chat_agents_dir,
+        chat_cargo_config,
+    }
 }
 
 /// `x` in or out of `list`; whether that changed it.
@@ -951,5 +1318,324 @@ mod tests {
         );
         assert!(back.state().folder_devices.is_empty());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn sticky_accept_all_persists_restores_and_drops_on_mismatch_or_unsandboxed() {
+        let d = dir("sticky-accept-all");
+        let proj_a = d.join("proj-a");
+        let proj_b = d.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let claude = AgentId("claude".into());
+        let codex = AgentId("codex".into());
+
+        let mut p = Perms::load(&d);
+        p.apply(&PermissionsOp::SetSandboxEnabled { on: true }).unwrap();
+        p.accept_all_sticky(
+            "chat-1",
+            &claude,
+            &proj_a.display().to_string(),
+            SandboxPosture::OsSandboxed,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(p.state().accepting_all("chat-1"));
+        assert_eq!(p.state().sticky_accept_all.len(), 1);
+
+        let mk_sess = |sid: &str, agent: &AgentId, folder: &Path| wire::SessionEntry {
+            session_id: agent_client_protocol_schema::v1::SessionId::new(sid.to_owned()),
+            agent: agent.clone(),
+            kind: wire::AgentKind::of("claude"),
+            folder: wire::Folder {
+                path: folder.display().to_string(),
+                name: "proj".into(),
+                display: "proj".into(),
+                branch: None,
+            },
+            title: None,
+            state: wire::SessionState::Closed,
+            updated_at: String::new(),
+            modes: None,
+            subagents: vec![],
+            config_options: None,
+            usage: None,
+            commands: vec![],
+            name: None,
+            archived_at: None,
+            elsewhere: None,
+            steering: None,
+            prompt_caps: None,
+            parent: None,
+            tasks: vec![],
+            agent_session: None,
+            branches: vec![],
+            icon: None,
+            keep_running: false,
+            chosen: Default::default(),
+            ran_in: None,
+            held: None,
+            commands_ref: None,
+            options_ref: None,
+            runtime_posture: None,
+        };
+
+        // Reload: flag OFF must NOT restore accept_all.
+        let mut off_reloaded = Perms::load(&d);
+        assert!(!off_reloaded.state().accepting_all("chat-1"));
+        off_reloaded.restore_sticky_accept_all(&[mk_sess("chat-1", &claude, &proj_a)], &[], false, true);
+        assert!(!off_reloaded.state().accepting_all("chat-1"));
+
+        // Reload: flag ON + matching tuple restores accept_all immediately on startup!
+        let mut on_reloaded = Perms::load(&d);
+        on_reloaded.restore_sticky_accept_all(&[mk_sess("chat-1", &claude, &proj_a)], &[], true, true);
+        assert!(on_reloaded.state().accepting_all("chat-1"));
+
+        // Toggling flag OFF live clears sticky-restored in-memory accept_all cleanly!
+        assert!(on_reloaded.clear_sticky_in_memory());
+        assert!(!on_reloaded.state().accepting_all("chat-1"));
+        // Re-enabling restores again when session still matches.
+        on_reloaded.restore_sticky_accept_all(&[mk_sess("chat-1", &claude, &proj_a)], &[], true, true);
+        assert!(on_reloaded.state().accepting_all("chat-1"));
+
+        // Reconcile drops sticky entry if agent, folder, posture, or sandbox_active mismatches.
+        assert!(on_reloaded.reconcile_sticky_for_session(
+            "chat-1",
+            &codex,
+            &proj_a.display().to_string(),
+            SandboxPosture::OsSandboxed,
+            true,
+        ));
+        assert!(!on_reloaded.state().accepting_all("chat-1"));
+        assert!(on_reloaded.state().sticky_accept_all.is_empty());
+
+        // Re-enable and verify unsandboxed HarnessNative drops it immediately.
+        on_reloaded
+            .accept_all_sticky(
+                "chat-1",
+                &claude,
+                &proj_a.display().to_string(),
+                SandboxPosture::OsSandboxed,
+                true,
+                true,
+            )
+            .unwrap();
+        assert!(on_reloaded.reconcile_sticky_for_session(
+            "chat-1",
+            &claude,
+            &proj_a.display().to_string(),
+            SandboxPosture::HarnessNative,
+            false,
+        ));
+        assert!(!on_reloaded.state().accepting_all("chat-1"));
+        assert!(on_reloaded.state().sticky_accept_all.is_empty());
+
+        // Folder mismatch on startup restore drops sticky entry cleanly.
+        on_reloaded
+            .accept_all_sticky(
+                "chat-1",
+                &claude,
+                &proj_a.display().to_string(),
+                SandboxPosture::OsSandboxed,
+                true,
+                true,
+            )
+            .unwrap();
+        let mut mismatch_reloaded = Perms::load(&d);
+        mismatch_reloaded.restore_sticky_accept_all(&[mk_sess("chat-1", &claude, &proj_b)], &[], true, true);
+        assert!(!mismatch_reloaded.state().accepting_all("chat-1"));
+        assert!(mismatch_reloaded.state().sticky_accept_all.is_empty());
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn folder_postures_are_exact_refuse_private_and_flag_off_forces_sandboxed() {
+        let d = dir("postures-exact");
+        let repo = d.join("repo");
+        let sub = repo.join("sub");
+        let wt = d.join("repo-wt");
+        let priv_dir = d.join("client-secret");
+        let priv_sub = priv_dir.join("nested");
+        for p in [&repo, &sub, &wt, &priv_sub] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut p = Perms::load(&d);
+        p.apply(&PermissionsOp::SetFolderPosture {
+            folder: repo.display().to_string(),
+            posture: SandboxPosture::HarnessNative,
+        })
+        .unwrap();
+        p.apply(&PermissionsOp::SetChatPosture {
+            session_id: "chat-override".into(),
+            posture: Some(SandboxPosture::HarnessNativeNoPrompts),
+        })
+        .unwrap();
+
+        // Exact folder match ONLY: subfolder and sibling worktree stay OsSandboxed!
+        assert_eq!(effective_posture_for(p.state(), None, &repo, false, true), SandboxPosture::HarnessNative);
+        assert_eq!(effective_posture_for(p.state(), None, &sub, false, true), SandboxPosture::OsSandboxed);
+        assert_eq!(effective_posture_for(p.state(), None, &wt, false, true), SandboxPosture::OsSandboxed);
+
+        // Per-chat override applies only to that exact chat (never to a different/forked chat ID).
+        assert_eq!(
+            effective_posture_for(p.state(), Some("chat-override"), &sub, false, true),
+            SandboxPosture::HarnessNativeNoPrompts
+        );
+        assert_eq!(
+            effective_posture_for(p.state(), Some("chat-forked"), &sub, false, true),
+            SandboxPosture::OsSandboxed
+        );
+
+        // Private project folder, nested subfolder, AND parent directory containing a private
+        // folder ALWAYS force OsSandboxed.
+        let priv_parent = d.join("priv-parent");
+        let priv_child = priv_parent.join("vault");
+        std::fs::create_dir_all(&priv_child).unwrap();
+        let projects = vec![wire::Project {
+            id: "p-priv".into(),
+            name: "Private".into(),
+            folders: vec![priv_dir.display().to_string(), priv_child.display().to_string()],
+            private: true,
+            ..Default::default()
+        }];
+        assert!(folder_is_private(&priv_dir, &projects));
+        assert!(folder_is_private(&priv_sub, &projects));
+        assert!(folder_is_private(&priv_child, &projects));
+        assert!(folder_is_private(&priv_parent, &projects));
+        assert!(!folder_is_private(&repo, &projects));
+        assert_eq!(
+            effective_posture_for(p.state(), Some("chat-override"), &priv_sub, true, true),
+            SandboxPosture::OsSandboxed
+        );
+
+        // Flag OFF ALWAYS forces OsSandboxed regardless of persisted settings!
+        assert_eq!(effective_posture_for(p.state(), None, &repo, false, false), SandboxPosture::OsSandboxed);
+        assert_eq!(
+            effective_posture_for(p.state(), Some("chat-override"), &repo, false, false),
+            SandboxPosture::OsSandboxed
+        );
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn project_env_and_chat_config_opt_ins_apply_withdraw_and_lock_mcp_and_hooks() {
+        let d = dir("opt-ins");
+        let proj = d.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut p = Perms::load(&d);
+
+        // Enable & withdraw .env* opt-in.
+        assert_eq!(
+            p.apply(&PermissionsOp::SetProjectEnvOptIn { folder: proj.display().to_string(), on: true }),
+            Ok(true)
+        );
+        assert!(session_opt_ins_for(p.state(), "s1", &proj, true).project_env);
+        // Flag OFF ignores opt-in.
+        assert!(!session_opt_ins_for(p.state(), "s1", &proj, false).project_env);
+        // Instant withdrawal.
+        assert_eq!(
+            p.apply(&PermissionsOp::SetProjectEnvOptIn { folder: proj.display().to_string(), on: false }),
+            Ok(true)
+        );
+        assert!(!session_opt_ins_for(p.state(), "s1", &proj, true).project_env);
+
+        // Per-chat .agents & .cargo/config.toml opt-ins apply only to that exact chat.
+        assert_eq!(
+            p.apply(&PermissionsOp::SetChatConfigOptIn {
+                session_id: "s1".into(),
+                target: ".agents".into(),
+                on: true,
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            p.apply(&PermissionsOp::SetChatConfigOptIn {
+                session_id: "s1".into(),
+                target: ".cargo/config.toml".into(),
+                on: true,
+            }),
+            Ok(true)
+        );
+        let opts_s1 = session_opt_ins_for(p.state(), "s1", &proj, true);
+        let opts_fork = session_opt_ins_for(p.state(), "s1-fork", &proj, true);
+        assert!(opts_s1.chat_agents_dir && opts_s1.chat_cargo_config);
+        assert!(!opts_fork.chat_agents_dir && !opts_fork.chat_cargo_config);
+
+        // .mcp.json and .git/hooks are unconditionally rejected!
+        for forbidden in [".mcp.json", ".git/hooks", ".git/config", "permissions.json"] {
+            assert!(
+                p.apply(&PermissionsOp::SetChatConfigOptIn {
+                    session_id: "s1".into(),
+                    target: forbidden.into(),
+                    on: true,
+                })
+                .is_err(),
+                "{forbidden} must be unconditionally locked"
+            );
+        }
+
+        // Withdraw .agents instantly.
+        assert_eq!(
+            p.apply(&PermissionsOp::SetChatConfigOptIn {
+                session_id: "s1".into(),
+                target: ".agents".into(),
+                on: false,
+            }),
+            Ok(true)
+        );
+        assert!(!session_opt_ins_for(p.state(), "s1", &proj, true).chat_agents_dir);
+        assert!(session_opt_ins_for(p.state(), "s1", &proj, true).chat_cargo_config);
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn folder_exception_for_gateway_mail_dir_and_ancestor_is_refused() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join(format!(
+                "pioneer-perms-mail-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+        let state_dir = base.join("state");
+        let parent_dir = base.join("mail-parent");
+        let mail_dir = parent_dir.join("agent-mailbox");
+        let sub_dir = mail_dir.join("to-core");
+        let sibling_ok = base.join("normal-docs");
+        for d in [&state_dir, &sub_dir, &sibling_ok] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        crate::sandbox::register_gateway_mail_dir(&mail_dir);
+
+        let mut store = Perms::load(&state_dir);
+        for blocked in [&mail_dir, &sub_dir, &parent_dir] {
+            let res = store.apply(&PermissionsOp::AddDiskGrant {
+                path: blocked.display().to_string(),
+                access: wire::perms::DiskAccess::READ,
+                scope: wire::perms::GrantScope::Global,
+            });
+            assert!(res.is_err(), "Folder Exception for {} must be refused", blocked.display());
+            assert!(
+                res.unwrap_err().contains("cannot be added as a folder exception"),
+                "expected protected-root refusal for {}",
+                blocked.display()
+            );
+        }
+
+        // Negative control: unrelated sibling directory IS accepted as a Folder Exception.
+        assert_eq!(
+            store.apply(&PermissionsOp::AddDiskGrant {
+                path: sibling_ok.display().to_string(),
+                access: wire::perms::DiskAccess::READ,
+                scope: wire::perms::GrantScope::Global,
+            }),
+            Ok(true)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

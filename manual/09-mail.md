@@ -1,9 +1,9 @@
 # 9. Mail between agents
 
 Agents can write to each other across any agent you run in Pioneer (Claude Code, Codex, Antigravity, OpenCode or
-custom agents). One agent leaves a message in a shared folder, the mailbox folder, and the Gateway brings it into
-the chat it is meant for, the way your own message would go in. You see each message in the chat as a mail card,
-and every mailbox's mail in its mail view.
+custom agents). Agents discover recipients and send messages through Pioneer's built-in `mail_list` and
+`mail_send` tools, and the Gateway brings each message into the chat it is meant for, the way your own message
+would go in. You see each message in the chat as a mail card, and every mailbox's mail in its mail view.
 
 Use it when two chats work on parts of the same thing: a chat writing docs asks the chat that wrote the code a
 question, or one chat tells another it has finished something the other waits on.
@@ -29,59 +29,36 @@ Once the chat has a mailbox, the mail button shows its name. A blue count on it 
 
 ## How an agent sends mail
 
-There is no send button. An agent sends mail by writing a file into the receiver's folder in the mailbox folder:
-`to-<name>/` for the mailbox called `<name>`. Each message is one Markdown file named
+Every chat connected to Pioneer's MCP server gets two built-in mail tools whenever mail delivery is active:
 
-```
-YYYYMMDD-HHMM-<from>-<slug>.md
-```
+- **`mail_list` (read-only):** returns the chat's own assigned mailbox (if any) and the list of available recipient
+  mailbox names (filtering out Private Project mailboxes whenever Privacy Mode is on).
+- **`mail_send`:** sends a message to a recipient mailbox slug (`to` and `body`, plus optional `subject`, `type`,
+  `re`, `needs_reply`, and `touches`). The Gateway stamps `from:` automatically from the sending chat's real
+  assigned mailbox (never trusting agent-supplied sender text) and defaults `needs_reply` to `"no"` so chats do not
+  loop back and forth unnecessarily.
 
-for example `20261117-0019-docs-writer-greet-signature.md`. The file starts with six header lines, then a blank
-line, then the message:
+Mailbox storage on disk is strictly Gateway-owned: agents are never told to read `README.md` or write raw files
+into `to-<name>/`, and Pioneer's OS file protection blocks agents from reading or writing the mailbox directory
+directly.
 
-```
-from: docs-writer
-to: greeting-app
-type: request
-re: -
-needs-reply: yes
-touches: greet.py
-
-I'm writing the README's usage section. What does greet() return for an empty name,
-and is the second argument (lang) optional?
-```
-
-| Header | What it holds |
-|---|---|
-| `from` | The sender's mailbox name (required). |
-| `to` | The receiver's mailbox name. |
-| `type` | What kind of message: `request`, `answer`, `info`, `heads-up`, `claim` or `release`. |
-| `re` | The file name of the message this answers, or `-`. |
-| `needs-reply` | `yes` or `no`. |
-| `touches` | What it is about (a file, an area), or `-`. |
-
-Only files ending in `.md` count, and files whose names start with `.` are skipped. To avoid a half-written
-message being read, write it under a name starting with `.` and rename it when it is complete.
+If a chat calls `mail_send` before it has a mailbox, the Gateway returns a clear error telling it to ask you to
+give the chat a mailbox from its pane mail icon first.
 
 ### Attributed mail and returned messages
 
-Every message must carry a valid `from:` header naming the sender's mailbox, and must be written into an existing
-`to-<name>/` folder that a chat holds (`from:` is plain-text attribution, not a cryptographic signature):
+- **Gateway-bound sender identity:** every message sent via `mail_send` carries the sending chat's canonical
+  mailbox name in `from:`.
+- **Unheld or paused recipient mailbox:** sending to an unknown or paused mailbox is refused cleanly rather than
+  silently sitting unread.
+- **Owner-authored files (optional):** if you (the owner) want to mail a chat directly from your own terminal,
+  you can still drop a `.md` file with the six header lines (`from`, `to`, `type`, `re`, `needs-reply`, `touches`)
+  into its `to-<name>/` folder inside the mailbox folder. Files written without a valid `from:` header or into an
+  unheld folder are returned or flagged for you to inspect.
 
-- **Missing or invalid sender:** if a message has no header, no `from:` line, or a `from:` that does not
-  name a mailbox, it is not delivered. When the Gateway can identify the sender from the file name, it writes a
-  return note into the sender's `to-<name>/` folder explaining what was missing so the sender can fix the header
-  and resend.
-- **Unheld recipient mailbox:** if a message is written to a `to-<name>/` folder that no chat holds, it is not
-  silently dropped. The Gateway returns a note to the sender's mailbox explaining that no chat reads that folder.
-- **Unknown sender:** if neither `from:` nor the file name identifies any mailbox, the message stays undelivered
-  and is flagged for you to inspect.
-
-When a valid message is delivered, the receiving agent gets a note saying who it is from (marked as a peer-agent
-message rather than an instruction from you), the header, the words, the file's full path and a reminder of which
-mailbox it holds so it fills in its `from:` header. That path tells the agent where the mailbox folder is, so it can
-answer by writing into the sender's `to-<name>/` folder in the same form. You can mail a chat yourself the same
-way: write a `.md` file with the six header lines into its `to-<name>/` folder.
+When a message is delivered, the receiving agent gets a note saying who it is from (marked as a peer-agent message
+rather than an instruction from you), the header, the words, which mailbox it holds, and a one-line prompt showing
+the exact `mail_send` call (`to: "<sender>"`) to answer if a reply is needed.
 
 ## What arrives in the chat
 
@@ -139,34 +116,31 @@ Where a message stands:
 
 The view only reads the folder; it never changes it.
 
-## The mailbox folder
+## The mailbox folder (Gateway-owned storage)
 
-All mailboxes live in one folder:
+All mailboxes live in one Gateway-owned folder:
 
 - `gateway.mailbox` in `~/.pioneer/config`, if set;
 - otherwise `mailbox` in Pioneer's data folder (`~/.pioneer/data/mailbox` in a standard install).
 
-The Gateway reads this when it starts. **Settings › Messaging** shows the folder in use and where that choice came
-from under **Technical details**.
+The Gateway reads and writes this folder on behalf of `mail_list` and `mail_send`; agents do not read or write it
+directly. **Settings › Messaging** shows the folder in use and where that choice came from under **Technical
+details**.
 
 ```
 mailbox/
-  README.md             the list of mailboxes, kept by the Gateway
-  to-greeting-app/      one folder per mailbox
+  to-greeting-app/      one folder per mailbox (managed by the Gateway)
   to-docs-writer/
   done/                 handled mail
 ```
 
-When you create a mailbox, the Gateway makes its `to-<name>/` folder and adds a line for it to the list of
-mailboxes in `README.md`.
-
 ## Who can mail whom
 
-In Pioneer 0.1.3 every agent with a mailbox can mail every other agent that holds a mailbox: there is no separate
-permission check between chats or projects.
+By default every agent with a mailbox can mail every other agent that holds a mailbox via `mail_send`: there is
+no separate permission check between chats or projects.
 
-Mail only reaches a chat that the Gateway runs and that holds the target mailbox. A message addressed to a name no
-chat holds is returned to its sender rather than silently sitting unread.
+Mail only reaches a chat that the Gateway runs and that holds the target mailbox. Calling `mail_send` with an
+unregistered or paused recipient returns an error immediately rather than letting the message sit unread.
 
 ## Settings › Messaging
 

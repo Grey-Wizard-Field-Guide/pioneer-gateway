@@ -65,9 +65,10 @@ pub fn MessageRow(row: ReadSignal<Row>, row_id: u64, log: SessionLog, on_intent:
                   div { class: "relative flex min-w-0 max-w-[min(720px,80%)]",
                     div { class: "user-bubble min-w-0 bg-raised border border-line rounded-[12px_12px_4px_12px] px-[13px] py-[9px] text-fg-strong whitespace-pre-wrap",
                         "data-mid-turn": if *mid_turn { "yes" } else { "no" },
+                        "data-steer-state": if *mid_turn { "delivered" } else { "" },
                         if *mid_turn {
-                            div { class: "mid-turn-tag flex items-center gap-1.5 pb-1 text-blue text-[11px] font-semibold", title: "Told to the running turn as new information; running sub-agents went on",
-                                span { class: "size-[6px] rounded-full bg-blue" } "sent mid-turn"
+                            div { class: "mid-turn-tag flex items-center gap-1.5 pb-1 text-blue text-[11px] font-semibold", title: "Delivered to the running turn as new information; running sub-agents went on",
+                                span { class: "size-[6px] rounded-full bg-blue" } "Delivered mid-turn"
                             }
                         }
                         "{text}"

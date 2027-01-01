@@ -788,13 +788,32 @@ pub struct Queued {
     /// with attachments waits for the turn's end rather than being told mid-turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<agent_client_protocol_schema::v1::ContentBlock>,
-    /// Told to the running turn as new information: shown "sent mid-turn", and never sent
-    /// again at the turn's end.
+    /// Told to the running turn as new information: shown in-flight in the thread, and never sent
+    /// again at the turn's end once confirmed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mid_turn: bool,
+    /// Correlation id of the in-flight steer carrying this queued item, while awaiting adapter ack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_id: Option<String>,
     /// Mail the Gateway Service brought in: its chip says who from; it is never the owner's message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail: Option<mail::MailMeta>,
+}
+
+/// One mid-turn steer currently in flight to the agent adapter, rendered directly in the thread
+/// immediately (zero disappearing-message gap) until confirmed as a permanent transcript message
+/// or restored to the queue on cancel/refusal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InflightSteer {
+    pub steer_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue_ids: Vec<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<agent_client_protocol_schema::v1::ContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_from: Option<String>,
 }
 
 /// `host/queue` params: a chat's queued messages, in the order they will be sent.
@@ -803,6 +822,9 @@ pub struct Queued {
 pub struct QueueState {
     pub session_id: String,
     pub items: Vec<Queued>,
+    /// Mid-turn steers currently dispatched to the agent and awaiting delivery at its next step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inflight_steers: Vec<InflightSteer>,
     /// Why the queued messages could not be told to the running turn, when they couldn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -821,6 +843,9 @@ pub enum QueueOp {
     Drop { id: String },
     /// This message goes first, and the running turn is stopped (it is sent when the turn has ended).
     SendNow { id: String },
+    /// Interrupt the running turn now and immediately send the earliest waiting or in-flight message
+    /// as a fresh turn (works even when all waiting messages are already in-flight steers).
+    InterruptAndSend,
     /// Tell the running turn now: every queued message not yet told goes to the supervisor
     /// as new information at its next step (ACP `_session/steering`); running sub-agents go on.
     TellNow,
@@ -1415,6 +1440,10 @@ pub struct SessionEntry {
     /// On the socket only, as `commands_ref`: `config_options` (when `Some`) named by its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options_ref: Option<String>,
+    /// Runtime-only security posture snapshot (`Now` vs `After restart`, `security-postures-preview`).
+    /// Omitted when the feature flag is off and never persisted to `sessions.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_posture: Option<perms::RuntimePosture>,
 }
 
 /// The key in [`SessionEntry::chosen`] for a mode chosen through ACP's legacy `session/set_mode` (an agent that
@@ -4185,9 +4214,16 @@ pub enum PageToHost {
     /// (`session/load` in its own folder). Result: its `SessionEntry`.
     Import { id: RequestId, source: String, session_id: String },
     /// `host/steer`: the host's own command to a chat's agent, never sent by a page: tell the
-    /// running turn `text` now (ACP `_session/steering`). A page asks with `QueueOp::TellNow`.
-    /// `prompt`: the words and what they carry, images with their bytes, as a prompt's are.
-    Steer { session_id: String, text: String, prompt: Vec<agent_client_protocol_schema::v1::ContentBlock> },
+    /// running turn `text` now (ACP `_session/steering` or v2 concurrent `session/prompt`). A page
+    /// asks with `QueueOp::TellNow`. `steer_id` and `turn_epoch` correlate the async RPC response
+    /// so late cancel rejections never clobber a newer turn.
+    Steer {
+        session_id: String,
+        steer_id: String,
+        turn_epoch: u64,
+        text: String,
+        prompt: Vec<agent_client_protocol_schema::v1::ContentBlock>,
+    },
     /// `host/bring_in`: bring a Claude Code or Codex conversation in as a shut-down chat,
     /// starting nothing; its folder joins the folders. Result: its `SessionEntry`.
     BringIn { id: RequestId, source: String, session_id: String },
@@ -4408,7 +4444,16 @@ impl PageToHost {
             }
             Self::Import { id, source, session_id } => request(id, method::HOST_IMPORT, json!({ "source": source, "sessionId": session_id })),
             Self::BringIn { id, source, session_id } => request(id, method::HOST_BRING_IN, json!({ "source": source, "sessionId": session_id })),
-            Self::Steer { session_id, text, prompt } => notification(method::HOST_STEER, json!({ "sessionId": session_id, "text": text, "prompt": prompt })),
+            Self::Steer { session_id, steer_id, turn_epoch, text, prompt } => notification(
+                method::HOST_STEER,
+                json!({
+                    "sessionId": session_id,
+                    "steerId": steer_id,
+                    "turnEpoch": turn_epoch,
+                    "text": text,
+                    "prompt": prompt,
+                }),
+            ),
             Self::ReadOnly { id, source, session_id } => request(id, method::HOST_READ_ONLY, json!({ "source": source, "sessionId": session_id })),
             Self::DictationStart { id } => notification(method::HOST_DICTATION_START, json!({ "id": id })),
             Self::DictationStop { id, discard } => {
@@ -4503,6 +4548,8 @@ impl PageToHost {
             (Some(method::HOST_IMPORT), Some(id)) => Ok(Self::Import { id: id.clone(), source: str_param(&f, "source")?, session_id: str_param(&f, "sessionId")? }),
             (Some(method::HOST_STEER), None) => Ok(Self::Steer {
                 session_id: str_param(&f, "sessionId")?,
+                steer_id: f.params.get("steerId").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+                turn_epoch: f.params.get("turnEpoch").and_then(|v| v.as_u64()).unwrap_or(0),
                 text: str_param(&f, "text")?,
                 prompt: f.params.get("prompt").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default(),
             }),
@@ -4915,18 +4962,36 @@ mod tests {
                 agent_client_protocol_schema::v1::ContentBlock::Image(agent_client_protocol_schema::v1::ImageContent::new("iVBORw==", "image/png")),
             ] } },
             PageToHost::QueueOp { session_id: "s1".into(), op: QueueOp::SendNow { id: "q1".into() } },
+            PageToHost::QueueOp { session_id: "s1".into(), op: QueueOp::InterruptAndSend },
             // A mid-turn message with its image.
-            PageToHost::Steer { session_id: "s1".into(), text: "see [image1]".into(), prompt: vec![
-                agent_client_protocol_schema::v1::ContentBlock::from("see [image1]".to_owned()),
-                agent_client_protocol_schema::v1::ContentBlock::Image(agent_client_protocol_schema::v1::ImageContent::new("iVBORw==", "image/png")),
-            ] },
+            PageToHost::Steer {
+                session_id: "s1".into(),
+                steer_id: "st-1".into(),
+                turn_epoch: 3,
+                text: "see [image1]".into(),
+                prompt: vec![
+                    agent_client_protocol_schema::v1::ContentBlock::from("see [image1]".to_owned()),
+                    agent_client_protocol_schema::v1::ContentBlock::Image(agent_client_protocol_schema::v1::ImageContent::new("iVBORw==", "image/png")),
+                ],
+            },
         ];
         for m in page {
             assert_eq!(PageToHost::from_frame(&m.to_frame()).unwrap(), m);
         }
         let host = [
             HostToPage::Projects(Projects { projects: vec![] }),
-            HostToPage::Queue(QueueState { session_id: "s1".into(), items: vec![Queued { id: "q1".into(), text: "t".into(), blocks: vec![], mid_turn: false, mail: None }], note: None }),
+            HostToPage::Queue(QueueState {
+                session_id: "s1".into(),
+                items: vec![Queued { id: "q1".into(), text: "t".into(), blocks: vec![], mid_turn: false, steer_id: None, mail: None }],
+                inflight_steers: vec![InflightSteer {
+                    steer_id: "st-1".into(),
+                    queue_ids: vec!["q0".into()],
+                    text: "steer now".into(),
+                    blocks: vec![],
+                    mail_from: None,
+                }],
+                note: None,
+            }),
             HostToPage::Turn(TurnNote { session_id: "s1".into(), running: false, stop_reason: Some(agent_client_protocol_schema::v1::StopReason::Cancelled), error: None, held: false }),
             HostToPage::Turn(TurnNote { session_id: "s1".into(), running: true, stop_reason: None, error: None, held: true }),
             HostToPage::Answered(Answered { session_id: "s1".into(), tool_call_id: "t1".into(), option_id: "allow".into() }),

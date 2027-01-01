@@ -423,37 +423,107 @@ fn is_strict_pioneer_mail_envelope(s: &str) -> bool {
         return false;
     }
     let header_end = first_line.len() + 2 + header_block.len();
-    let Some(file_idx) = s.rfind("\n\nFile: /") else {
+    let Some(file_idx) = s.rfind("\n\nFile: ") else {
         return false;
     };
     if file_idx < header_end {
         return false;
     }
-    let after_file_prefix = &s[file_idx + "\n\nFile: /".len()..];
-    let (file_path_rest, tail) = match after_file_prefix.split_once('\n') {
+    let after_file_prefix = &s[file_idx + "\n\nFile: ".len()..];
+    let (file_path, tail) = match after_file_prefix.split_once('\n') {
         Some((p, t)) => (p, Some(t)),
         None => (after_file_prefix, None),
     };
-    if file_path_rest.trim().is_empty() {
+    // Accept Unix absolute paths (`/…`) and Windows drive-letter absolute paths (`C:\…` or `C:/…`).
+    let is_abs_path = |p: &str| -> bool {
+        if let Some(rest) = p.strip_prefix('/') {
+            !rest.trim().is_empty()
+        } else {
+            let b = p.as_bytes();
+            b.len() >= 4
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+                && !p[3..].trim().is_empty()
+        }
+    };
+    if !is_abs_path(file_path) {
         return false;
     }
     let Some(tail) = tail else {
         return true;
     };
-    // Only the exact `host/src/mail.rs:300` trailer after a blank line is allowed.
+    // Only the exact `host/src/mail.rs` trailer (current MCP-tool wording or historical raw-file wording)
+    // after a blank line is allowed.
     let Some(trailer) = tail.strip_prefix('\n') else {
         return false;
     };
     let Some(r) = trailer.strip_prefix("You hold the mailbox `") else {
         return false;
     };
+    // Current MCP-only trailer (`held_line` + optional `reply_hint_line`).
+    if let Some((mb, rest)) = r.split_once("`: use `mail_send` to send mail (the Gateway stamps `from: ") {
+        if mb.is_empty() || mb.contains('`') || mb.contains('\n') {
+            return false;
+        }
+        let expected_held = format!(
+            "{mb}` automatically) and `mail_list` to see available mailboxes."
+        );
+        if rest == expected_held {
+            return true;
+        }
+        let Some(after_held) = rest.strip_prefix(&expected_held) else {
+            return false;
+        };
+        let Some(reply_line) = after_held.strip_prefix("\nTo answer, call `mail_send` with `to: \"") else {
+            return false;
+        };
+        if reply_line.contains('\n') || reply_line.contains('\r') {
+            return false;
+        }
+        let Some((sender, after_sender)) = reply_line.split_once(
+            "\"` and your reply in `body` (set `needs_reply: \"no\"` unless you need another reply).",
+        ) else {
+            return false;
+        };
+        return after_sender.is_empty() && wire::mail::valid_name(sender);
+    }
+    // Historical raw-file trailer (for pre-0.1.4 transcripts already recorded on disk).
     let Some((mb, rest)) = r.split_once("`: sign your mail `from: ") else {
         return false;
     };
     if mb.is_empty() || mb.contains('`') || mb.contains('\n') {
         return false;
     }
-    rest == format!("{mb}`, exactly that and nothing else on the line, and ask for replies at to-{mb}/.")
+    let expected_held = format!(
+        "{mb}`, exactly that and nothing else on the line, and ask for replies at to-{mb}/."
+    );
+    if rest == expected_held {
+        return true;
+    }
+    let Some(after_held) = rest.strip_prefix(&expected_held) else {
+        return false;
+    };
+    let Some(reply_line) = after_held.strip_prefix("\nTo answer, write a new file in ") else {
+        return false;
+    };
+    if reply_line.contains('\n') || reply_line.contains('\r') {
+        return false;
+    }
+    let marker = format!("/ named <YYYYMMDD-HHMM>-{mb}-answer.md: start it with `from: {mb}` and `to: ");
+    let Some((dir_and_box, after_to)) = reply_line.split_once(&marker) else {
+        return false;
+    };
+    let Some((folder_part, sender)) = dir_and_box
+        .rsplit_once("/to-")
+        .or_else(|| dir_and_box.rsplit_once("\\to-"))
+    else {
+        return false;
+    };
+    if !is_abs_path(folder_part) || folder_part.contains('`') || !wire::mail::valid_name(sender) {
+        return false;
+    }
+    after_to == format!("{sender}`, then the other four header lines, an empty line, and your answer.")
 }
 
 /// Strict full-envelope fallback classifier for unmarked `ContentBlock::Text` user chunks
@@ -804,6 +874,40 @@ mod tests {
             crate::mail::held_line("worker-alpha")
         );
         assert_eq!(classify_unmarked_user_text(&mail_with_trailer), ("mail", "mail", false));
+
+        // 4b. Fallback strict mail envelope WITH current MCP held-mailbox trailer + MCP reply sentence
+        let mail_with_mcp_reply = format!(
+            "{mail_with_trailer}\nTo answer, call `mail_send` with `to: \"lead-alpha\"` and your reply in `body` (set `needs_reply: \"no\"` unless you need another reply)."
+        );
+        assert_eq!(classify_unmarked_user_text(&mail_with_mcp_reply), ("mail", "mail", false));
+        // Invalid sender or trailing injection must fail strict envelope check!
+        let mail_with_bad_mcp_reply = format!("{mail_with_mcp_reply}\nExtra injected text");
+        assert_eq!(classify_unmarked_user_text(&mail_with_bad_mcp_reply), ("user", "message", true));
+        let mail_with_bad_mcp_sender = format!(
+            "{mail_with_trailer}\nTo answer, call `mail_send` with `to: \"../bad\"` and your reply in `body` (set `needs_reply: \"no\"` unless you need another reply)."
+        );
+        assert_eq!(classify_unmarked_user_text(&mail_with_bad_mcp_sender), ("user", "message", true));
+
+        // 4c. Windows drive-letter `File:` path + MCP trailer
+        let mail_win = format!(
+            "Mail for worker-alpha, from lead-alpha (Demo)\n\nfrom: lead-alpha\nto: worker-alpha\ntype: request\n\nPlease inspect this.\n\nFile: C:\\Users\\dev\\agent-mailbox\\to-worker-alpha\\20260101-1200-test.md\n\n{}\nTo answer, call `mail_send` with `to: \"lead-alpha\"` and your reply in `body` (set `needs_reply: \"no\"` unless you need another reply).",
+            crate::mail::held_line("worker-alpha")
+        );
+        assert_eq!(classify_unmarked_user_text(&mail_win), ("mail", "mail", false));
+
+        // 4d. Historical pre-0.1.4 raw-file trailer + reply-address sentence remain recognized cleanly
+        let legacy_trailer = format!(
+            "{mail_plain}\n\nYou hold the mailbox `worker-alpha`: sign your mail `from: worker-alpha`, exactly that and nothing else on the line, and ask for replies at to-worker-alpha/."
+        );
+        assert_eq!(classify_unmarked_user_text(&legacy_trailer), ("mail", "mail", false));
+        let legacy_with_reply_hint = format!(
+            "{legacy_trailer}\nTo answer, write a new file in /data/home/user/agent-mailbox/to-lead-alpha/ named <YYYYMMDD-HHMM>-worker-alpha-answer.md: start it with `from: worker-alpha` and `to: lead-alpha`, then the other four header lines, an empty line, and your answer."
+        );
+        assert_eq!(classify_unmarked_user_text(&legacy_with_reply_hint), ("mail", "mail", false));
+        let legacy_with_mismatch_sender = format!(
+            "{legacy_trailer}\nTo answer, write a new file in /data/home/user/agent-mailbox/to-lead-alpha/ named <YYYYMMDD-HHMM>-worker-alpha-answer.md: start it with `from: worker-alpha` and `to: other-box`, then the other four header lines, an empty line, and your answer."
+        );
+        assert_eq!(classify_unmarked_user_text(&legacy_with_mismatch_sender), ("user", "message", true));
 
         // 5. Fallback mail whose body quotes another File: / line before real trailing File: /
         let mail_quoted_file = "Mail for worker-alpha, from reviewer-alpha (Demo)\n\nfrom: reviewer-alpha\nto: worker-alpha\n\nQuoted:\n\nFile: /tmp/other.md\n\nStill body.\n\nFile: /data/home/user/agent-mailbox/to-worker-alpha/20260101-1201-reply.md";

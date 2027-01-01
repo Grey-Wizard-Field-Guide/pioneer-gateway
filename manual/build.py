@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OUT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / "_site"
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 
 NAMED_KEYS = {
     "Ctrl", "Alt", "Shift", "Super", "Esc", "Enter", "Tab", "Space", "Backspace", "Delete", "Home", "End",
